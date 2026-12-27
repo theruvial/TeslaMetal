@@ -1,0 +1,39 @@
+source_filename = "scene.metal"
+target triple = "air64_v28-apple-macosx26.0.0"
+!air.version = !{!44}
+!air.language_version = !{!45}
+!44 = !{i32 2, i32 8, i32 0}
+!45 = !{!"Metal", i32 4, i32 0, i32 0}
+!air.vertex = !{!0}
+!0 = !{ptr @cube_v, !1, !4}
+!1 = !{!2, !3}
+!2 = !{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"pos"}
+!3 = !{!"air.vertex_output", !"user(tint)", !"air.arg_type_name", !"float4", !"air.arg_name", !"tint"}
+!4 = !{!5, !6, !7}
+!7 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 64, !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 64, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4x4", !"air.arg_name", !"m"}
+!5 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"p"}
+!6 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"c"}
+define <{ <4 x float>, <4 x float> }> @cube_v(<4 x float> %p, <4 x float> %c, ptr addrspace(2) readonly %m) {
+  %col0 = getelementptr <4 x float>, ptr addrspace(2) %m, i64 0
+  %v0 = load <4 x float>, ptr addrspace(2) %col0, align 16
+  %s0 = shufflevector <4 x float> %p, <4 x float> undef, <4 x i32> <i32 0, i32 0, i32 0, i32 0>
+  %r0 = fmul <4 x float> %v0, %s0
+  %col1 = getelementptr <4 x float>, ptr addrspace(2) %m, i64 1
+  %v1 = load <4 x float>, ptr addrspace(2) %col1, align 16
+  %s1 = shufflevector <4 x float> %p, <4 x float> undef, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
+  %r1 = fmul <4 x float> %v1, %s1
+  %col2 = getelementptr <4 x float>, ptr addrspace(2) %m, i64 2
+  %v2 = load <4 x float>, ptr addrspace(2) %col2, align 16
+  %s2 = shufflevector <4 x float> %p, <4 x float> undef, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
+  %r2 = fmul <4 x float> %v2, %s2
+  %col3 = getelementptr <4 x float>, ptr addrspace(2) %m, i64 3
+  %v3 = load <4 x float>, ptr addrspace(2) %col3, align 16
+  %s3 = shufflevector <4 x float> %p, <4 x float> undef, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
+  %r3 = fmul <4 x float> %v3, %s3
+  %xy = fadd <4 x float> %r0, %r1
+  %zw = fadd <4 x float> %r2, %r3
+  %q = fadd <4 x float> %xy, %zw
+  %a = insertvalue <{ <4 x float>, <4 x float> }> undef, <4 x float> %q, 0
+  %b = insertvalue <{ <4 x float>, <4 x float> }> %a, <4 x float> %c, 1
+  ret <{ <4 x float>, <4 x float> }> %b
+}

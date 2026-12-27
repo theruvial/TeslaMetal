@@ -1,0 +1,82 @@
+//! A fragment function's depth output stored as Metal stores it (`StageIoPlan::depth`), over
+//! the owned fixture `engine/rfb_viewports` (`rfb_depth` writes a depth; `rfb_full` and
+//! `rfb_position` write none):
+//!
+//! - On every profile, `rfb_depth` kills the invocation of a positive NaN, which fails Metal's
+//!   depth test: one `if` whose arm kills. No module clamps the depth: past the viewport's range it
+//!   is the device's.
+//! - Every module passes L3 (`spirv-val` and requirements within the profile).
+//!
+//! What the depth stores is Metal probes 3 and 3b's. No GPU is used.
+
+use std::collections::BTreeMap;
+
+use crate::device::DeviceProfile;
+use crate::library::FunctionArtifact;
+use crate::pipeline::link::{link, LinkInputs};
+use crate::pipeline::lower_inputs::LoweringInputs;
+use crate::pipeline::relocate::relocate;
+use crate::pipeline::testing::{compile_with, engine_dir, llvm_assemble, spirv_insts};
+use crate::spirv::testing::check_words_valid;
+
+/// The bitcode of `engine/rfb_viewports.ll`.
+fn fixture() -> Vec<u8> {
+    llvm_assemble(&engine_dir().join("rfb_viewports.ll"))
+}
+
+/// Link `a` alone, relocate it, and run L3; its relocated words.
+fn validate(a: &FunctionArtifact, p: &DeviceProfile) -> Vec<u32> {
+    let linked = link(&[a], &LinkInputs::standalone(), p).unwrap_or_else(|e| panic!("link: {e}"));
+    let words = relocate(a, &linked.table).expect("relocate");
+    check_words_valid(&words, &a.requirements, p).unwrap_or_else(|e| panic!("L3: {e}"));
+    words
+}
+
+/// How many instructions of each opcode `words` (a SPIR-V module) holds.
+fn opcodes(words: &[u32]) -> BTreeMap<u32, usize> {
+    let mut counts = BTreeMap::new();
+    for inst in spirv_insts(words) {
+        *counts.entry(inst[0] & 0xffff).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// `OpKill` and `OpTerminateInvocation`, one of which the kill is.
+const KILLS: [u32; 2] = [252, 4416];
+
+/// How many instructions of `op` `c` holds.
+fn count(c: &BTreeMap<u32, usize>, op: u32) -> usize {
+    c.get(&op).copied().unwrap_or(0)
+}
+
+/// How many kills `c` holds.
+fn kills(c: &BTreeMap<u32, usize>) -> usize {
+    KILLS.iter().map(|op| count(c, *op)).sum()
+}
+
+/// A positive NaN depth kills the invocation on every profile (ANV stores a NaN as 0 and writes
+/// its color, where Metal's depth test fails it):
+/// one kill in `rfb_depth`, none in the functions that write no depth.
+#[test]
+fn a_positive_nan_depth_kills_on_every_profile() {
+    let bc = fixture();
+    let inputs = LoweringInputs::new();
+    for stem in [
+        "amd-780m-radv",
+        "lavapipe",
+        "nvidia-rtx50-linux",
+        "moltenvk-m3",
+        "intel-irisxe-rplp-anv",
+    ] {
+        let p = crate::pipeline::testing::profile(stem).expect(stem);
+        for (entry, expected) in [("rfb_depth", 1), ("rfb_full", 0), ("rfb_position", 0)] {
+            let a = compile_with(&bc, entry, &p, &inputs)
+                .unwrap_or_else(|e| panic!("{stem} {entry}: {e}"));
+            assert_eq!(
+                kills(&opcodes(&validate(&a, &p))),
+                expected,
+                "{stem} {entry}"
+            );
+        }
+    }
+}

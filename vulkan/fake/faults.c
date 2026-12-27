@@ -1,0 +1,114 @@
+/* Replay each framework boundary, including error unwind, without a timer
+ * thread. A fresh diagnostic connection must see the first loss unchanged. */
+#include "fake.h"
+#include "raw.h"
+
+static int replay(int test) {
+ int rc=raw_run(test,test,"faults",fake_kill);
+ char name[32];
+ snprintf(name,sizeof(name),"faults/raw-%d.json",test);
+ assert(!remove(name));
+ if (test==6) {
+   remove("faults/raw-clear.bin");
+   remove("faults/raw-triangle.bin");
+ }
+ return rc;
+}
+static void loss(enum injection inject,unsigned reason) {
+ boot(3);
+ hw.inject=inject;
+ assert(replay(5)!=0);
+ assert(dev.s.lost && dev.s.reason==reason && hw.ns<2000000000ull);
+ if (inject!=HANG_TLB) assert(dev.pending && dev.s.bound);
+ if (inject==CORRUPT || inject==UNOWNED || inject==READONLY)
+   assert(hw.denied==1 && !hw.copies && !*phys(LIMIT-4096));
+ unsigned writes=hw.writes;
+ assert(dev.pages[0]);
+ uint32_t id;
+ assert(!gpu_open(&dev,&id));
+ _Alignas(8) struct tvk_hdr h={TVK_MAGIC,TVK_ABI_VERSION,TVK_OP_STATUS,sizeof(h),0};
+ struct gpu_status snapshot;
+ assert(!gpu_request(&dev,id,&h,sizeof(h),&snapshot,sizeof(snapshot)));
+ assert(snapshot.lost && snapshot.reason==reason && snapshot.reg[0]==0x200);
+ h.op=TVK_OP_CYCLE;
+ assert(gpu_request(&dev,id,&h,sizeof(h),NULL,0)==TVK_E_DEVICE);
+ assert(!gpu_close(&dev,id));
+ assert(hw.writes==writes && dev.pages[0]);
+}
+
+static void test_sizes_and_close(void) {
+ boot(1);
+ uint32_t id;
+ assert(!gpu_open(&dev,&id));
+ _Alignas(8) struct tvk_hdr h={TVK_MAGIC,TVK_ABI_VERSION,TVK_OP_CYCLE,sizeof(h),0};
+ assert(gpu_request(&dev,id,&h,sizeof(h),NULL,0)==TVK_E_PERM);
+ assert(!gpu_close(&dev,id) && !hw.writes);
+ boot(2);
+ assert(!replay(2));
+ assert(replay(3)!=0 && !dev.s.up);
+ boot(3);
+ hw.inject=UNSAFE;
+ assert(replay(3)!=0 && !hw.writes && !dev.s.lost);
+ hw.inject=NONE;
+ assert(!gpu_open(&dev,&id));
+ struct tvk_buffer_create_req q={
+   .hdr={TVK_MAGIC,TVK_ABI_VERSION,TVK_OP_BUFFER_CREATE,sizeof(q),0},
+   .size=4096,.align=4096,.domain=TVK_DOMAIN_GART
+ };
+ struct tvk_buffer_reply r;
+ for (unsigned n=0;n<sizeof(q);n++)
+   assert(gpu_request(&dev,id,&q,n,&r,sizeof(r))==TVK_E_INVALID);
+ assert(gpu_request(&dev,id,&q,sizeof(q),&r,sizeof(r)-1)==TVK_E_INVALID);
+ q.size=UINT64_MAX;
+ assert(gpu_request(&dev,id,&q,sizeof(q),&r,sizeof(r))!=TVK_OK);
+ assert(!hw.writes);
+ q.size=4096;
+ assert(!gpu_request(&dev,id,&q,sizeof(q),&r,sizeof(r)));
+ uint32_t other;
+ assert(!gpu_open(&dev,&other));
+ struct tvk_wait_req wait={
+   .hdr={TVK_MAGIC,TVK_ABI_VERSION,TVK_OP_WAIT,sizeof(wait),0},
+   .handle=r.handle,.timeout_ns=TVK_MAX_WAIT_NS+1
+ };
+ assert(gpu_request(&dev,other,&wait,sizeof(wait),NULL,0)==TVK_E_INVALID);
+ assert(!gpu_close(&dev,other));
+ _Alignas(8) struct tvk_handle_req close_bo={
+   {TVK_MAGIC,TVK_ABI_VERSION,TVK_OP_BUFFER_CLOSE,sizeof(close_bo),0},r.handle,0
+ };
+ assert(!gpu_request(&dev,id,&close_bo,sizeof(close_bo),NULL,0));
+ assert(gpu_request(&dev,id,&close_bo,sizeof(close_bo),NULL,0)!=TVK_OK);
+ assert(!gpu_close(&dev,id));
+ assert(gpu_close(&dev,id)!=TVK_OK);
+ expect_no_clients();
+}
+
+void faults(const int *alloc,const int *calls) {
+ test_sizes_and_close();
+ puts("passed boot levels, unsafe display, bad sizes, double close");
+ loss(STALL,GET); loss(MISS,0x4068000); loss(MMU,FAULT);
+ loss(CORRUPT,FAULT); loss(HANG_TLB,0x100c80);
+ loss(UNOWNED,FAULT); loss(READONLY,FAULT);
+ boot(3);
+ hw.inject=DOWN;
+ assert(replay(5)!=0 && dev.s.lost && dev.s.reason==0x200);
+ puts("passed stalled GET, missing fence, MMU, substituted PTE, TLB timeout, unowned and read-only copy targets, teardown failure");
+ boot(3);
+ int failures=0,deaths=0;
+ for (int test=1;test<=7;test++) {
+   for (int i=1;i<=alloc[test];i++) {
+     allocations=0; fail_at=i;
+     assert(replay(test)!=0 && allocations>=i);
+     expect_no_clients(); failures++;
+   }
+   fail_at=0;
+   for (int i=1;i<=calls[test];i++) {
+     events=0; die_at=i;
+     unsigned kills=hw.kills;
+     assert(replay(test)!=0 && events>=i && hw.kills>kills);
+     expect_no_clients(); deaths++;
+   }
+   die_at=0;
+   assert(!replay(test)); expect_no_clients();
+ }
+ printf("passed %d allocation failures and %d client deaths across tests 1-7\n",failures,deaths);
+}

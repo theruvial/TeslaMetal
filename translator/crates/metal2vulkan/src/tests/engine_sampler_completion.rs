@@ -1,0 +1,261 @@
+//! Sampler and texture completion end to end.
+//!
+//! Structural and L3 tests over the owned fixture `engine/sampling_completion`: every compiled
+//! module passes `spirv-val` under the profile and links through `pipeline::link`. The CPU
+//! interpreter does not model sampling, so no texel value is checked here; the pixel fetch's
+//! arithmetic (floor, clamp to edge, layer clamp) is checked structurally.
+//!
+//! - A sampler selected among a runtime and a constexpr sampler is a switch at the use with one
+//!   combined binding per candidate; in a fragment function its implicit-LOD sample takes the
+//!   hoisted gradients.
+//! - Outside a fragment function a bias and a minimum-LOD clamp select an explicit level; an LOD
+//!   query there answers Metal's measured level: the clamped one is the minimum level its
+//!   sampler's pushed resource ID's word states, bounded by the texture's last level.
+//! - A dynamic offset on a sample through any other sampler is the `Offset` operand, the value
+//!   Metal applies, where the profile has `maintenance8` and `shaderImageGatherExtended`, and a
+//!   typed refusal naming the missing ones elsewhere (replacing the refusal).
+
+use crate::device::requirements::VkFeature;
+use crate::library::FunctionArtifact;
+use crate::pipeline::artifact::PrecisionNote;
+use crate::pipeline::testing::{
+    compile, compiled, engine_dir, link_and_validate, llvm_assemble, moltenvk, uses,
+};
+use crate::spirv::testing::committed_profiles;
+
+/// The entries of `engine/sampling_completion` that compile on every profile.
+const LOWERED: [&str; 7] = [
+    "sample_mixed_samplers",
+    "fragment_mixed_samplers",
+    "sample_pixel_nearest",
+    "fragment_select_pixel",
+    "sample_pixel_zero",
+    "sample_bias_kernel",
+    "vertex_bias",
+];
+
+fn fixture() -> Vec<u8> {
+    llvm_assemble(&engine_dir().join("sampling_completion.ll"))
+}
+
+/// The instructions of a SPIR-V module: opcode and word offset.
+fn insts(words: &[u32]) -> Vec<(u16, usize)> {
+    let mut out = Vec::new();
+    let mut i = 5;
+    while i < words.len() {
+        let n = (words[i] >> 16) as usize;
+        out.push(((words[i] & 0xFFFF) as u16, i));
+        i += n.max(1);
+    }
+    out
+}
+
+fn count(a: &FunctionArtifact, op: u16) -> usize {
+    insts(&a.module.words)
+        .iter()
+        .filter(|(o, _)| *o == op)
+        .count()
+}
+
+/// The number of `OpExtInst` of GLSL.std.450 instruction `inst`.
+fn glsl(a: &FunctionArtifact, inst: u32) -> usize {
+    let w = &a.module.words;
+    insts(w)
+        .iter()
+        .filter(|(o, at)| *o == OP_EXT_INST && w.get(at + 4) == Some(&inst))
+        .count()
+}
+
+const OP_EXT_INST: u16 = crate::spv::Op::ExtInst as u16;
+const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = crate::spv::Op::ImageSampleImplicitLod as u16;
+const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = crate::spv::Op::ImageSampleExplicitLod as u16;
+const OP_IMAGE_FETCH: u16 = crate::spv::Op::ImageFetch as u16;
+const OP_IMAGE_GATHER: u16 = crate::spv::Op::ImageGather as u16;
+const OP_DPDX: u16 = crate::spv::Op::DPdx as u16;
+const OP_DPDY: u16 = crate::spv::Op::DPdy as u16;
+const OP_BIT_FIELD_S_EXTRACT: u16 = crate::spv::Op::BitFieldSExtract as u16;
+const OP_SWITCH: u16 = crate::spv::Op::Switch as u16;
+const OP_IMAGE_QUERY_LEVELS: u16 = crate::spv::Op::ImageQueryLevels as u16;
+const OP_IMAGE_QUERY_LOD: u16 = crate::spv::Op::ImageQueryLod as u16;
+const GLSL_FLOOR: u32 = 8;
+const GLSL_FMIN: u32 = 37;
+const GLSL_FMAX: u32 = 40;
+const GLSL_FCLAMP: u32 = 43;
+const GLSL_SCLAMP: u32 = 45;
+
+/// Every entry compiles and passes L3 on every committed profile, `lod_query_kernel`, a runtime
+/// sampler's clamped LOD query, among them.
+#[test]
+fn every_entry_compiles_or_refuses_on_every_profile() {
+    let bc = fixture();
+    for (stem, p) in committed_profiles().expect("profiles") {
+        for entry in LOWERED {
+            let a = compile(&bc, entry, &p).unwrap_or_else(|e| panic!("{entry} on {stem}: {e}"));
+            link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{entry} on {stem}: L3: {e}"));
+        }
+        let a = compile(&bc, "lod_query_kernel", &p)
+            .unwrap_or_else(|e| panic!("lod_query_kernel on {stem}: {e}"));
+        link_and_validate(&a, &p).unwrap_or_else(|e| panic!("lod_query_kernel on {stem}: L3: {e}"));
+        // `Offset` on a sample needs `maintenance8` and `shaderImageGatherExtended`. A profile
+        // without either takes the dynamic offset as `ConstOffset` arms: one switch on its dynamic
+        // lane's low four bits, and 16 samples, each with its level and a `ConstOffset` and none
+        // with `Offset`; the module needs neither feature (a function past the arms' bound is
+        // refused, `engine_offset_arms`).
+        let armed = stem == "runtime-floor";
+        let a = compile(&bc, "sample_dynamic_offset", &p)
+            .unwrap_or_else(|e| panic!("sample_dynamic_offset on {stem}: {e}"));
+        link_and_validate(&a, &p)
+            .unwrap_or_else(|e| panic!("sample_dynamic_offset on {stem}: L3: {e}"));
+        let masks = operand_masks(&a, OP_IMAGE_SAMPLE_EXPLICIT_LOD, 5);
+        let needs = [
+            VkFeature::Maintenance8,
+            VkFeature::ShaderImageGatherExtended,
+        ]
+        .map(|f| a.requirements.features.contains(&f));
+        if armed {
+            assert_eq!(count(&a, OP_SWITCH), 1, "{stem}");
+            assert_eq!(masks, [MASK_LOD | MASK_CONST_OFFSET; 16], "{stem}");
+            assert_eq!(needs, [false; 2], "{stem}");
+        } else {
+            assert_eq!(count(&a, OP_SWITCH), 0, "{stem}");
+            assert_eq!(masks, [MASK_LOD | MASK_OFFSET], "{stem}");
+            assert_eq!(needs, [true; 2], "{stem}");
+        }
+    }
+}
+
+/// The kernel's clamped LOD query compiles and passes L3: it reads its sampler slot's pushed
+/// resource ID against the texture's last level, and makes no
+/// `OpImageQueryLod`.
+#[test]
+fn a_kernels_clamped_lod_query_reads_the_samplers_word() {
+    let bc = fixture();
+    for stem in ["lavapipe", "moltenvk-m3"] {
+        let p = crate::pipeline::testing::profile(stem).unwrap_or_else(|e| panic!("{stem}: {e}"));
+        let a = compiled(&bc, "lod_query_kernel", &p);
+        assert_eq!(uses(&a, "sampler.query_level"), 1, "{stem}");
+        assert_eq!(count(&a, OP_IMAGE_QUERY_LOD), 0, "{stem}");
+        assert_eq!(count(&a, OP_IMAGE_QUERY_LEVELS), 1, "{stem}");
+        assert_eq!(glsl(&a, GLSL_FMIN), 1, "{stem}");
+    }
+}
+
+/// In a fragment function the implicit-LOD sample through the selected sampler takes gradients
+/// hoisted before the switch (one `DPdx`/`DPdy` pair, no implicit sample), and the gather through
+/// it is an ordinary switch.
+#[test]
+fn a_selected_sampler_in_a_fragment_hoists_its_gradients() {
+    let bc = fixture();
+    let a = compiled(&bc, "fragment_mixed_samplers", &moltenvk());
+    assert_eq!(uses(&a, "sampler.sample_hoisted_grad.switch"), 1);
+    assert_eq!(uses(&a, "sampler.sample.switch"), 1);
+    assert_eq!(count(&a, OP_IMAGE_SAMPLE_IMPLICIT_LOD), 0);
+    assert_eq!(count(&a, OP_IMAGE_SAMPLE_EXPLICIT_LOD), 2);
+    assert_eq!(count(&a, OP_IMAGE_GATHER), 2);
+    assert_eq!((count(&a, OP_DPDX), count(&a, OP_DPDY)), (1, 1));
+    assert!(a.precision.contains(&PrecisionNote::GradFromBias));
+}
+
+/// A switch whose arms all fetch holds nothing tangled, so no gradient is hoisted.
+#[test]
+fn a_switch_of_pixel_fetches_hoists_nothing() {
+    let bc = fixture();
+    let a = compiled(&bc, "fragment_select_pixel", &moltenvk());
+    assert_eq!(uses(&a, "sampler.sample.switch"), 1);
+    assert_eq!(count(&a, OP_IMAGE_FETCH), 2);
+    assert_eq!((count(&a, OP_DPDX), count(&a, OP_DPDY)), (0, 0));
+    assert!(!a.precision.contains(&PrecisionNote::GradFromBias));
+}
+
+/// A nearest pixel sampler that clamps to zero keeps the sample, because its out-of-range texel
+/// depends on the bound pixel format, and hands the device's normalized sampler its texel's
+/// centre, `(floor(x) + 0.5) / N` (`PixelPosition::Texel`; the constexpr sampler's element of the
+/// identity sampler arrays is a normalized sampler): the device's nearest filter reads exactly that
+/// texel, with no `PixelSamplerScaling`.
+#[test]
+fn a_clamp_to_zero_pixel_sampler_samples_its_texel_centre() {
+    let bc = fixture();
+    let a = compiled(&bc, "sample_pixel_zero", &moltenvk());
+    assert_eq!(count(&a, OP_IMAGE_FETCH), 0);
+    assert_eq!(uses(&a, "sampler.pixel_texel"), 1);
+    assert!(glsl(&a, GLSL_FLOOR) > 0);
+    assert!(!a.precision.contains(&PrecisionNote::PixelSamplerScaling));
+}
+
+/// The image-operand masks of every instruction `op` of the module, the mask being operand word
+/// `at` of the instruction.
+fn operand_masks(a: &FunctionArtifact, op: u16, at: usize) -> Vec<u32> {
+    let w = &a.module.words;
+    insts(w)
+        .iter()
+        .filter(|(o, _)| *o == op)
+        .map(|(_, i)| w.get(i + at).copied().unwrap_or(0))
+        .collect()
+}
+
+const MASK_LOD: u32 = 0x2;
+const MASK_CONST_OFFSET: u32 = 0x8;
+const MASK_OFFSET: u32 = 0x10;
+
+/// A dynamic offset on a sample through a runtime sampler is the `Offset` operand beside its
+/// explicit level, the value Metal applies (its low four bits sign-extended by one
+/// `OpBitFieldSExtract`, in `[-8, 7]`); the module needs `maintenance8` and
+/// `shaderImageGatherExtended`, which the profile's check admitted.
+#[test]
+fn a_dynamic_sample_offset_is_an_offset_operand_of_its_low_four_bits() {
+    let bc = fixture();
+    let a = compiled(&bc, "sample_dynamic_offset", &moltenvk());
+    assert_eq!(uses(&a, "sampler.sample"), 1);
+    assert_eq!(
+        operand_masks(&a, OP_IMAGE_SAMPLE_EXPLICIT_LOD, 5),
+        [MASK_LOD | MASK_OFFSET]
+    );
+    assert_eq!(glsl(&a, GLSL_SCLAMP), 0);
+    assert_eq!(count(&a, OP_BIT_FIELD_S_EXTRACT), 1);
+    for f in [
+        VkFeature::Maintenance8,
+        VkFeature::ShaderImageGatherExtended,
+    ] {
+        assert!(a.requirements.features.contains(&f), "{f:?}");
+    }
+}
+
+/// Outside a fragment function a bias and a minimum-LOD clamp select an explicit level: the whole
+/// bias (Metal does not clamp it to `maxSamplerLodBias`), bounded below by the clamp; no `MinLod`
+/// operand, so the kernel needs no `shaderResourceMinLod` (it compiles on every profile, above).
+#[test]
+fn bias_and_clamp_outside_a_fragment_are_explicit_levels() {
+    let bc = fixture();
+    let a = compiled(&bc, "sample_bias_kernel", &moltenvk());
+    assert_eq!(uses(&a, "sampler.sample_base_level"), 3);
+    assert_eq!(count(&a, OP_IMAGE_SAMPLE_EXPLICIT_LOD), 3);
+    assert_eq!(count(&a, OP_IMAGE_SAMPLE_IMPLICIT_LOD), 0);
+    // Two biases (one dynamic, one constant), unclamped, and two minimum-LOD clamps. Each of the
+    // three samples' one `FClamp` is the extended-range decode's clamp of its code space
+    // (`lower::texture::extended_unorm`).
+    assert_eq!(glsl(&a, GLSL_FCLAMP), 3);
+    assert_eq!(glsl(&a, GLSL_FMAX), 2);
+    let v = compiled(&bc, "vertex_bias", &moltenvk());
+    assert_eq!(uses(&v, "sampler.sample_base_level"), 1);
+    assert_eq!(count(&v, OP_IMAGE_SAMPLE_IMPLICIT_LOD), 0);
+}
+
+/// The owned fixture `engine/mip_level_sampling` reaches the two strategies its authored cases
+/// run over a mipmapped texture: a kernel's sample with a bias and no level is an explicit level
+/// (`sampler.sample_base_level`), and a fragment function's sample with neither is the device's
+/// implicit level (`sampler.sample_implicit`). On a profile that filters linearly in the shader the
+/// kernel's sample is `sampler.linear` instead, so the names are the M3's; the inventory covers
+/// every profile's compile.
+#[test]
+fn the_mip_fixture_reaches_the_base_level_and_implicit_strategies() {
+    let bc = llvm_assemble(&engine_dir().join("mip_level_sampling.ll"));
+    let p = moltenvk();
+    let names = |a: &FunctionArtifact| a.strategies.entries.keys().cloned().collect::<Vec<_>>();
+    let k = compiled(&bc, "mip_bias_kernel", &p);
+    assert_eq!(uses(&k, "sampler.sample_base_level"), 1, "{:?}", names(&k));
+    assert_eq!(count(&k, OP_IMAGE_SAMPLE_EXPLICIT_LOD), 1);
+    assert_eq!(count(&k, OP_IMAGE_SAMPLE_IMPLICIT_LOD), 0);
+    let f = compiled(&bc, "mip_implicit_fragment", &p);
+    assert_eq!(uses(&f, "sampler.sample_implicit"), 1, "{:?}", names(&f));
+    assert_eq!(count(&f, OP_IMAGE_SAMPLE_IMPLICIT_LOD), 1);
+}

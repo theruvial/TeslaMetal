@@ -1,0 +1,47 @@
+#!/bin/bash
+# Run on the Mac. Compiles and links only: nothing here opens the driver or the GPU.
+#   ./build-on-mac.sh metal         Vulkan library, translator, Metal layer, tests, demo (into build/)
+#   ./build-on-mac.sh metal layer   the same, keeping the Vulkan library already in build/
+#   ./build-on-mac.sh live          the Vulkan live programs (vulkan/build-on-mac.sh live)
+#   ./build-on-mac.sh kext          the kernel extension and raw tool; does not load anything
+set -euo pipefail
+cd "$(dirname "$0")"
+case "${1:-}" in
+    live|kext) exec bash vulkan/build-on-mac.sh "$1" ;;
+    metal) ;;
+    *) echo "usage: build-on-mac.sh metal [layer]|live|kext" >&2; exit 2 ;;
+esac
+mkdir -p build
+if [[ "${2:-}" != layer ]]; then
+    rm -f build/libvulkan_tesla.dylib
+    (cd vulkan && python3 -B build-tools/build.py --output ../build)
+fi
+[[ -f build/libvulkan_tesla.dylib ]] || { echo "build/libvulkan_tesla.dylib is missing" >&2; exit 1; }
+rm -f build/*TVKMetal*.dylib build/libtvk_m2v.dylib build/tvk-metal-*
+arch=(-arch x86_64 -mmacosx-version-min=12.0 -march=core2)
+common=("${arch[@]}" -O2 -fobjc-arc -fblocks -Wall -Wextra -Wno-unused-function -Wl,-rpath,@loader_path)
+inc=(-Ivulkan/mesa/include -Itranslator/crates/tvk-m2v -Imetal -Ivulkan/driver -Ivulkan/big)
+# The translator keeps its own dynamic library because of its licence (GPL/LGPL).
+clang "${arch[@]}" -dynamiclib -Wl,-force_load,translator/libtvk_m2v.a \
+    '-Wl,-exported_symbol,_tvk_m2v_*' -install_name @rpath/libtvk_m2v.dylib -o build/libtvk_m2v.dylib
+# The presenter the Vulkan library also builds, under other class names so one process
+# can hold both, and with weak references so a layer can own its presenter.
+clang "${arch[@]}" -O2 -fobjc-arc -fblocks -Wall -Wextra -Wno-unused-function "${inc[@]}" \
+    -DTVKGPUPresenter=TVKMetalPresenter -DTVKGPUTick=TVKMetalTick -DTVK_LAYER_REF=__weak \
+    -c vulkan/driver/tvk_layer.m -o build/metal-presenter.o
+clang "${common[@]}" "${inc[@]}" -dynamiclib metal/TVKMetal.m build/metal-presenter.o build/libtvk_m2v.dylib \
+    -Wl,-exported_symbol,_TVKMetalCreateDevice -Wl,-exported_symbol,_TVKMetalCreateLayer \
+    -install_name @rpath/libTVKMetal.dylib -framework Foundation -framework Metal \
+    -framework QuartzCore -framework CoreGraphics -framework AppKit -framework IOSurface \
+    -framework CoreVideo -o build/libTVKMetal.dylib
+clang "${common[@]}" "${inc[@]}" -dynamiclib metal/Insert.m build/libTVKMetal.dylib \
+    -install_name @rpath/libTVKMetalInsert.dylib -framework Foundation -framework Metal \
+    -o build/libTVKMetalInsert.dylib
+bash metal/tests/build.sh
+clang "${arch[@]}" -O2 -Wall -Wextra "${inc[@]}" metal/tests/translate.c build/libtvk_m2v.dylib \
+    -Wl,-rpath,@loader_path -o build/tvk-metal-translate
+./build/tvk-metal-translate
+clang "${common[@]}" "${inc[@]}" metal/tests/descriptors.m build/libTVKMetal.dylib build/libtvk_m2v.dylib -framework Foundation -framework Metal \
+    -o build/tvk-metal-descriptors
+./build/tvk-metal-descriptors
+echo "Built build/. No GPU access was made."

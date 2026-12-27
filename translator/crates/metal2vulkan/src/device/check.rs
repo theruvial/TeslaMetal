@@ -1,0 +1,279 @@
+//! `requirements ⊆ profile` and profile queries used by lowering.
+//!
+//! The finalize verifier derives a module's [`Requirements`] from what it contains; this check
+//! says whether the profile enabled all of it. A failure after `select` is a translator bug
+//! (`Internal(RequirementsExceedProfile)`), because selection only chooses what the profile has.
+//! Every feature must be enabled, every property present, and the float-controls independence must
+//! admit the modes each entry point declares. The SPIR-V capabilities and extensions are not
+//! looked at here: `spirv::requirements` states them as the features, extensions and properties
+//! they need.
+
+use crate::device::derive::{usage_class, UsageClass};
+use crate::device::enables::stage_flag_feature;
+use crate::device::profile::{DeviceProfile, Independence};
+use crate::device::requirements::{
+    FormatUsage, Requirements, VkLimit, VkProperty, WITHOUT_FORMAT_CAPABILITIES,
+};
+use crate::error::{Capability, Error, Feature, Unsupported};
+use crate::vk;
+
+/// How a limit compares with a requirement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Direction {
+    /// The device value must be at least the requirement (`max*` limits).
+    AtLeast,
+    /// The device value must be at most the requirement (alignments, `minSubgroupSize`).
+    AtMost,
+}
+
+impl DeviceProfile {
+    /// Whether the profile enabled everything `req` needs. Returns the first missing capability
+    /// in a fixed order (API version, features, extensions, properties, independence, limits,
+    /// formats, stage flags). A storage capability without a format is enabled by its feature or
+    /// by the formats' own bits (`DeviceProfile::without_format_by_format_bits`), and missing as
+    /// its feature.
+    pub fn check(&self, req: &Requirements) -> Result<(), Capability> {
+        let f = self.fields();
+        if let Some(v) = req.api_version {
+            if v > f.api_version {
+                return Err(Capability::ApiVersion(v));
+            }
+        }
+        if let Some(&x) = req.features.difference(&f.enabled.features).next() {
+            return Err(Capability::Feature(x));
+        }
+        for (capability, feature) in WITHOUT_FORMAT_CAPABILITIES {
+            if req.spirv_capabilities.contains(&capability)
+                && !f.enabled.features.contains(&feature)
+                && !self.without_format_by_format_bits()
+            {
+                return Err(Capability::Feature(feature));
+            }
+        }
+        if let Some(&x) = req.extensions.difference(&f.enabled.extensions).next() {
+            return Err(Capability::Extension(x));
+        }
+        if let Some(&x) = req.properties.difference(&f.enabled.properties).next() {
+            return Err(Capability::Property(x));
+        }
+        for (required, available, [partial, all]) in [
+            (
+                req.denorm_independence,
+                f.float_controls.denorm_independence,
+                [
+                    VkProperty::DenormIndependence32BitOnly,
+                    VkProperty::DenormIndependenceAll,
+                ],
+            ),
+            (
+                req.rounding_independence,
+                f.float_controls.rounding_independence,
+                [
+                    VkProperty::RoundingIndependence32BitOnly,
+                    VkProperty::RoundingIndependenceAll,
+                ],
+            ),
+        ] {
+            if !available.admits(required) {
+                let missing = if required == Independence::All {
+                    all
+                } else {
+                    partial
+                };
+                return Err(Capability::Property(missing));
+            }
+        }
+        for (&limit, &required) in &req.limits {
+            if let Some(over) = self.over(limit, required) {
+                return Err(over);
+            }
+        }
+        for &(format, usage) in &req.formats {
+            if !self.supports_format(format, usage) {
+                return Err(Capability::Format { format, usage });
+            }
+        }
+        for flag in &req.stage_flags {
+            let feature = stage_flag_feature(*flag);
+            if !f.enabled.features.contains(&feature) {
+                return Err(Capability::Feature(feature));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `format` supports `usage` on this profile.
+    pub fn supports_format(&self, format: vk::Format, usage: FormatUsage) -> bool {
+        let f = self.fields();
+        let table = match usage_class(usage) {
+            UsageClass::Vertex => &f.vertex_formats,
+            UsageClass::Storage => &f.storage_formats,
+            UsageClass::Image => &f.image_formats,
+        };
+        table
+            .formats
+            .get(&format)
+            .is_some_and(|usages| usages.contains(&usage))
+    }
+
+    /// What the profile lacks where `required` is past its `limit`: the limit, `required`, and the
+    /// device's value, in the unit [`Requirements::limits`] uses.
+    pub(crate) fn over(&self, limit: VkLimit, required: u64) -> Option<Capability> {
+        let (available, direction) = self.limit(limit);
+        let ok = match direction {
+            Direction::AtLeast => available >= required,
+            Direction::AtMost => available <= required,
+        };
+        (!ok).then_some(Capability::Limit {
+            limit,
+            required,
+            available,
+        })
+    }
+
+    /// `required` within the profile's `limit`, else `feature`'s refusal naming what
+    /// [`over`](Self::over) states.
+    pub(crate) fn within(
+        &self,
+        feature: Feature,
+        limit: VkLimit,
+        required: u64,
+    ) -> Result<(), Error> {
+        match self.over(limit, required) {
+            Some(over) => Err(Unsupported::needs(feature, over).into()),
+            None => Ok(()),
+        }
+    }
+
+    /// A limit's value, in the unit [`Requirements::limits`] uses, and how requirements compare
+    /// with it. Signed offset minima are reported as magnitudes (a requirement of 8 means
+    /// "offsets down to -8"); float limits are reported rounded down to an integer.
+    fn limit(&self, limit: VkLimit) -> (u64, Direction) {
+        use Direction::{AtLeast, AtMost};
+        let l = &self.fields().limits;
+        let sg = &self.fields().subgroup;
+        let up = |v: u32| (u64::from(v), AtLeast);
+        let float = |bits: u32| {
+            let v = f32::from_bits(bits);
+            (if v > 0.0 { v.floor() as u64 } else { 0 }, AtLeast)
+        };
+        let magnitude = |v: i32| (u64::from(v.unsigned_abs()), AtLeast);
+        match limit {
+            VkLimit::MaxComputeWorkGroupSize(axis) => up(l
+                .max_compute_work_group_size
+                .get(usize::from(axis))
+                .copied()
+                .unwrap_or(0)),
+            VkLimit::MaxComputeWorkGroupInvocations => up(l.max_compute_work_group_invocations),
+            VkLimit::MaxComputeSharedMemorySize => up(l.max_compute_shared_memory_size),
+            // `minSubgroupSize` and `maxSubgroupSize` are the device's, the size range of every
+            // stage that can pin a size; a device that can pin none has only its API size.
+            VkLimit::MinSubgroupSize => (u64::from(sg.pinnable_sizes().min), AtMost),
+            VkLimit::MaxSubgroupSize => up(sg.pinnable_sizes().max),
+            VkLimit::MaxPushConstantsSize => up(l.max_push_constants_size),
+            VkLimit::MaxBoundDescriptorSets => up(l.max_bound_descriptor_sets),
+            VkLimit::MaxPerStageDescriptorSamplers => up(l.max_per_stage_descriptor_samplers),
+            VkLimit::MaxPerStageDescriptorUniformBuffers => {
+                up(l.max_per_stage_descriptor_uniform_buffers)
+            }
+            VkLimit::MaxPerStageDescriptorStorageBuffers => {
+                up(l.max_per_stage_descriptor_storage_buffers)
+            }
+            VkLimit::MaxPerStageDescriptorSampledImages => {
+                up(l.max_per_stage_descriptor_sampled_images)
+            }
+            VkLimit::MaxPerStageDescriptorStorageImages => {
+                up(l.max_per_stage_descriptor_storage_images)
+            }
+            VkLimit::MaxPerStageResources => up(l.max_per_stage_resources),
+            VkLimit::MaxDescriptorSetUniformBuffers => up(l.max_descriptor_set_uniform_buffers),
+            VkLimit::MaxDescriptorSetStorageBuffers => up(l.max_descriptor_set_storage_buffers),
+            VkLimit::MaxPerStageDescriptorUpdateAfterBindSampledImages => {
+                up(l.max_per_stage_descriptor_update_after_bind_sampled_images)
+            }
+            VkLimit::MaxDescriptorSetUpdateAfterBindSampledImages => {
+                up(l.max_descriptor_set_update_after_bind_sampled_images)
+            }
+            VkLimit::MaxPerStageUpdateAfterBindResources => {
+                up(l.max_per_stage_update_after_bind_resources)
+            }
+            VkLimit::MaxUpdateAfterBindDescriptorsInAllPools => {
+                up(l.max_update_after_bind_descriptors_in_all_pools)
+            }
+            VkLimit::MaxSamplerLodBias => float(l.max_sampler_lod_bias_bits),
+            VkLimit::MinTexelOffset => magnitude(l.min_texel_offset),
+            VkLimit::MaxTexelOffset => up(l.max_texel_offset),
+            VkLimit::MinTexelGatherOffset => magnitude(l.min_texel_gather_offset),
+            VkLimit::MaxTexelGatherOffset => up(l.max_texel_gather_offset),
+            VkLimit::MaxVertexInputAttributes => up(l.max_vertex_input_attributes),
+            VkLimit::MaxVertexInputBindings => up(l.max_vertex_input_bindings),
+            VkLimit::MaxVertexOutputComponents => up(l.max_vertex_output_components),
+            VkLimit::MaxTessellationGenerationLevel => up(l.max_tessellation_generation_level),
+            VkLimit::MaxTessellationEvaluationOutputComponents => {
+                up(l.max_tessellation_evaluation_output_components)
+            }
+            VkLimit::MaxFragmentInputComponents => up(l.max_fragment_input_components),
+            VkLimit::MaxFragmentOutputAttachments => up(l.max_fragment_output_attachments),
+            VkLimit::MaxFragmentDualSrcAttachments => up(l.max_fragment_dual_src_attachments),
+            VkLimit::MaxColorAttachments => up(l.max_color_attachments),
+            VkLimit::MaxClipDistances => up(l.max_clip_distances),
+            VkLimit::MaxCullDistances => up(l.max_cull_distances),
+            VkLimit::MaxCombinedClipAndCullDistances => up(l.max_combined_clip_and_cull_distances),
+            VkLimit::MaxVertexAttribDivisor => up(l.max_vertex_attrib_divisor),
+            VkLimit::MaxMultiviewViewCount => up(l.max_multiview_view_count),
+            VkLimit::MaxPerStageDescriptorAccelerationStructures => {
+                up(l.max_per_stage_descriptor_acceleration_structures)
+            }
+            VkLimit::MaxDescriptorSetAccelerationStructures => {
+                up(l.max_descriptor_set_acceleration_structures)
+            }
+            VkLimit::FunctionStorageBytesPerThread => (self.fields().function_storage, AtLeast),
+            VkLimit::MaxMeshOutputVertices => up(l.mesh.max_mesh_output_vertices),
+            VkLimit::MaxMeshOutputPrimitives => up(l.mesh.max_mesh_output_primitives),
+            VkLimit::MaxMeshOutputComponents => up(l.mesh.max_mesh_output_components),
+            VkLimit::MaxTaskSharedMemorySize => up(l.mesh.max_task_shared_memory_size),
+            VkLimit::MaxMeshSharedMemorySize => up(l.mesh.max_mesh_shared_memory_size),
+            VkLimit::MaxMeshOutputLayers => up(l.mesh.max_mesh_output_layers),
+            VkLimit::MaxMeshOutputMemorySize => up(l.mesh.max_mesh_output_memory_size),
+            VkLimit::MaxMeshPayloadAndOutputMemorySize => {
+                up(l.mesh.max_mesh_payload_and_output_memory_size)
+            }
+            VkLimit::MaxTaskPayloadSize => up(l.mesh.max_task_payload_size),
+            VkLimit::MaxTaskPayloadAndSharedMemorySize => {
+                up(l.mesh.max_task_payload_and_shared_memory_size)
+            }
+            VkLimit::MaxMeshPayloadAndSharedMemorySize => {
+                up(l.mesh.max_mesh_payload_and_shared_memory_size)
+            }
+        }
+    }
+
+    /// What a pipeline of modules needing `a` and `b` needs: the sets' unions, the stricter
+    /// independence, and per limit the stricter value in the limit's direction (the larger for
+    /// `max*` limits, the smaller for alignments and minima).
+    pub fn union_requirements(&self, a: &Requirements, b: &Requirements) -> Requirements {
+        let stricter = |x: Independence, y: Independence| if x.admits(y) { x } else { y };
+        let mut out = a.clone();
+        out.api_version = a.api_version.max(b.api_version);
+        out.spirv_capabilities
+            .extend(b.spirv_capabilities.iter().copied());
+        out.spirv_extensions
+            .extend(b.spirv_extensions.iter().copied());
+        out.features.extend(b.features.iter().copied());
+        out.extensions.extend(b.extensions.iter().copied());
+        out.properties.extend(b.properties.iter().copied());
+        out.formats.extend(b.formats.iter().copied());
+        out.stage_flags.extend(b.stage_flags.iter().copied());
+        out.denorm_independence = stricter(a.denorm_independence, b.denorm_independence);
+        out.rounding_independence = stricter(a.rounding_independence, b.rounding_independence);
+        for (&limit, &v) in &b.limits {
+            let merged = match (out.limits.get(&limit), self.limit(limit).1) {
+                (None, _) => v,
+                (Some(&w), Direction::AtLeast) => w.max(v),
+                (Some(&w), Direction::AtMost) => w.min(v),
+            };
+            out.limits.insert(limit, merged);
+        }
+        out
+    }
+}

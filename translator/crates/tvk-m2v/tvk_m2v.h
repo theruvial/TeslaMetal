@@ -1,0 +1,81 @@
+#ifndef TVK_M2V_H
+#define TVK_M2V_H
+#include <stdint.h>
+#include <stddef.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef struct TVKLib TVKLib;
+typedef struct TVKPipe TVKPipe;
+typedef struct {
+    const char *name, *reflection; /* UTF-8, JSON */
+    uint32_t stage; /* 1 vertex, 2 fragment, 3 kernel, 0 other */
+} TVKFn;
+typedef struct {
+    uint32_t format, offset, buffer; /* MTLVertexFormat, zero for unused */
+} TVKAttr;
+typedef struct {
+    uint32_t stride, step, rate; /* MTLVertexStepFunction */
+} TVKLayout;
+typedef struct {
+    uint32_t color, depth; /* MTLPixelFormat */
+    TVKAttr attributes[31];
+    TVKLayout layouts[31];
+} TVKRender;
+typedef struct {
+    const uint32_t *words;
+    size_t bytes;
+    const char *entry;
+} TVKStage;
+typedef struct {
+    uint32_t binding, buffer, stride, rate;
+} TVKVertexBinding;
+typedef struct {
+    uint32_t location, binding, format, offset;
+} TVKVertexAttr;
+typedef struct {
+    uint32_t set, binding, type, count, stages, buffer; /* buffer = UINT32_MAX for heap */
+} TVKBinding;
+typedef struct {
+    uint32_t stages, offset, size;
+} TVKRange;
+enum { TVK_ADDRESS=1, TVK_TEXTURE, TVK_SAMPLER, TVK_OFFSET, TVK_LEVELS, TVK_LEVEL_BASE,
+       TVK_DISPATCH, TVK_ZERO, TVK_SIZE, TVK_BOUNDS };
+typedef struct {
+    uint32_t stages, offset, size, kind, index, alignment, minimum; /* minimum=0 if dynamic */
+} TVKPush;
+typedef struct {
+    uint32_t id, kind; /* 1,2,3 = local X,Y,Z; 4 = X*Y*Z */
+} TVKSpec;
+typedef struct {
+    TVKStage vertex, fragment, compute;
+    size_t nvb, nva, nbinding, nrange, npush, nspec;
+    const TVKVertexBinding *vb;
+    const TVKVertexAttr *va;
+    const TVKBinding *bindings;
+    const TVKRange *ranges;
+    const TVKPush *push;
+    const TVKSpec *spec;
+    const char *json; /* layout, interface, vertex_input, dependencies, stages */
+} TVKOutput;
+/* All error arguments must have 1024 writable bytes, or be NULL.
+ * Returned views are borrowed until the corresponding free. Length limit 16 MiB.
+ * Use live handles and do not race with free. */
+uint32_t tvk_m2v_abi(void);
+TVKLib *tvk_m2v_open(const void *, size_t, char *error);
+size_t tvk_m2v_count(const TVKLib *);
+const TVKFn *tvk_m2v_function(const TVKLib *, size_t index);
+void tvk_m2v_close(TVKLib *);
+TVKPipe *tvk_m2v_render(const TVKLib *v, size_t vi, const TVKLib *f, size_t fi,
+                        const TVKRender *, char *error);
+TVKPipe *tvk_m2v_compute(const TVKLib *, size_t index, char *error);
+const TVKOutput *tvk_m2v_output(const TVKPipe *);
+void tvk_m2v_free(TVKPipe *);
+#ifdef __cplusplus
+}
+#endif
+#endif
+
+
+
+

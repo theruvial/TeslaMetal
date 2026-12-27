@@ -1,0 +1,1185 @@
+//! Link: binding numbers, locations, spec ids, the pipeline layout, and pipeline-wide limits.
+//!
+//! Link assigns only numbers inside fixed storage classes; nothing it produces changes which
+//! instructions a function contains. It reads each stage's link contract (`StageInterface`), never
+//! the words:
+//!
+//! - **Bindings.** Every descriptor binding symbol of every stage is numbered densely in set 0 in
+//!   [`ResourceSlot`] order (stage, kind, index), so the layout has no hole and no two Metal
+//!   argument tables collide. Each binding lists exactly the Vulkan stage of the stage that
+//!   declares it (`StageInterface::vk_stage`: a post-tessellation vertex function's is the
+//!   evaluation stage), as does each push constant range.
+//! - **The heap**. Set 1 exists exactly when some stage declares a heap array
+//!   (`ResourceKind::Heap`): the same layout for every pipeline ([`identity_set`]), the sampled-
+//!   and storage-image arrays, the three sampler arrays and the two texel-buffer arrays, each
+//!   element the resource whose resource ID holds its index (`docs/RESOURCE-ID.md`), every class
+//!   a stage declares a variable of its descriptor type's binding, `PARTIALLY_BOUND |
+//!   UPDATE_AFTER_BIND | UPDATE_UNUSED_WHILE_PENDING` in an `UPDATE_AFTER_BIND_POOL` set, so one
+//!   heap set serves every command buffer.
+//! - **Input attachments.** Set 3 exists exactly when the fragment stage reads an input attachment
+//!   (`ResourceKind::InputAttachment`, `VariantKey::input_attachments`): binding `c` colour `c`'s,
+//!   of input attachment index `c` ([`INPUT_ATTACHMENT_SET`]). Sets 1 and 2 are then held empty
+//!   where no stage reads a heap array or a second plane.
+//! - **Specialization ids** are numbered densely in [`SpecKey`] order over the pipeline; a key two
+//!   stages declare gets one id.
+//! - **Locations** ([`varyings`]) from each stage's stage-IO contract: attributes densely by index,
+//!   colors at their attachment, varyings by user key from the vertex side, packed into components
+//!   when the dense numbering exceeds the interface limits.
+//! - **Pipeline-wide limits**: the `maxDescriptorSet*` sums over stages and
+//!   `maxBoundDescriptorSets`. A breach is `Unsupported{DescriptorCount}` naming the limit, never
+//!   a code change. Per-stage limits are `select`'s.
+//! - **Render state** ([`vertex`], [`graphics`]): `VertexInputState` and `GraphicsState` from the
+//!   descriptor, checked against the vertex stage's compiled fetch projection, with the fragment
+//!   stage's framebuffer fetch through pushed textures, and the
+//!   precision notes of the formats fixed-function vertex input converts for the vertex stage
+//!   (`vertex::fixed_function_notes`), which the module, shared by every such format, cannot
+//!   record, with the measured properties a conversion relies on in place of a note. A mesh
+//!   render pipeline has an object stage when it has an object function, its mesh stage, and a
+//!   fragment stage exactly when it rasterizes; its `GraphicsState` is a render pipeline's with the
+//!   mesh stage in the vertex stage's place, and it has no vertex input.
+
+pub mod contract;
+pub mod graphics;
+pub mod mesh;
+pub mod tessellation;
+pub mod varyings;
+pub mod vertex;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
+
+use crate::budget::Meter;
+use crate::cache::VariantKey;
+use crate::device::requirements::{Requirements, VkLimit};
+use crate::device::DeviceProfile;
+use crate::error::{DescriptorError, Error, Feature, IdentityCause, Unsupported};
+use crate::library::FunctionArtifact;
+use crate::metal;
+use crate::pipeline::artifact::{
+    PrecisionNote, SpecConstant, SpecializationLayout, StageModule, StrategyCensus,
+};
+use crate::pipeline::descriptor::{
+    ColorAttachmentDescriptor, MeshPipelineDescriptor, RenderPipelineDescriptor,
+    TessellationDescriptor, VertexDescriptor,
+};
+use crate::pipeline::graphics::GraphicsState;
+use crate::pipeline::interface::{PipelineInterface, StageDescriptor, StageInterface};
+use crate::pipeline::layout::{
+    BindingSource, DescriptorBinding, DescriptorSetLayout, PipelineLayout, PushConstantRange,
+};
+use crate::pipeline::stage_io::StageBuiltin;
+use crate::pipeline::sym::{
+    HandleClass, PushField, ResourceKind, ResourceSlot, SlotClass, SlotRef, SpecKey, Stage,
+};
+use crate::pipeline::sym::{Symbol, VaryingKey};
+use crate::pipeline::vertex::VertexInputState;
+use crate::spirv::ir::TypedModule;
+use crate::spirv::serialize::{SymbolTable, ENTRY_NAME};
+use crate::vk;
+
+use tessellation::control::Control;
+
+/// What link assigned.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkTable {
+    /// `(set, binding)` of each descriptor binding symbol.
+    pub bindings: BTreeMap<ResourceSlot, (u32, u32)>,
+    /// `(location, component)` of each varying.
+    pub locations: BTreeMap<VaryingKey, (u32, u32)>,
+    /// The `SpecId` of each specialization key.
+    pub spec: BTreeMap<SpecKey, u32>,
+}
+
+impl SymbolTable for LinkTable {
+    fn resolve(&self, sym: &Symbol) -> Option<u32> {
+        match sym {
+            Symbol::Binding(r) => self.bindings.get(r).map(|b| b.1),
+            Symbol::DescriptorSet(r) => self.bindings.get(r).map(|b| b.0),
+            Symbol::Location(k) => self.locations.get(k).map(|l| l.0),
+            Symbol::Component(k) => self.locations.get(k).map(|l| l.1),
+            Symbol::SpecId(k) => self.spec.get(k).copied(),
+        }
+    }
+}
+
+/// The pipeline-level inputs of link.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum LinkInputs {
+    /// One function linked alone (per-function tests and validation): any stage; varyings are
+    /// numbered by the stage-only scheme; no vertex input or graphics state.
+    #[default]
+    Standalone,
+    /// A compute pipeline: exactly one kernel.
+    Compute,
+    /// A render pipeline: a vertex stage, then a fragment stage when rasterization is enabled.
+    Render(Box<RenderLinkInputs>),
+    /// A mesh render pipeline: an object stage when it has an object function, its mesh stage,
+    /// then a fragment stage exactly when rasterization is enabled. Its fixed-function state is
+    /// a render pipeline's without a vertex descriptor, tessellation or amplification.
+    Mesh(Box<RenderLinkInputs>),
+}
+
+impl LinkInputs {
+    /// One function linked alone.
+    pub fn standalone() -> LinkInputs {
+        LinkInputs::Standalone
+    }
+
+    /// A compute pipeline.
+    pub fn compute() -> LinkInputs {
+        LinkInputs::Compute
+    }
+
+    /// A render pipeline of `desc`'s fixed-function state under `variant`. Every attribute is
+    /// pulled under [`VariantKey::pulled_attributes`] and for a descriptor made for indirect command
+    /// buffers
+    /// (`supportIndirectCommandBuffers`), as their vertex stage is compiled.
+    pub fn render_variant(desc: &RenderPipelineDescriptor, variant: &VariantKey) -> LinkInputs {
+        let mut r = RenderLinkInputs::from(desc);
+        r.pull_every = variant.pulled_attributes || desc.support_indirect_command_buffers;
+        LinkInputs::Render(Box::new(r))
+    }
+
+    /// A mesh render pipeline of `desc`'s fixed-function state.
+    pub fn mesh(desc: &MeshPipelineDescriptor) -> LinkInputs {
+        LinkInputs::Mesh(Box::new(RenderLinkInputs::from(desc)))
+    }
+}
+
+/// The fixed-function part of a render pipeline descriptor that link maps (the stage sources
+/// are compiled before link).
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderLinkInputs {
+    pub vertex_descriptor: Option<VertexDescriptor>,
+    pub color_attachments: [Option<ColorAttachmentDescriptor>; 8],
+    pub depth_format: Option<metal::PixelFormat>,
+    pub stencil_format: Option<metal::PixelFormat>,
+    pub raster_sample_count: u32,
+    pub alpha_to_coverage: bool,
+    pub alpha_to_one: bool,
+    pub rasterization_enabled: bool,
+    pub input_primitive_topology: metal::PrimitiveTopologyClass,
+    /// The variant pulls every attribute (`vertex::vertex_fetch_projection_for`'s `pull_every`):
+    /// `VariantKey::pulled_attributes` and a pipeline made for indirect command buffers
+    /// (`RenderPipelineDescriptor::support_indirect_command_buffers`), whose vertex stage is
+    /// compiled so.
+    pub pull_every: bool,
+    /// `maxVertexAmplificationCount`.
+    pub max_vertex_amplification_count: u32,
+    /// The descriptor's tessellation state: read when the vertex stage is a post-tessellation
+    /// vertex function (`None`: Metal's defaults), ignored otherwise.
+    pub tessellation: Option<TessellationDescriptor>,
+    /// `textureWriteRoundingMode`: the color writes the fragment stage rounds by.
+    pub texture_write_rounding_mode: metal::TextureWriteRoundingMode,
+}
+
+impl RenderLinkInputs {
+    /// Metal's defaults: one sample, rasterization on, no attachments, no vertex descriptor.
+    pub fn new() -> RenderLinkInputs {
+        RenderLinkInputs {
+            vertex_descriptor: None,
+            color_attachments: Default::default(),
+            depth_format: None,
+            stencil_format: None,
+            raster_sample_count: 1,
+            alpha_to_coverage: false,
+            alpha_to_one: false,
+            rasterization_enabled: true,
+            input_primitive_topology: metal::PrimitiveTopologyClass::Unspecified,
+            pull_every: false,
+            max_vertex_amplification_count: 1,
+            tessellation: None,
+            texture_write_rounding_mode: metal::TextureWriteRoundingMode::TowardZero,
+        }
+    }
+
+    /// These inputs as link reads them where the fragment function writes color 0's alpha as one
+    /// itself (`color_writes::opaque_color`): Vulkan's alpha to one off, and color 0's blend
+    /// factors those of a source alpha of one. `None` where Vulkan's alpha to one is Metal's, or
+    /// the pipeline has none.
+    pub(crate) fn opaque(&self, p: &DeviceProfile) -> Option<RenderLinkInputs> {
+        if !self.alpha_to_one {
+            return None;
+        }
+        let colors = &self.color_attachments;
+        let color_attachments =
+            crate::pipeline::color_writes::opaque_color(colors, self.alpha_to_coverage, p)?;
+        Some(RenderLinkInputs {
+            color_attachments,
+            alpha_to_one: false,
+            ..self.clone()
+        })
+    }
+}
+
+impl Default for RenderLinkInputs {
+    fn default() -> RenderLinkInputs {
+        RenderLinkInputs::new()
+    }
+}
+
+impl From<&RenderPipelineDescriptor> for RenderLinkInputs {
+    fn from(d: &RenderPipelineDescriptor) -> RenderLinkInputs {
+        RenderLinkInputs {
+            vertex_descriptor: d.vertex_descriptor.clone(),
+            color_attachments: d.color_attachments,
+            depth_format: d.depth_format,
+            stencil_format: d.stencil_format,
+            raster_sample_count: d.raster_sample_count,
+            alpha_to_coverage: d.alpha_to_coverage,
+            alpha_to_one: d.alpha_to_one,
+            rasterization_enabled: d.rasterization_enabled,
+            input_primitive_topology: d.input_primitive_topology,
+            pull_every: false,
+            max_vertex_amplification_count: d.max_vertex_amplification_count,
+            tessellation: d.tessellation,
+            texture_write_rounding_mode: d.texture_write_rounding_mode,
+        }
+    }
+}
+
+impl From<&MeshPipelineDescriptor> for RenderLinkInputs {
+    fn from(d: &MeshPipelineDescriptor) -> RenderLinkInputs {
+        RenderLinkInputs {
+            color_attachments: d.color_attachments,
+            depth_format: d.depth_format,
+            stencil_format: d.stencil_format,
+            raster_sample_count: d.raster_sample_count,
+            alpha_to_coverage: d.alpha_to_coverage,
+            alpha_to_one: d.alpha_to_one,
+            rasterization_enabled: d.rasterization_enabled,
+            max_vertex_amplification_count: d.max_vertex_amplification_count,
+            texture_write_rounding_mode: d.texture_write_rounding_mode,
+            ..RenderLinkInputs::new()
+        }
+    }
+}
+
+/// What link produces for one pipeline.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Linked {
+    pub table: LinkTable,
+    pub layout: PipelineLayout,
+    /// Empty except for a render pipeline.
+    pub vertex_input: VertexInputState,
+    /// The precision notes of the vertex stage's fixed-function attributes under this pipeline's
+    /// vertex descriptor (`vertex::fixed_function_notes`), sorted: the compile API adds them to the
+    /// vertex stage's notes. Empty but for a render pipeline whose vertex input converts a
+    /// format otherwise than Metal's fetch may.
+    pub vertex_notes: Vec<PrecisionNote>,
+    /// The precision notes of the pipeline's fixed-function fragment operations under its graphics
+    /// state (`graphics::coverage_notes`) and of the device's conversions of its fragment
+    /// function's float outputs under its color attachments (`color_writes::conversion_notes`),
+    /// sorted: the compile API adds them to the fragment stage's notes. Empty but for a render
+    /// pipeline that covers by alpha (`PrecisionNote::DeviceAlphaCoverage`) or whose fragment
+    /// function writes a float output to an attachment whose format converts it.
+    pub fragment_notes: Vec<PrecisionNote>,
+    pub interface: PipelineInterface,
+    /// `Some` exactly for a render pipeline.
+    pub graphics: Option<GraphicsState>,
+    /// The specialization constants of each stage, with their link-assigned ids, in stage order.
+    pub specialization: Vec<(Stage, SpecializationLayout)>,
+    /// The synthesized control stage of a tessellation pipeline, with its push fields placed: the
+    /// compile API builds its vertex and control stages from it.
+    pub control: Option<Control>,
+    /// The launcher task stage of a mesh render pipeline without an object function
+    /// ([`mesh::Launcher`]), with its push field placed: the compile API builds it.
+    pub launcher: Option<mesh::Launcher>,
+}
+
+impl SymbolTable for Linked {
+    fn resolve(&self, sym: &Symbol) -> Option<u32> {
+        self.table.resolve(sym)
+    }
+}
+
+/// A render pipeline's fragment function pushes after its vertex function: its push fields
+/// start at or past the vertex function's end (`push::fragment_base`: past the control stage's
+/// range behind a post-tessellation function that pushes nothing), which the floor's one range
+/// gives where the fragment compiled under its vertex function's
+/// `CompiledFunction::fragment_push_base`. `InvalidDescriptor(PushBase)` where it does not.
+fn check_push_base(ifaces: &[&StageInterface]) -> Result<(), Error> {
+    let [vertex, fragment, ..] = ifaces else {
+        return Ok(());
+    };
+    if vertex.stage != Stage::Vertex || fragment.stage != Stage::Fragment {
+        return Ok(());
+    }
+    let vertex_end = crate::lower::push::fragment_base(&vertex.push, vertex.tessellation.is_some());
+    match fragment.push.push_range {
+        Some((start, _)) if start < vertex_end => {
+            Err(Error::InvalidDescriptor(DescriptorError::PushBase {
+                fragment: start,
+                vertex_end,
+            }))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Link the stages of one pipeline (see the module docs). `stages` are in pipeline order
+/// (vertex, then fragment).
+pub fn link(
+    stages: &[&FunctionArtifact],
+    inputs: &LinkInputs,
+    p: &DeviceProfile,
+) -> Result<Linked, Error> {
+    let ifaces: Vec<&StageInterface> = stages.iter().map(|a| &a.interface).collect();
+    check_stages(&ifaces, inputs)?;
+    check_push_base(&ifaces)?;
+    // A render pipeline whose vertex function is post-tessellation adds the synthesized vertex
+    // and control stages: the control stage's factor and patch index buffers and push range.
+    let plan = match (inputs, ifaces.first().and_then(|i| i.tessellation)) {
+        (LinkInputs::Render(r), Some(stage)) => {
+            tessellation::check_fragment(ifaces.get(1).copied())?;
+            let records = (ifaces.first()).is_some_and(|i| {
+                (i.push.fields.iter()).any(|f| f.field == PushField::IndirectRecords)
+            });
+            Some(tessellation::control_plan(
+                r.tessellation.as_ref(),
+                (stage, records),
+                r.max_vertex_amplification_count,
+                p,
+            )?)
+        }
+        _ => None,
+    };
+    // A mesh function reads its payload within its object function's.
+    if let LinkInputs::Mesh(_) = inputs {
+        mesh::payload(&ifaces)?;
+    }
+    let mut table = LinkTable::default();
+    let mut layout = layout(&ifaces, &mut table, p)?;
+    let control = match plan {
+        Some(mut control) => {
+            let (bytes, align) = control.push_bytes();
+            control.push_offset = tessellation::push_offset(
+                &layout.push_constants,
+                (bytes, align),
+                Feature::Tessellation,
+                p,
+            )?;
+            layout.push_constants.push(PushConstantRange {
+                stages: vk::ShaderStageFlags::TESSELLATION_CONTROL,
+                offset: control.push_offset,
+                size: bytes,
+            });
+            Some(control)
+        }
+        None => None,
+    };
+    // A mesh render pipeline without an object function draws through the launcher.
+    let launcher = match inputs {
+        LinkInputs::Mesh(_) => mesh::Launcher::plan(&ifaces, &mut layout.push_constants, p)?,
+        _ => None,
+    };
+    let specialization = specialize(&ifaces, &mut table)?;
+    table.locations = varyings::assign(stages, p)?;
+    let mut interface = pipeline_interface(&ifaces);
+    // The address form's control stage states its push fields as the vertex stage's.
+    if let Some(control) = &control {
+        interface.push.push(control.placement());
+    }
+    // The launcher states its field as the object stage's, first.
+    if let Some(l) = &launcher {
+        interface.push.insert(0, l.placement());
+    }
+    let mut vertex_notes = Vec::new();
+    let mut fragment_notes = Vec::new();
+    let (vertex_input, graphics) = match inputs {
+        LinkInputs::Render(r) => {
+            let vs = ifaces.first().ok_or_else(|| missing_stage(Stage::Vertex))?;
+            let vi = match control {
+                Some(_) => tessellation::vertex_input_state(vs, r.vertex_descriptor.as_ref())?,
+                None => {
+                    let vi = vertex::vertex_input_state(
+                        vs,
+                        r.vertex_descriptor.as_ref(),
+                        r.pull_every,
+                        &table.locations,
+                        p,
+                    )?;
+                    vertex_notes = vertex::fixed_function_notes(vs, r.vertex_descriptor.as_ref())?;
+                    vi
+                }
+            };
+            let ts = control.as_ref().map(Control::state);
+            let fragment = stages.get(1).copied();
+            let opaque = r.opaque(p);
+            let (r, opaque) = (opaque.as_ref().unwrap_or(r), opaque.is_some());
+            let gs = render_state((r, opaque), vs, fragment, &vi, ts, p)?;
+            fragment_notes = conversion_notes(r, fragment, p);
+            (vi, Some(gs))
+        }
+        // The mesh stage stands in the vertex stage's place; the fragment stage follows it.
+        LinkInputs::Mesh(r) => {
+            let at = ifaces
+                .iter()
+                .position(|i| i.stage == Stage::Mesh)
+                .ok_or_else(|| missing_stage(Stage::Mesh))?;
+            let vi = VertexInputState::default();
+            let fragment = stages.get(at + 1).copied();
+            let opaque = r.opaque(p);
+            let (r, opaque) = (opaque.as_ref().unwrap_or(r), opaque.is_some());
+            let mut gs = render_state((r, opaque), ifaces[at], fragment, &vi, None, p)?;
+            gs.topology = graphics::mesh_topology(&stages[at].module.words);
+            fragment_notes = conversion_notes(r, fragment, p);
+            (vi, Some(gs))
+        }
+        LinkInputs::Standalone | LinkInputs::Compute => (VertexInputState::default(), None),
+    };
+    if let Some(gs) = &graphics {
+        fragment_notes.extend(graphics::coverage_notes(gs));
+        fragment_notes.sort_unstable();
+        fragment_notes.dedup();
+    }
+    // Totality: every relocation of every stage resolves. A miss is a link bug.
+    for a in stages {
+        if let Some((sym, _)) = a
+            .module
+            .relocs
+            .iter()
+            .find(|(s, _)| table.resolve(s).is_none())
+        {
+            return Err(crate::error::invariant(format!(
+                "link table misses {sym:?}"
+            )));
+        }
+    }
+    Ok(Linked {
+        table,
+        layout,
+        vertex_input,
+        vertex_notes,
+        fragment_notes,
+        interface,
+        graphics,
+        specialization,
+        control,
+        launcher,
+    })
+}
+
+/// The graphics state of a render or mesh render pipeline whose geometry stage (its vertex or
+/// mesh stage) is `geometry`, with its fragment stage's; `opaque` where the fragment function writes
+/// color 0's alpha as one (`RenderLinkInputs::opaque`, whose inputs `r` then is).
+fn render_state(
+    (r, opaque): (&RenderLinkInputs, bool),
+    geometry: &StageInterface,
+    fragment: Option<&FunctionArtifact>,
+    vi: &VertexInputState,
+    ts: Option<crate::pipeline::graphics::TessellationState>,
+    p: &DeviceProfile,
+) -> Result<GraphicsState, Error> {
+    let fs = fragment.map(|f| &f.interface);
+    let mut gs = graphics::graphics_state(r, (geometry, fs), vi, ts, p)?;
+    // The color writes the fragment rounds against this pipeline's attachments, once the
+    // descriptor's checks of its outputs passed.
+    crate::pipeline::color_writes::check(fragment, r, opaque, p)?;
+    gs.color_outputs = color_outputs(fs)?;
+    gs.interpolates_at_sample =
+        fragment.is_some_and(|f| graphics::interpolates_at_sample(&f.module.words));
+    Ok(gs)
+}
+
+/// The notes of the device's conversions of fragment stage `fragment`'s float outputs under the
+/// color attachments of render or mesh render pipeline `r` (`color_writes::conversion_notes`),
+/// sorted: the pipeline's, outside the module pipelines of other formats of the same words
+/// share.
+fn conversion_notes(
+    r: &RenderLinkInputs,
+    fragment: Option<&FunctionArtifact>,
+    p: &DeviceProfile,
+) -> Vec<PrecisionNote> {
+    let modes = (
+        r.alpha_to_coverage,
+        r.alpha_to_one,
+        r.texture_write_rounding_mode,
+    );
+    crate::pipeline::color_writes::conversion_notes(fragment, &r.color_attachments, modes, p)
+}
+
+/// The color attachments fragment stage `fs` writes (`GraphicsState::color_outputs`), bit `n`
+/// for attachment `n`: those a first (index 0) color output of its function names. An index past
+/// the mask is no output link admits (`maxFragmentOutputAttachments` and Metal's eight colors are
+/// below it).
+fn color_outputs(fs: Option<&StageInterface>) -> Result<u32, Error> {
+    let mut outputs = fs
+        .into_iter()
+        .flat_map(|f| &f.io.outputs)
+        .filter_map(|o| match o.role {
+            crate::pipeline::stage_io::IoRole::Color {
+                attachment,
+                index: 0,
+            } => Some(attachment),
+            _ => None,
+        });
+    outputs.try_fold(0u32, |mask, color| {
+        1u32.checked_shl(color)
+            .map(|bit| mask | bit)
+            .ok_or_else(|| {
+                crate::error::invariant("a color output past the 32 attachments a mask holds")
+            })
+    })
+}
+
+fn missing_stage(stage: Stage) -> Error {
+    Error::InvalidDescriptor(DescriptorError::MissingStage { stage })
+}
+
+fn mismatch(expected: Stage, found: Stage) -> Error {
+    Error::InvalidDescriptor(DescriptorError::StageMismatch { expected, found })
+}
+
+/// The stages match the pipeline kind: one kernel; a vertex stage and a fragment stage exactly
+/// when rasterization is enabled; an optional object stage, a mesh stage, and a fragment stage
+/// exactly when rasterization is enabled; or any one stage alone. A rasterizing render
+/// pipeline's vertex stage writes its position (`DescriptorError::RasterizedVoidVertex`).
+fn check_stages(ifaces: &[&StageInterface], inputs: &LinkInputs) -> Result<(), Error> {
+    let stages: Vec<Stage> = ifaces.iter().map(|i| i.stage).collect();
+    match inputs {
+        LinkInputs::Standalone => match stages.as_slice() {
+            [_] => Ok(()),
+            [] => Err(missing_stage(Stage::Kernel)),
+            [first, rest @ ..] => Err(mismatch(*first, rest[0])),
+        },
+        LinkInputs::Compute => match stages.as_slice() {
+            [Stage::Kernel] => Ok(()),
+            [] => Err(missing_stage(Stage::Kernel)),
+            [Stage::Kernel, extra, ..] => Err(mismatch(Stage::Kernel, *extra)),
+            [other, ..] => Err(mismatch(Stage::Kernel, *other)),
+        },
+        // Metal asserts on a mesh pipeline without its mesh function, or without a fragment
+        // function where it rasterizes.
+        LinkInputs::Mesh(r) => {
+            let geometry = match stages.first() {
+                Some(Stage::Object) => &stages[1..],
+                _ => &stages[..],
+            };
+            let expected: &[Stage] = if r.rasterization_enabled {
+                &[Stage::Mesh, Stage::Fragment]
+            } else {
+                &[Stage::Mesh]
+            };
+            for (i, want) in expected.iter().enumerate() {
+                match geometry.get(i) {
+                    Some(s) if s == want => {}
+                    Some(s) => return Err(mismatch(*want, *s)),
+                    None => return Err(missing_stage(*want)),
+                }
+            }
+            match geometry.get(expected.len()) {
+                Some(extra) => Err(mismatch(*expected.last().unwrap_or(&Stage::Mesh), *extra)),
+                None => Ok(()),
+            }
+        }
+        LinkInputs::Render(r) => {
+            let expected: &[Stage] = if r.rasterization_enabled {
+                &[Stage::Vertex, Stage::Fragment]
+            } else {
+                &[Stage::Vertex]
+            };
+            for (i, want) in expected.iter().enumerate() {
+                match stages.get(i) {
+                    Some(s) if s == want => {}
+                    Some(s) => return Err(mismatch(*want, *s)),
+                    // A render pipeline with rasterization on may omit the fragment function.
+                    None if *want == Stage::Fragment => {}
+                    None => return Err(missing_stage(*want)),
+                }
+            }
+            if let Some(extra) = stages.get(expected.len()) {
+                return Err(mismatch(*expected.last().unwrap_or(&Stage::Vertex), *extra));
+            }
+            // Metal refuses a rasterizing pipeline whose vertex function returns `void`, the one
+            // vertex function without a position, which the compile read from its entry. Under
+            // OpenGL mode Metal makes it, and the compile links it with rasterization disabled
+            // (`private_state::unrasterized_void_vertex`).
+            let positioned = |iface: &StageInterface| {
+                (iface.io.builtins.iter()).any(|b| matches!(b, StageBuiltin::Position { .. }))
+            };
+            match ifaces.first() {
+                Some(vertex) if r.rasterization_enabled && !positioned(vertex) => Err(
+                    Error::InvalidDescriptor(DescriptorError::RasterizedVoidVertex),
+                ),
+                _ => Ok(()),
+            }
+        }
+    }
+}
+
+/// What feeds the binding of `slot`.
+fn binding_source(slot: ResourceSlot) -> BindingSource {
+    let metal = |class| SlotRef {
+        stage: slot.stage,
+        class,
+        index: slot.index,
+    };
+    match slot.kind {
+        ResourceKind::Buffer => BindingSource::Buffer(metal(SlotClass::Buffer)),
+        ResourceKind::Heap(_) => BindingSource::IdentityArray,
+        ResourceKind::AccelerationStructure(level) => BindingSource::AccelerationStructure {
+            slot: metal(SlotClass::Buffer),
+            level,
+        },
+        ResourceKind::InputAttachment(color) => BindingSource::InputAttachment(color),
+    }
+}
+
+/// One heap class's descriptor type and the slots that declare it.
+struct HeapDecl {
+    ty: vk::DescriptorType,
+    slots: Vec<ResourceSlot>,
+}
+
+/// Number every binding symbol densely in set 0, every heap array in set 1, the second-plane
+/// array in set 2 and each input attachment in set 3, build the layout, and check the
+/// pipeline-wide limits.
+fn layout(
+    ifaces: &[&StageInterface],
+    table: &mut LinkTable,
+    p: &DeviceProfile,
+) -> Result<PipelineLayout, Error> {
+    let mut decls: BTreeMap<ResourceSlot, (StageDescriptor, vk::ShaderStageFlags)> =
+        BTreeMap::new();
+    let mut heap: BTreeMap<HandleClass, HeapDecl> = BTreeMap::new();
+    let mut inputs: BTreeMap<u32, ResourceSlot> = BTreeMap::new();
+    for i in ifaces {
+        for d in &i.descriptors {
+            if d.slot.stage != i.stage {
+                return Err(crate::error::invariant(format!(
+                    "{:?} declares a binding of {:?}",
+                    i.stage, d.slot.stage
+                )));
+            }
+            if let ResourceKind::Heap(class) = d.slot.kind {
+                // A heap array's count is link's (the contract states 0); in
+                // Tesla fixed-bindings mode the contract states the fixed
+                // array length instead (TESLA.md): the texture length for an
+                // image class, the sampler length for a sampler class.
+                let want = if p.tesla_fixed_bindings() {
+                    match class {
+                        HandleClass::Sampler { .. } => crate::device::TESLA_FIXED_BINDINGS,
+                        _ => crate::device::TESLA_FIXED_TEXTURES,
+                    }
+                } else {
+                    0
+                };
+                if d.count != want {
+                    return Err(crate::error::invariant(format!(
+                        "heap binding {:?} with count {}",
+                        d.slot, d.count
+                    )));
+                }
+                let e = heap.entry(class).or_insert(HeapDecl {
+                    ty: d.ty,
+                    slots: Vec::new(),
+                });
+                if e.ty != d.ty || e.slots.contains(&d.slot) {
+                    return Err(crate::error::invariant(format!(
+                        "heap binding {:?} declared twice or as {:?}",
+                        d.slot, d.ty
+                    )));
+                }
+                e.slots.push(d.slot);
+                continue;
+            }
+            if let ResourceKind::InputAttachment(color) = d.slot.kind {
+                let one = d.ty == vk::DescriptorType::INPUT_ATTACHMENT && d.count == 1;
+                if !one || i.stage != Stage::Fragment || inputs.insert(color, d.slot).is_some() {
+                    return Err(crate::error::invariant(format!(
+                        "input attachment {:?} declared twice or as {:?}",
+                        d.slot, d.ty
+                    )));
+                }
+                continue;
+            }
+            let stage = i.vk_stage().flags();
+            match decls.get_mut(&d.slot) {
+                Some(_) => {
+                    return Err(crate::error::invariant(format!(
+                        "binding {:?} declared twice",
+                        d.slot
+                    )))
+                }
+                None => {
+                    decls.insert(d.slot, (*d, stage));
+                }
+            }
+        }
+    }
+    let mut bindings = Vec::with_capacity(decls.len());
+    for (n, (slot, (d, stages))) in decls.into_iter().enumerate() {
+        let binding = u32::try_from(n)
+            .map_err(|_| Error::from(crate::spirv::error::BuildError::IdSpaceExhausted))?;
+        // A kernel's constant-space argument bound as a uniform buffer
+        // (`DeviceProfile::binds_constant_buffers`) takes the uniform binding of its place, the
+        // storage binding's plus `KERNEL_BUFFER_BINDINGS`, as the device's set 0 lays them out.
+        let uniform = d.ty == vk::DescriptorType::UNIFORM_BUFFER
+            && slot.kind == ResourceKind::Buffer
+            && slot.stage == Stage::Kernel
+            && p.binds_constant_buffers();
+        let binding = match uniform {
+            true => binding + crate::device::KERNEL_BUFFER_BINDINGS,
+            false => binding,
+        };
+        table.bindings.insert(slot, (0, binding));
+        bindings.push(DescriptorBinding {
+            binding,
+            ty: d.ty,
+            count: d.count,
+            stages,
+            source: binding_source(slot),
+            flags: vk::DescriptorBindingFlags::empty(),
+        });
+    }
+    check_set_limits(&bindings, p)?;
+    let planes_set = second_plane_set(&heap, table, p)?;
+    let heap_set = match heap.is_empty() {
+        true => None,
+        false => Some(identity_set(&heap, table, p)?),
+    };
+    if planes_set.is_some() && heap_set.is_none() {
+        return Err(crate::error::invariant(
+            "a second-plane array without set 1's arrays".to_owned(),
+        ));
+    }
+    let input_set = input_attachment_set(&inputs, table);
+    let limits = &p.fields().limits;
+    // One set, two with the heap, three with the second planes, four with the input attachments
+    // (sets 1 and 2 then held empty where no stage reads a heap array or a second plane):
+    // `maxBoundDescriptorSets` is at least 4 on every Vulkan device; checked anyway.
+    let sets = match input_set.is_some() {
+        true => INPUT_ATTACHMENT_SET + 1,
+        false => 1 + u32::from(heap_set.is_some()) + u32::from(planes_set.is_some()),
+    };
+    p.within(
+        Feature::DescriptorCount,
+        VkLimit::MaxBoundDescriptorSets,
+        u64::from(sets),
+    )?;
+    let mut push_constants = Vec::new();
+    for i in ifaces {
+        if let Some((offset, size)) = i.push.push_range {
+            let end = u64::from(offset) + u64::from(size);
+            if size == 0 || end > u64::from(limits.max_push_constants_size) {
+                return Err(crate::error::invariant(format!(
+                    "{:?} push range [{offset}, {end}) outside the device's push-constant range",
+                    i.stage
+                )));
+            }
+            push_constants.push(PushConstantRange {
+                stages: i.vk_stage().flags(),
+                offset,
+                size,
+            });
+        }
+    }
+    let mut sets = vec![DescriptorSetLayout {
+        set: 0,
+        bindings,
+        flags: vk::DescriptorSetLayoutCreateFlags::empty(),
+    }];
+    sets.extend(heap_set);
+    sets.extend(planes_set);
+    // An ordered blend can read set 3 without a sampled texture in set 1.
+    if input_set.is_some() {
+        while sets.len() < INPUT_ATTACHMENT_SET as usize {
+            sets.push(DescriptorSetLayout {
+                set: sets.len() as u32,
+                bindings: Vec::new(),
+                flags: vk::DescriptorSetLayoutCreateFlags::empty(),
+            });
+        }
+    }
+    sets.extend(input_set);
+    Ok(PipelineLayout {
+        sets,
+        push_constants,
+    })
+}
+
+/// Each texture array of the identity domains' set 1, the sampled-image array (binding 0), the
+/// storage-image array (binding 1), the uniform texel-buffer array (binding 5) and the storage
+/// texel-buffer array (binding 6): one element per index a texture's resource ID may hold, the
+/// same index in each (`docs/RESOURCE-ID.md`). A power of two, so an argument buffer's texture
+/// index masked below it (`lower::access::handle`) is an element of each.
+pub(crate) const IDENTITY_TEXTURES: u32 = 65_536;
+const _: () = assert!(IDENTITY_TEXTURES.is_power_of_two());
+
+/// The sampled images of a layout with the second-plane array, sets 1 and 2
+/// ([`DeviceProfile::second_planes`](crate::device::DeviceProfile::second_planes)): the
+/// sampled-image array's textures and second elements, the uniform texel buffers, which count as
+/// sampled images, and the second planes, [`IDENTITY_TEXTURES`] each, and 256 elements more, which
+/// a consumer's second-plane array may hold past the textures' for elements of its own.
+pub(crate) const SECOND_PLANE_SAMPLED_IMAGES: u32 = 4 * IDENTITY_TEXTURES + 256;
+
+/// Set 1's storage images: the storage-image array's textures and the level elements past them, and
+/// the storage texel buffers, which count as storage images, [`IDENTITY_TEXTURES`] each.
+pub(crate) const IDENTITY_STORAGE_IMAGES: u32 = 3 * IDENTITY_TEXTURES;
+
+/// Set 1's sampler descriptors: each of the three sampler arrays' indices
+/// ([`IDENTITY_SAMPLERS`]) and the variants past them, as many.
+pub(crate) const IDENTITY_SAMPLER_DESCRIPTORS: u32 = 3 * 2 * IDENTITY_SAMPLERS;
+
+/// The set of the second-plane array, its binding 0, where the device holds it
+/// ([`DeviceProfile::second_planes`](crate::device::DeviceProfile::second_planes)): element `i`
+/// the sampled view of the second plane of the texture at index `i` whose format Metal holds in
+/// two planes, a null descriptor elsewhere. Only a layout whose stages read a second plane
+/// (`HandleClass::SecondPlane`) has it, after set 1; every other layout ends at set 1.
+pub const SECOND_PLANE_SET: u32 = 2;
+
+/// The set of a fragment function's input attachments, where its render pipeline is made against
+/// a render pass object that takes its colour attachments as input attachments too
+/// (`VariantKey::input_attachments`): binding `c` colour `c`'s input attachment, of input
+/// attachment index `c`, below [`IN_PLACE_COLORS`]. Only a layout whose fragment function reads
+/// one has it, after sets 1 and 2, which such a layout holds empty where its stages read no heap
+/// array or second plane.
+pub const INPUT_ATTACHMENT_SET: u32 = 3;
+
+/// The colour attachments a render pass object takes as input attachments of their own index
+/// (`VariantKey::input_attachments`): colours 0 to 3. Four is Vulkan's least
+/// `maxPerStageDescriptorInputAttachments` and `maxDescriptorSetInputAttachments`, so every device
+/// holds them and no limit decides it; a colour past them is read as without the input.
+pub const IN_PLACE_COLORS: u32 = 4;
+
+/// Bit 31 of a word a consumer pushes for an in-place read (`StageInterface::in_place_colors`,
+/// `StageInterface::in_place_textures`): set, the read takes the input attachment of its colour
+/// (`docs/RESOURCE-ID.md`, "In-place reads"); clear, the element the word names, as without it.
+pub const IN_PLACE: u32 = 1 << 31;
+
+/// Where an in-place texture slot's word holds the colour whose input attachment it reads: bits 24
+/// to 26, below [`IN_PLACE`]. Bits 0 to 23 still hold the slot's element's index, which its size,
+/// level and sample-count queries read (`docs/RESOURCE-ID.md`).
+pub const IN_PLACE_COLOR_SHIFT: u32 = 24;
+
+/// The low word of an in-place texture slot's resource ID, which a consumer pushes for a slot of
+/// `StageInterface::in_place_textures` whose texture reads colour `color`'s input attachment in
+/// place: [`IN_PLACE`], `color` at [`IN_PLACE_COLOR_SHIFT`], and the texture's own `index` below
+/// them, which the slot's queries read (`docs/RESOURCE-ID.md`, "In-place reads"). A guest's
+/// resource ID never holds it.
+pub const fn in_place_word(index: u32, color: u32) -> u32 {
+    IN_PLACE | color << IN_PLACE_COLOR_SHIFT | index
+}
+
+/// Set 3, the input attachments ([`INPUT_ATTACHMENT_SET`]), where the fragment stage reads one
+/// (`ResourceKind::InputAttachment`): binding `c` colour `c`'s input attachment, one descriptor of
+/// the fragment stage, partially bound, since a consumer writes only those its render pass takes.
+fn input_attachment_set(
+    inputs: &BTreeMap<u32, ResourceSlot>,
+    table: &mut LinkTable,
+) -> Option<DescriptorSetLayout> {
+    if inputs.is_empty() {
+        return None;
+    }
+    let bindings = (inputs.iter())
+        .map(|(&color, slot)| {
+            table.bindings.insert(*slot, (INPUT_ATTACHMENT_SET, color));
+            DescriptorBinding {
+                binding: color,
+                ty: vk::DescriptorType::INPUT_ATTACHMENT,
+                count: 1,
+                stages: vk::ShaderStageFlags::FRAGMENT,
+                source: BindingSource::InputAttachment(color),
+                flags: vk::DescriptorBindingFlags::PARTIALLY_BOUND,
+            }
+        })
+        .collect();
+    Some(DescriptorSetLayout {
+        set: INPUT_ATTACHMENT_SET,
+        bindings,
+        flags: vk::DescriptorSetLayoutCreateFlags::empty(),
+    })
+}
+
+/// Each sampler array of the identity domains' set 1: bindings 2, 3 and 4, one element per index a
+/// sampler's resource ID may hold (`docs/RESOURCE-ID.md`). An argument buffer's sampler index not
+/// below it reads element 0 (`lower::access::handle`).
+pub(crate) const IDENTITY_SAMPLERS: u32 = 4_000;
+
+/// Set 1 under the identity domains: the same layout for every pipeline, so the consumer binds one
+/// set for every command. Binding 0 is the sampled-image array and binding 1 the storage-image
+/// array, each element the texture whose resource ID holds its index; bindings 5 and 6 are the
+/// uniform and storage texel-buffer arrays, each element the texture buffer whose resource ID
+/// holds its index. Every heap class the pipeline's stages declare is a variable of its descriptor
+/// type's binding, as the variables of one set and binding may be (Vulkan's "DescriptorSet and
+/// Binding Assignment"). Bindings 2, 3 and 4 are the sampler arrays of the three uses, each element
+/// the device's sampler of that use made of the sampler whose resource ID holds its index: plain
+/// (2), with depth comparison (3), and for an integer texture (4), every filter nearest. Every
+/// stage sees every array, partially bound, updated after binding and while unused elements are
+/// pending: the floor's features. A second-plane class is set 2's ([`second_plane_set`]).
+fn identity_set(
+    heap: &BTreeMap<HandleClass, HeapDecl>,
+    table: &mut LinkTable,
+    p: &DeviceProfile,
+) -> Result<DescriptorSetLayout, Error> {
+    for (class, h) in heap {
+        let binding = match (h.ty, class) {
+            (_, HandleClass::SecondPlane(_)) => continue,
+            (vk::DescriptorType::SAMPLED_IMAGE, HandleClass::Image(_)) => 0,
+            (vk::DescriptorType::STORAGE_IMAGE, _) => 1,
+            (vk::DescriptorType::UNIFORM_TEXEL_BUFFER, _) => 5,
+            (vk::DescriptorType::STORAGE_TEXEL_BUFFER, _) => 6,
+            (
+                vk::DescriptorType::SAMPLER,
+                HandleClass::Sampler {
+                    compare: false,
+                    integer: false,
+                },
+            ) => 2,
+            (
+                vk::DescriptorType::SAMPLER,
+                HandleClass::Sampler {
+                    compare: true,
+                    integer: false,
+                },
+            ) => 3,
+            (
+                vk::DescriptorType::SAMPLER,
+                HandleClass::Sampler {
+                    compare: false,
+                    integer: true,
+                },
+            ) => 4,
+            _ => return Err(Unsupported::identity(IdentityCause::HeapResource).into()),
+        };
+        for slot in &h.slots {
+            table.bindings.insert(*slot, (1, binding));
+        }
+    }
+    // Tesla fixed-bindings mode (TESLA.md): every texture array holds
+    // `TESLA_FIXED_TEXTURES` elements, every sampler array `TESLA_FIXED_BINDINGS`,
+    // and no binding carries a flag: nothing is partially bound, updated after
+    // binding or while pending, and the set is no update-after-bind pool, so the
+    // layout needs no descriptor-indexing feature.
+    let (textures, samplers, flags, set_flags) = match p.tesla_fixed_bindings() {
+        true => (
+            crate::device::TESLA_FIXED_TEXTURES,
+            crate::device::TESLA_FIXED_BINDINGS,
+            vk::DescriptorBindingFlags::empty(),
+            vk::DescriptorSetLayoutCreateFlags::empty(),
+        ),
+        false => (
+            IDENTITY_TEXTURES,
+            IDENTITY_SAMPLERS,
+            vk::DescriptorBindingFlags::PARTIALLY_BOUND
+                | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+                | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING,
+            vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL,
+        ),
+    };
+    let array = |binding, ty, count| DescriptorBinding {
+        binding,
+        ty,
+        count,
+        stages: vk::ShaderStageFlags::ALL,
+        source: BindingSource::IdentityArray,
+        flags,
+    };
+    Ok(DescriptorSetLayout {
+        set: 1,
+        bindings: vec![
+            array(0, vk::DescriptorType::SAMPLED_IMAGE, textures),
+            array(1, vk::DescriptorType::STORAGE_IMAGE, textures),
+            array(2, vk::DescriptorType::SAMPLER, samplers),
+            array(3, vk::DescriptorType::SAMPLER, samplers),
+            array(4, vk::DescriptorType::SAMPLER, samplers),
+            array(5, vk::DescriptorType::UNIFORM_TEXEL_BUFFER, textures),
+            array(6, vk::DescriptorType::STORAGE_TEXEL_BUFFER, textures),
+        ],
+        flags: set_flags,
+    })
+}
+
+/// Set 2, the second-plane array ([`SECOND_PLANE_SET`]), where a stage declares a second-plane
+/// class: binding 0 one element per index a texture's resource ID may hold, element `i` the
+/// second plane of the texture at index `i`, and every second-plane class a stage declares a
+/// variable of it, every stage seeing it, partially bound, updated after binding and while unused
+/// elements are pending, as set 1's arrays are. None where no stage declares one. A device whose
+/// limits do not hold the array beside set 1's
+/// ([`DeviceProfile::second_planes`](crate::device::DeviceProfile::second_planes)) is refused it,
+/// naming the first limit it misses; the format mapping makes it no texture such a stage reads.
+fn second_plane_set(
+    heap: &BTreeMap<HandleClass, HeapDecl>,
+    table: &mut LinkTable,
+    p: &DeviceProfile,
+) -> Result<Option<DescriptorSetLayout>, Error> {
+    let mut declared = false;
+    for (class, h) in heap {
+        if !matches!(class, HandleClass::SecondPlane(_)) {
+            continue;
+        }
+        if h.ty != vk::DescriptorType::SAMPLED_IMAGE {
+            return Err(Unsupported::identity(IdentityCause::HeapResource).into());
+        }
+        for slot in &h.slots {
+            table.bindings.insert(*slot, (SECOND_PLANE_SET, 0));
+        }
+        declared = true;
+    }
+    if !declared {
+        return Ok(None);
+    }
+    if let Some(missed) = p.second_plane_limit() {
+        return Err(Unsupported::needs(Feature::DescriptorCount, missed).into());
+    }
+    Ok(Some(DescriptorSetLayout {
+        set: SECOND_PLANE_SET,
+        bindings: vec![DescriptorBinding {
+            binding: 0,
+            ty: vk::DescriptorType::SAMPLED_IMAGE,
+            count: IDENTITY_TEXTURES,
+            stages: vk::ShaderStageFlags::ALL,
+            source: BindingSource::IdentityArray,
+            flags: vk::DescriptorBindingFlags::PARTIALLY_BOUND
+                | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+                | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING,
+        }],
+        flags: vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL,
+    }))
+}
+
+/// A synthesized stage as a final module under link table `table`, with the requirements of its
+/// module `module`: verified by the owned verifier, serialized and relocated, as a compiled
+/// function's module is.
+fn synthesized(
+    module: TypedModule,
+    stage: vk::ShaderStage,
+    table: &impl SymbolTable,
+    p: &DeviceProfile,
+    m: &mut Meter,
+) -> Result<(StageModule, Requirements), Error> {
+    let stats = crate::spirv::verify::verify(&module, p, m)?;
+    let module = crate::spirv::serialize::serialize(module)?;
+    let words = crate::spirv::serialize::relocate(&module, table)?;
+    Ok((
+        StageModule {
+            stage,
+            entry_point: ENTRY_NAME,
+            spirv: words.into(),
+            specialization: SpecializationLayout::default(),
+            required_subgroup_size: None,
+            stage_flags: vk::PipelineShaderStageCreateFlags::empty(),
+            precision_notes: Vec::new(),
+            strategies: StrategyCensus::default(),
+            rounded_colors: Vec::new(),
+            own_pixel_textures: Vec::new(),
+            in_place_colors: Vec::new(),
+            in_place_textures: Vec::new(),
+            private_bytes: 0,
+            constant_data: None,
+            stats,
+        },
+        module.requirements,
+    ))
+}
+
+/// Whether set 1's heap arrays are `UPDATE_UNUSED_WHILE_PENDING` on `p`: where the profile has
+/// `descriptorBindingUpdateUnusedWhilePending`, so a consumer keeping one heap set for every
+/// command buffer can write an element no pending command buffer reads. A function that declares
+/// a heap array requires the feature there.
+pub fn heap_unused_while_pending(p: &DeviceProfile) -> bool {
+    p.fields().descriptors.update_unused_while_pending
+}
+
+/// The `maxDescriptorSet*` sums of set 0, whose bindings are the buffers and acceleration
+/// structures bound at buffer slots: every texture and sampler is in set 1's arrays.
+fn check_set_limits(bindings: &[DescriptorBinding], p: &DeviceProfile) -> Result<(), Error> {
+    for (limit, ty) in [
+        (
+            VkLimit::MaxDescriptorSetAccelerationStructures,
+            vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
+        ),
+        (
+            VkLimit::MaxDescriptorSetUniformBuffers,
+            vk::DescriptorType::UNIFORM_BUFFER,
+        ),
+        (
+            VkLimit::MaxDescriptorSetStorageBuffers,
+            vk::DescriptorType::STORAGE_BUFFER,
+        ),
+    ] {
+        let need: u64 = (bindings.iter())
+            .filter(|b| b.ty == ty)
+            .map(|b| u64::from(b.count))
+            .sum();
+        p.within(Feature::DescriptorCount, limit, need)?;
+    }
+    Ok(())
+}
+
+/// Number every specialization key densely over the pipeline and give each stage its layout.
+/// Two stages declaring one key must agree on its size and default; stages that disagree were
+/// compiled for another pipeline or profile (`SpecializationConflict`).
+fn specialize(
+    ifaces: &[&StageInterface],
+    table: &mut LinkTable,
+) -> Result<Vec<(Stage, SpecializationLayout)>, Error> {
+    let mut keys = BTreeMap::new();
+    for i in ifaces {
+        for s in &i.spec {
+            if let Some(prev) = keys.insert(s.key, (s.size, s.default)) {
+                if prev != (s.size, s.default) {
+                    return Err(Error::InvalidDescriptor(
+                        DescriptorError::SpecializationConflict { key: s.key },
+                    ));
+                }
+            }
+        }
+    }
+    for (n, key) in keys.keys().enumerate() {
+        let id = u32::try_from(n)
+            .map_err(|_| Error::from(crate::spirv::error::BuildError::IdSpaceExhausted))?;
+        table.spec.insert(*key, id);
+    }
+    let mut out = Vec::with_capacity(ifaces.len());
+    for i in ifaces {
+        let mut constants = Vec::with_capacity(i.spec.len());
+        for s in &i.spec {
+            let id = table.spec.get(&s.key).copied().unwrap_or_default();
+            constants.push(SpecConstant {
+                id,
+                key: s.key,
+                size: s.size,
+                default: s.default,
+            });
+        }
+        constants.sort_by_key(|c| c.id);
+        out.push((i.stage, SpecializationLayout { constants }));
+    }
+    Ok(out)
+}
+
+/// The union of the stages' interfaces.
+fn pipeline_interface(ifaces: &[&StageInterface]) -> PipelineInterface {
+    let mut out = PipelineInterface::default();
+    for i in ifaces {
+        for (slot, s) in &i.slots {
+            out.slots.insert(*slot, *s);
+        }
+        out.reaches_command_buffers |= i.reaches_command_buffers;
+        if i.writes_textures {
+            out.texture_writing_stages.push(i.stage);
+        }
+        out.reads_unbound_resources |= i.reads_unbound_resources;
+        if i.reads_unbound_resources {
+            out.unbound_reading_stages.push(i.stage);
+        }
+        out.writes_unbound_resources |= i.writes_unbound_resources;
+        out.unbound_storage_textures |= i.unbound_storage_textures;
+        out.reaches_unbound_handles |= i.reaches_unbound_handles;
+        out.writes_memory |= i.writes_memory;
+        out.numbered_samplers
+            .push((i.stage, i.numbered_samplers.clone()));
+        out.push.push(i.push.clone());
+        out.stage_in.extend(i.io.stage_in.iter().map(|s| s.fetch));
+        out.handle_float_images |= i.handle_float_images;
+        out.handle_float_writes |= i.handle_float_writes;
+    }
+    out
+}

@@ -1,0 +1,185 @@
+//! Inputs that must be refused, or lowered exactly, that no other engine test pins.
+//!
+//! An unsupported input gives an `Err`, never valid-looking SPIR-V that computes something else.
+//! Most classes are pinned elsewhere (`src/tests/engine_refused_families.rs`, the truncation tests
+//! of `air::bitstream` and `air::container`, the ABI strictness tests of `air::abi`, and the
+//! function-constant and function-table boundaries of `air::canon`), or the engine lowers them
+//! (execution masks, texture atomics, function tables, intersection function buffers). The others:
+//!
+//! - **A module with no function definitions.** It is a library with no functions, and asking it
+//!   for one is a typed refusal, not an empty module.
+//! - **A byte-view vector store into a word block.** Its two tempting lowerings are wrong: a
+//!   non-atomic read-modify-write of the surrounding words races another thread writing the
+//!   neighbouring bytes, and a plain word store is byte-exact only at a four-byte-aligned offset.
+//!   The engine's leaf model (`memory::leaf`) decides the path from the access's own alignment and
+//!   writes a partial word's bytes with two relaxed atomics: the store writes exactly its bytes on
+//!   the CPU interpreter from eight threads writing neighbouring 12-byte vectors, aligned and
+//!   unaligned, in both scheduling orders.
+//! - **A kernel whose only write is into an imageblock.** The engine compiles a tile function as a
+//!   tile pipeline whose staging stores the cells to the attachments (`src/tests/engine_tile.rs`'s
+//!   `every_tile_stages_its_pixels`), and a compute kernel's imageblock is threadgroup staging
+//!   whose only output is the slices it writes, as in Metal, so nothing is refused here.
+
+use std::collections::BTreeMap;
+
+use crate::device::profile::DeviceProfile;
+use crate::error::{DescriptorError, Error};
+use crate::library::Library;
+use crate::lower::select::Plan;
+use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
+use crate::pipeline::testing::{
+    compile, device, link_and_validate, llvm_assemble_text, typed_module, HEADER,
+};
+use crate::spirv::interp::{run, Buffer, Config, Order, Resources};
+
+const TRAILER: &str = r#"!air.version = !{!93}
+!air.language_version = !{!94}
+!93 = !{i32 2, i32 8, i32 0}
+!94 = !{!"Metal", i32 4, i32 0, i32 0}
+"#;
+
+/// A module that defines no function is a library of none, and asking it for one is refused as
+/// a missing entry, by index and by name.
+#[test]
+fn a_module_with_no_function_definitions_is_an_empty_library() {
+    let bitcode = llvm_assemble_text(&format!("{HEADER}\n{TRAILER}"));
+    let library = Library::from_air(&bitcode).expect("a module without functions is a library");
+    assert_eq!(library.functions().count(), 0);
+    for refusal in [library.function_at(0).err(), library.function("k").err()] {
+        match refusal {
+            Some(Error::InvalidDescriptor(DescriptorError::EntryNotFound {
+                available, ..
+            })) => {
+                assert_eq!(available, 0)
+            }
+            other => panic!("a function of an empty library must be EntryNotFound: {other:?}"),
+        }
+    }
+}
+
+/// A `device uchar*` view of a buffer the kernel also reads as `uint`, the pointer kept in a
+/// private struct and reached across a call. Each thread stores its own `<3 x float>` at byte
+/// offset `BASE + 12 * gid` (`ALIGN` is the alignment that offset has). The vectors start past a
+/// 16-byte header, whose first word the kernel loads and nothing writes.
+const BYTE_VIEW: &str = r#"%struct.view = type { ptr addrspace(2), ptr addrspace(1) }
+
+define void @k(ptr addrspace(1) noundef %data, i32 noundef %gid) {
+entry:
+  %view = alloca %struct.view, align 8
+  %slot = getelementptr inbounds %struct.view, ptr %view, i64 0, i32 1
+  store ptr addrspace(1) %data, ptr %slot, align 8
+  %first = load i32, ptr addrspace(1) %data, align 4
+  call fastcc void @store_vec(ptr %view, i32 %gid, i32 %first)
+  ret void
+}
+
+define internal fastcc void @store_vec(ptr %view, i32 %gid, i32 %first) {
+entry:
+  br label %reach
+
+reach:
+  %slot = getelementptr inbounds %struct.view, ptr %view, i64 0, i32 1
+  %data = load ptr addrspace(1), ptr %slot, align 8
+  %lane = mul i32 %gid, 12
+  %at = add i32 %lane, BASE
+  %offset = zext i32 %at to i64
+  %dst = getelementptr inbounds i8, ptr addrspace(1) %data, i64 %offset
+  %x = uitofp i32 %gid to float
+  %y = fadd float %x, 5.000000e-01
+  %z = fsub float -1.000000e+00, %x
+  %v0 = insertelement <3 x float> undef, float %x, i32 0
+  %v1 = insertelement <3 x float> %v0, float %y, i32 1
+  %v2 = insertelement <3 x float> %v1, float %z, i32 2
+  store <3 x float> %v2, ptr addrspace(1) %dst, align ALIGN
+  br label %done
+
+done:
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"uchar", !"air.arg_name", !"data"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}
+"#;
+
+/// Threads in the one threadgroup, each storing one vector.
+const THREADS: u32 = 8;
+
+/// The bytes of thread `gid`'s vector.
+fn vector_bytes(gid: u32) -> Vec<u8> {
+    let x = gid as f32;
+    [x, x + 0.5, -1.0 - x]
+        .iter()
+        .flat_map(|lane| lane.to_le_bytes())
+        .collect()
+}
+
+/// The resources of one dispatch of `THREADS` threads over `bytes` at `[[buffer(0)]]`, bound at
+/// its start.
+fn resources(plan: &Plan, bytes: Vec<u8>) -> Resources {
+    let mut spec = BTreeMap::new();
+    spec.extend(crate::pipeline::threadgroup_constants([THREADS, 1, 1]));
+    let push = super::identity_harness::push_block(plan, super::identity_harness::no_region);
+    super::identity_harness::bind_plan(
+        plan,
+        Resources {
+            buffers: vec![Buffer {
+                slot: Some(ResourceSlot {
+                    stage: Stage::Kernel,
+                    kind: ResourceKind::Buffer,
+                    index: 0,
+                }),
+                address: None,
+                bytes,
+            }],
+            push,
+            spec,
+        },
+        &BTreeMap::new(),
+    )
+}
+
+/// Profiles that bind buffers, without 8- and 16-bit storage and with them. On each, the aligned
+/// store is three plain word stores, and the unaligned one writes its partial first and last words
+/// with the two atomics each.
+const PROFILES: [&str; 2] = ["runtime-floor", "moltenvk-m3"];
+
+/// Every thread's twelve bytes land exactly while every byte around them keeps its value.
+#[test]
+fn a_byte_view_vector_store_into_a_word_block_is_exact() {
+    for (base, align) in [(16u32, 4u32), (17, 1)] {
+        let text = BYTE_VIEW
+            .replace("BASE", &base.to_string())
+            .replace("ALIGN", &align.to_string());
+        let bitcode = llvm_assemble_text(&format!("{HEADER}\n{text}\n{TRAILER}"));
+        let len = (base + 12 * THREADS + 15).next_multiple_of(16) as usize;
+        let before: Vec<u8> = (0..len).map(|i| 0xA0 ^ (i as u8)).collect();
+        let mut want = before.clone();
+        for gid in 0..THREADS {
+            let at = (base + 12 * gid) as usize;
+            want[at..at + 12].copy_from_slice(&vector_bytes(gid));
+        }
+        for stem in PROFILES {
+            let device = device(stem);
+            let profile: &DeviceProfile = device.profile();
+            let what = format!("{stem}, offset {base} + 12 * gid, align {align}");
+            let artifact =
+                compile(&bitcode, "k", profile).unwrap_or_else(|e| panic!("{what}: compile: {e}"));
+            link_and_validate(&artifact, profile).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
+            let (plan, module) =
+                typed_module(&bitcode, "k", profile).unwrap_or_else(|e| panic!("{what}: {e}"));
+            for order in [Order::Forward, Order::Reverse] {
+                let config = Config {
+                    order,
+                    ..Config::default()
+                };
+                let out = run(&module, &config, resources(&plan, before.clone()))
+                    .unwrap_or_else(|e| panic!("{what}, {order:?}: run: {e:?}"));
+                assert_eq!(out.buffers[0], want, "{what}, {order:?}");
+            }
+        }
+    }
+}

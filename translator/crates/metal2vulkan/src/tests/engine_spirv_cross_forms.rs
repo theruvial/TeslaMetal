@@ -1,0 +1,272 @@
+//! Forms SPIRV-Cross (MoltenVK) converts to MSL that Metal compiles, on every profile. Each holds
+//! on every device, since each is exact everywhere:
+//!
+//! - A `bool` vector member of an aggregate is held as `u32` lanes of 0 and 1: no module declares
+//!   a struct with a `bool` vector member. SPIRV-Cross declares every `bool` struct member as a
+//!   `short` and assigns a `bool` vector to it without a conversion, which Metal refuses. The
+//!   owned fixture `engine/stage_io_tail`'s `tail_vertex_bool` returns such a struct.
+//! - Only the entry reads the `SampleMask` input: where the entry wraps the body (an interlock; the
+//!   loop over the covered samples), the body reads the entry's copy. SPIRV-Cross declares the
+//!   input a scalar in the entry and passes it to a function as an array. The owned fixture
+//!   `engine/coverage_loop`'s `cov_loop_record` (the loop) reads it.
+//! - No `OpSelect` chooses between two arrays. SPIRV-Cross writes one as an MSL conditional whose
+//!   arms are its own array type and the push block's native array, which Metal refuses. The
+//!   dispatch region of the owned fixture `engine/sampling_tail`'s `gather_dynamic_offset` is an
+//!   array the push block's tail folds into (`lower::push::fold_never_pushed`).
+//!
+//! And one form that keeps MoltenVK's pipeline creation within the ceiling: SPIRV-Cross
+//! force-inlines every function it writes, so Metal's back end compiles a routine once per call. A
+//! `half` fused multiply-add on a MoltenVK capture is the device's own 16-bit `Fma`, inline, never
+//! a call of the `half` routine (one corpus kernel's 800 calls took 6 s to create).
+//!
+//! On macOS each MoltenVK profile's module is also converted with `spirv-cross` under MoltenVK's
+//! options and compiled with `xcrun metal`, as MoltenVK's pipeline creation does
+//! (`moltenvk_msl_compile`). No GPU is used.
+
+use std::collections::BTreeSet;
+
+use crate::device::{Device, DeviceDescription};
+use crate::error::Error;
+use crate::library::Library;
+use crate::pipeline::testing::{
+    engine_dir, link_standalone, llvm_assemble, moltenvk_msl_compile, AssembleError,
+};
+use crate::pipeline::{FunctionDescriptor, LoweringInputs, RenderPipelineDescriptor, StageSource};
+use crate::spirv::testing::check_words_valid;
+use crate::Budget;
+
+const OP_ENTRY_POINT: u32 = crate::spv::Op::EntryPoint as u32;
+const OP_TYPE_BOOL: u32 = crate::spv::Op::TypeBool as u32;
+const OP_TYPE_VECTOR: u32 = crate::spv::Op::TypeVector as u32;
+const OP_TYPE_ARRAY: u32 = crate::spv::Op::TypeArray as u32;
+const OP_TYPE_STRUCT: u32 = crate::spv::Op::TypeStruct as u32;
+const OP_VARIABLE: u32 = crate::spv::Op::Variable as u32;
+const OP_DECORATE: u32 = crate::spv::Op::Decorate as u32;
+const OP_FUNCTION: u32 = crate::spv::Op::Function as u32;
+const OP_FUNCTION_END: u32 = crate::spv::Op::FunctionEnd as u32;
+const DECORATION_BUILTIN: u32 = 11;
+const BUILTIN_SAMPLE_MASK: u32 = 20;
+const STORAGE_INPUT: u32 = 1;
+const OP_SELECT: u32 = crate::spv::Op::Select as u32;
+
+fn library(name: &str) -> Library {
+    Library::from_air(&llvm_assemble(&engine_dir().join(format!("{name}.ll")))).expect("library")
+}
+
+/// Every committed profile, by stem.
+fn devices() -> Vec<(String, Device)> {
+    let dir = metal2vulkan_devtools::profiles_dir();
+    let mut out: Vec<(String, Device)> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|e| e.expect("profile directory entry").path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .map(|p| {
+            let stem = p.file_stem().expect("stem").to_string_lossy().into_owned();
+            let text = std::fs::read_to_string(&p).expect("profile");
+            let desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
+            let dev = Device::from_queries(desc).expect("device");
+            (stem, dev)
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Each instruction of `words` as its opcode and operands (the words after the first).
+fn instructions(words: &[u32]) -> Vec<(u32, &[u32])> {
+    let mut out = Vec::new();
+    let mut i = 5;
+    while let Some(&w) = words.get(i) {
+        let len = (w >> 16) as usize;
+        let Some(operands) = words.get(i + 1..i + len.max(1)) else {
+            break;
+        };
+        out.push((w & 0xFFFF, operands));
+        if len == 0 {
+            break;
+        }
+        i += len;
+    }
+    out
+}
+
+/// The struct types of `words` with a `bool` vector member.
+fn structs_with_bool_vectors(words: &[u32]) -> Vec<u32> {
+    let insts = instructions(words);
+    let bools: BTreeSet<u32> = insts
+        .iter()
+        .filter(|(op, _)| *op == OP_TYPE_BOOL)
+        .filter_map(|(_, o)| o.first().copied())
+        .collect();
+    let vectors: BTreeSet<u32> = insts
+        .iter()
+        .filter(|(op, o)| *op == OP_TYPE_VECTOR && o.get(1).is_some_and(|c| bools.contains(c)))
+        .filter_map(|(_, o)| o.first().copied())
+        .collect();
+    insts
+        .iter()
+        .filter(|(op, o)| *op == OP_TYPE_STRUCT && o[1..].iter().any(|m| vectors.contains(m)))
+        .filter_map(|(_, o)| o.first().copied())
+        .collect()
+}
+
+/// How many values `words` selects between two arrays.
+fn selected_arrays(words: &[u32]) -> usize {
+    let insts = instructions(words);
+    let arrays: BTreeSet<u32> = insts
+        .iter()
+        .filter(|(op, _)| *op == OP_TYPE_ARRAY)
+        .filter_map(|(_, o)| o.first().copied())
+        .collect();
+    insts
+        .iter()
+        .filter(|(op, o)| *op == OP_SELECT && o.first().is_some_and(|ty| arrays.contains(ty)))
+        .count()
+}
+
+/// Whether a function other than the entry point names the `SampleMask` input variable.
+fn sample_mask_input_outside_entry(words: &[u32]) -> bool {
+    let insts = instructions(words);
+    let entry = insts
+        .iter()
+        .find(|(op, _)| *op == OP_ENTRY_POINT)
+        .and_then(|(_, o)| o.get(1).copied());
+    let masks: BTreeSet<u32> = insts
+        .iter()
+        .filter(|(op, o)| {
+            *op == OP_DECORATE
+                && o.get(1) == Some(&DECORATION_BUILTIN)
+                && o.get(2) == Some(&BUILTIN_SAMPLE_MASK)
+        })
+        .filter_map(|(_, o)| o.first().copied())
+        .collect();
+    let inputs: BTreeSet<u32> = insts
+        .iter()
+        .filter(|(op, o)| *op == OP_VARIABLE && o.get(2) == Some(&STORAGE_INPUT))
+        .filter_map(|(_, o)| o.get(1).copied())
+        .filter(|v| masks.contains(v))
+        .collect();
+    let mut function = None;
+    for (op, o) in &insts {
+        match *op {
+            OP_FUNCTION => function = o.get(1).copied(),
+            OP_FUNCTION_END => function = None,
+            _ if function.is_some()
+                && function != entry
+                && o.iter().any(|w| inputs.contains(w)) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// On macOS, the MSL of a MoltenVK profile's module compiles; elsewhere, or without the tools,
+/// the check skips visibly.
+fn compiles_as_moltenvk_msl(stem: &str, words: &[u32], what: &str) {
+    if !stem.starts_with("moltenvk") {
+        return;
+    }
+    match moltenvk_msl_compile(words) {
+        Ok(()) => {}
+        Err(AssembleError::Missing(why)) => eprintln!("SKIPPED ({what}): {why}"),
+        Err(AssembleError::Rejected(why)) => panic!("{what}: MoltenVK's MSL: {why}"),
+    }
+}
+
+/// `tail_vertex_bool` returns a struct with a `bool2` member. On every profile its module holds the
+/// member as `u32` lanes (no struct has a `bool` vector member), passes L3, and on macOS compiles
+/// as MoltenVK's MSL.
+#[test]
+fn a_bool_vector_member_is_held_as_words() {
+    let lib = library("stage_io_tail");
+    for (stem, dev) in devices() {
+        let f = FunctionDescriptor::new(lib.function("tail_vertex_bool").expect("vertex"));
+        let c = match dev.compile_function(&f, &LoweringInputs::new(), &Budget::standard()) {
+            Ok(c) => c,
+            Err(Error::Unsupported(u)) => {
+                eprintln!("{stem}: refused {u:?}");
+                continue;
+            }
+            Err(e) => panic!("{stem}: {e}"),
+        };
+        let words = link_standalone(c.artifact(), dev.profile())
+            .unwrap_or_else(|e| panic!("{stem}: link: {e}"))
+            .1;
+        assert_eq!(
+            structs_with_bool_vectors(&words),
+            Vec::<u32>::new(),
+            "{stem}"
+        );
+        check_words_valid(&words, &c.artifact().requirements, dev.profile())
+            .unwrap_or_else(|e| panic!("{stem}: L3: {e}"));
+        compiles_as_moltenvk_msl(&stem, &words, &format!("{stem} tail_vertex_bool"));
+    }
+}
+
+/// The loop over the covered samples of `cov_loop_record` at four samples reads the coverage in
+/// the entry, and the body reads the entry's copy, on every profile where it compiles; on macOS the
+/// MoltenVK profiles' modules compile as MoltenVK's MSL.
+#[test]
+fn only_the_entry_reads_the_coverage_of_a_looped_body() {
+    let lib = library("coverage_loop");
+    let mut looped = 0;
+    for (stem, dev) in devices() {
+        let what = format!("{stem} cov_loop_record at 4");
+        let vertex = StageSource::Function(FunctionDescriptor::new(
+            lib.function("cov_cover").expect("vertex"),
+        ));
+        let mut d = RenderPipelineDescriptor::new(vertex);
+        d.fragment = Some(StageSource::Function(FunctionDescriptor::new(
+            lib.function("cov_loop_record").expect("fragment"),
+        )));
+        d.raster_sample_count = 4;
+        let p = match dev.compile_render_pipeline(&d, &Budget::standard()) {
+            Ok(p) => p,
+            Err(Error::Unsupported(_)) => continue,
+            Err(e) => panic!("{what}: {e}"),
+        };
+        let words = &p
+            .stages
+            .iter()
+            .find(|m| m.stage == crate::vk::ShaderStage::FRAGMENT)
+            .expect("fragment stage")
+            .spirv;
+        looped += 1;
+        assert!(!sample_mask_input_outside_entry(words), "{what}");
+        compiles_as_moltenvk_msl(&stem, words, &what);
+    }
+    assert!(looped >= 2, "{looped} looped modules");
+}
+
+/// `gather_dynamic_offset` reads its dispatch region, an array, from a push block whose tail folds
+/// into it on the floor's profiles: on every profile its module selects no array, passes L3, and on
+/// macOS compiles as MoltenVK's MSL.
+#[test]
+fn no_module_selects_between_arrays() {
+    let lib = library("sampling_tail");
+    let mut compiled = 0;
+    for (stem, dev) in devices() {
+        let kernel = lib.function("gather_dynamic_offset").expect("kernel");
+        let f = FunctionDescriptor::new(kernel);
+        let c = match dev.compile_function(&f, &LoweringInputs::new(), &Budget::standard()) {
+            Ok(c) => c,
+            Err(Error::Unsupported(u)) => {
+                eprintln!("{stem}: refused {u:?}");
+                continue;
+            }
+            Err(e) => panic!("{stem}: {e}"),
+        };
+        let words = link_standalone(c.artifact(), dev.profile())
+            .unwrap_or_else(|e| panic!("{stem}: link: {e}"))
+            .1;
+        compiled += 1;
+        assert_eq!(selected_arrays(&words), 0, "{stem}");
+        check_words_valid(&words, &c.artifact().requirements, dev.profile())
+            .unwrap_or_else(|e| panic!("{stem}: L3: {e}"));
+        compiles_as_moltenvk_msl(&stem, &words, &format!("{stem} gather_dynamic_offset"));
+    }
+    assert!(compiled >= 2, "{compiled} modules");
+}

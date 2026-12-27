@@ -1,0 +1,422 @@
+//! A switch-at-use whose every arm takes the same emulation emulates once (SEMANTICS 1012): a
+//! kernel samples one element of an array of `n` textures, chosen per lane, through one constexpr
+//! sampler whose sampling the translation emulates on lavapipe: Metal's bicubic filter.
+//!
+//! - **The words do not scale with arms × emulation.** Each arm adds the same words whatever the
+//!   emulation's size (a repeating sampler's position against a pixel sampler's none), and less
+//!   than a quarter of the emulation itself.
+//! - **The values are each candidate's own.** On the interpreter, every lane of the `n`-candidate
+//!   kernel equals the lane of the one-texture kernel bound to its candidate (with that
+//!   candidate's size and format), and the null texture (the switch's null arm) reads zero.
+//!   Candidates differ in size and format, so the emulation's facts must be the named one's.
+//!
+//! Each arm reads its texture slot's element of the set-1 array at the index its pushed resource ID
+//! holds and its format's bits from its pushed `BicubicTexels`.
+
+use std::collections::BTreeMap;
+
+use super::engine_word_phases::{bounds_word, slot_word};
+use crate::device::profile::DeviceProfile;
+use crate::lower::dispatch::region_bytes;
+use crate::lower::select::Plan;
+use crate::metal::bicubic::BicubicTexels;
+use crate::metal::PixelFormat;
+use crate::pipeline::sym::{PushField, ResourceSlot, SlotClass};
+use crate::pipeline::testing::{
+    compile, compile_kept, link_and_validate, llvm_assemble_text, profile, HEADER,
+};
+use crate::spirv::interp::{run_with_images, Buffer, Config, Image, Order, Resources};
+use crate::spirv::ir::TypedModule;
+
+/// Bitcode of the module `body` (after the AIR header).
+fn assemble(body: &str) -> Vec<u8> {
+    llvm_assemble_text(&format!("{HEADER}{body}"))
+}
+
+/// lavapipe, under the identity domains.
+fn lavapipe_identity() -> DeviceProfile {
+    profile("lavapipe").expect("profile")
+}
+
+const EDGE: u64 = 1;
+const REPEAT: u64 = 2;
+
+/// The words of a constexpr sampler: minification and magnification `filter` (0 nearest, 1
+/// linear), no mip filter, every axis addressed by `address` (0 zero, 1 edge, 2 repeat, 3
+/// mirrored repeat), and `pixel` coordinates, with the fields Apple's compiler writes for the
+/// rest (the `hlf_half_address` fixture's sampler).
+fn sampler(filter: u64, address: u64, pixel: bool) -> u64 {
+    const BASE: u64 = 0x007b_ff00_0008_0000;
+    BASE | address
+        | address << 3
+        | address << 6
+        | filter << 9
+        | filter << 11
+        | u64::from(pixel) << 15
+}
+
+/// The words of `constexpr sampler(filter::bicubic, ...)` with every axis addressed by `address`
+/// and `pixel` coordinates (the `bcu_address` fixture's).
+fn bicubic(address: u64, pixel: bool) -> u64 {
+    const BASE: u64 = 0x007b_ff00_0008_1400;
+    BASE | address | address << 3 | address << 6 | u64::from(pixel) << 15
+}
+
+/// A form of the tests: a `texture2d<float>::sample` through the constexpr sampler `words`.
+#[derive(Clone, Copy, Debug)]
+struct Form {
+    name: &'static str,
+    words: u64,
+}
+
+/// The emulation twice, as a pair whose emulations differ in size: through a repeating sampler,
+/// which reads Metal's position, and through a pixel sampler, which reads none.
+fn forms() -> [Form; 2] {
+    [
+        Form {
+            name: "bicubic repeat",
+            words: bicubic(REPEAT, false),
+        },
+        Form {
+            name: "bicubic pixel edge",
+            words: bicubic(EDGE, true),
+        },
+    ]
+}
+
+/// The emulation through a clamping sampler at normalized coordinates.
+fn clamped() -> Form {
+    Form {
+        name: "bicubic edge",
+        words: bicubic(EDGE, false),
+    }
+}
+
+/// The same sample without an emulation: a nearest sample in pixel coordinates.
+fn plain() -> Form {
+    Form {
+        name: "plain",
+        words: sampler(0, EDGE, true),
+    }
+}
+
+/// A kernel performing `form` at `float2` buffer 0's lane `tid`, storing the result to buffer 1:
+/// on element `ks[tid]` (`uint` buffer 2) of an array of `n` textures (the null texture where
+/// `ks[tid]` is past the array), or on one texture where `n` is `None`.
+fn kernel(n: Option<u32>, form: Form) -> String {
+    let (texel, vec4, suffix, size, vec_name) = ("float", "<4 x float>", "v4f32", 16, "float4");
+    let call = format!("@air.sample_texture_2d.{suffix}(ptr addrspace(1) %h, ptr addrspace(2) @__air_sampler_state, <2 x float> %uv, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.0, float 0.0, i32 0)");
+    let decl = format!("@air.sample_texture_2d.{suffix}(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)");
+    let (param, pick, count, tex_ty) = match n {
+        // An index past the array names the null texture (the switch's null arm).
+        Some(n) => (
+            format!("ptr readonly byval([{n} x ptr addrspace(1)]) %t"),
+            format!("  %past = icmp uge i32 %k, {n}\n  %kc = select i1 %past, i32 0, i32 %k\n  %kk = zext i32 %kc to i64\n  %e = getelementptr inbounds [{n} x %\"struct.metal::texture2d\"], ptr %t, i64 0, i64 %kk, i32 0\n  %elem = load ptr addrspace(1), ptr %e, align 8\n  %h = select i1 %past, ptr addrspace(1) null, ptr addrspace(1) %elem\n"),
+            n,
+            format!("array<texture2d<{texel}, sample>, {n}>"),
+        ),
+        None => (
+            "ptr addrspace(1) %h".to_string(),
+            String::new(),
+            1,
+            format!("texture2d<{texel}, sample>"),
+        ),
+    };
+    let w = form.words;
+    format!(
+        r#"%"struct.metal::texture2d" = type {{ ptr addrspace(1) }}
+
+@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 {w}, i64 0], align 8
+
+define void @k({param}, ptr addrspace(1) %c, ptr addrspace(1) %out, ptr addrspace(1) %ks, i32 %tid) {{
+  %i = zext i32 %tid to i64
+  %p = getelementptr inbounds <2 x float>, ptr addrspace(1) %c, i64 %i
+  %uv = load <2 x float>, ptr addrspace(1) %p, align 8
+  %pk = getelementptr inbounds i32, ptr addrspace(1) %ks, i64 %i
+  %k = load i32, ptr addrspace(1) %pk, align 4
+{pick}  %r = call {{ {vec4}, i8 }} {call}
+  %v = extractvalue {{ {vec4}, i8 }} %r, 0
+  %q = getelementptr inbounds {vec4}, ptr addrspace(1) %out, i64 %i
+  store {vec4} %v, ptr addrspace(1) %q, align {size}
+  ret void
+}}
+
+declare {{ {vec4}, i8 }} {decl}
+
+!air.kernel = !{{!0}}
+!air.sampler_states = !{{!6}}
+!0 = !{{ptr @k, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4, !5, !7, !8}}
+!3 = !{{i32 0, !"air.texture", !"air.location_index", i32 0, i32 {count}, !"air.sample", !"air.arg_type_name", !"{tex_ty}", !"air.arg_name", !"t"}}
+!4 = !{{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"float2", !"air.arg_name", !"c"}}
+!5 = !{{i32 2, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 {size}, !"air.arg_type_align_size", i32 {size}, !"air.arg_type_name", !"{vec_name}", !"air.arg_name", !"out"}}
+!6 = !{{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}}
+!7 = !{{i32 3, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"ks"}}
+!8 = !{{i32 4, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}}
+"#
+    )
+}
+
+/// The words of `form`'s kernel over `n` candidates on lavapipe profile `p`, which validates.
+fn words(p: &DeviceProfile, n: Option<u32>, form: Form) -> usize {
+    let what = format!("{} n={n:?}", form.name);
+    let bc = assemble(&kernel(n, form));
+    let a = compile(&bc, "k", p).unwrap_or_else(|e| panic!("{what}: {e}"));
+    link_and_validate(&a, p).unwrap_or_else(|e| panic!("{what}: {e}"));
+    a.module.words.len()
+}
+
+/// An arm of a switch-at-use whose arms take one emulation costs its image's reads, not the
+/// emulation. Between 16 and 32 candidates each arm adds the same words
+/// whether the emulation reads Metal's position (a repeating sampler) or not (a pixel one), and an
+/// arm's words past the plain sample's are less than a quarter of the emulation's own.
+#[test]
+fn the_switch_words_do_not_scale_with_arms_times_emulation() {
+    let [big, small] = forms();
+    let (domains, p) = ("identity", lavapipe_identity());
+    let mut slopes = Vec::new();
+    // The 16 arms from 16 to 32 candidates (and one more interned constant at most, the same
+    // for both forms).
+    for form in [big, small] {
+        let (w16, w32) = (words(&p, Some(16), form), words(&p, Some(32), form));
+        slopes.push((w32 - w16) / 16);
+    }
+    let plain = plain();
+    let (p16, p32) = (words(&p, Some(16), plain), words(&p, Some(32), plain));
+    let plain_slope = (p32 - p16) / 16;
+    let (one, one_plain) = (words(&p, None, big), words(&p, None, plain));
+    let emulation = one - one_plain;
+    eprintln!(
+        "{domains}: {}: per arm {} ({}: {}), plain {plain_slope}, emulation {emulation}",
+        big.name, slopes[0], small.name, slopes[1]
+    );
+    assert_eq!(
+        slopes[0], slopes[1],
+        "{domains}: {} and {}: an arm's words depend on the emulation's",
+        big.name, small.name
+    );
+    assert!(
+        4 * slopes[0].saturating_sub(plain_slope) < emulation,
+        "{domains}: {}: an arm adds {} words past the plain {plain_slope}, against an \
+         emulation of {emulation}",
+        big.name,
+        slopes[0]
+    );
+}
+
+/// The address of [`kernel`]'s buffer `i` under the identity domains.
+fn address(i: usize) -> u64 {
+    0x4_0000_0000 + 0x1_0000 * i as u64
+}
+
+/// Resources of a dispatch of `lanes` one-thread threadgroups under the identity domains:
+/// `[[buffer(i)]]` holding `init[i]` at [`address`]`(i)`, and texture slot `k`'s resource ID
+/// naming element `k` of the set-1 array, its format's bits `classes[k]`, each pushed.
+fn identity_resources(plan: &Plan, init: &[Vec<u8>], classes: &[u32], lanes: u32) -> Resources {
+    let push = super::identity_harness::push_block(plan, |field| match field {
+        PushField::SlotGuestBase(s) if s.class == SlotClass::Buffer => {
+            Some(slot_word(address(s.index as usize)).to_le_bytes().to_vec())
+        }
+        PushField::SlotGuestBase(s) if s.class == SlotClass::Texture => {
+            Some(u64::from(s.index).to_le_bytes().to_vec())
+        }
+        PushField::BicubicTexels(s) => Some(classes[s.index as usize].to_le_bytes().to_vec()),
+        PushField::ConstexprSampler(_) => Some(0u32.to_le_bytes().to_vec()),
+        PushField::SlotBounds(s) => Some(bounds_word(init[s.index as usize].len(), 0).to_vec()),
+        PushField::DispatchRegion => Some(
+            region_bytes([0; 3], [lanes, 1, 1], [1, 1, 1])
+                .expect("packs")
+                .to_vec(),
+        ),
+        _ => None,
+    });
+    let mut spec = BTreeMap::new();
+    spec.extend(crate::pipeline::threadgroup_constants([1, 1, 1]));
+    let buffers = init
+        .iter()
+        .enumerate()
+        .map(|(i, b)| Buffer {
+            slot: None,
+            address: Some(address(i)),
+            bytes: b.clone(),
+        })
+        .collect();
+    Resources {
+        buffers,
+        push,
+        spec,
+    }
+}
+
+/// `m` over `lanes` one-thread threadgroups with `images` bound, in both scheduling orders, which
+/// must agree: buffer 1's bytes.
+fn run(m: &TypedModule, res: &Resources, images: Vec<Image>, lanes: u32) -> Vec<u8> {
+    let mut outs = Vec::new();
+    for order in [Order::Forward, Order::Reverse] {
+        let cfg = Config {
+            workgroups: [lanes, 1, 1],
+            order,
+            ..Config::default()
+        };
+        let (o, _) = run_with_images(m, &cfg, res.clone(), images.clone())
+            .unwrap_or_else(|e| panic!("interpreter: {e:?}"));
+        outs.push(o.buffers);
+    }
+    assert_eq!(outs[0], outs[1], "the scheduling orders disagree");
+    outs[0][1].clone()
+}
+
+/// A deterministic source: a 64-bit LCG.
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        self.0 >> 11
+    }
+
+    /// A value in `[lo, hi)`.
+    fn unit(&mut self, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * (self.next() % 4096) as f32 / 4096.0
+    }
+}
+
+/// A `half`'s value.
+fn half_value(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let (e, m) = (i32::from(h >> 10 & 0x1F), f64::from(h & 0x3FF));
+    let a = match e {
+        0 => m * 2f64.powi(-24),
+        _ => (1024.0 + m) * 2f64.powi(e - 25),
+    };
+    (sign * a) as f32
+}
+
+/// A texel channel as format class `class` stores it, fetched as a `float`.
+fn channel(class: u32, rng: &mut Lcg) -> f32 {
+    let has = |b: u32| class & b != 0;
+    if has(BicubicTexels::LINEAR) {
+        return rng.unit(-4.0, 4.0);
+    }
+    if has(BicubicTexels::HALF) {
+        // A finite `half` below 8 in magnitude.
+        let h = (rng.next() % 0x4800) as u16 | (rng.next() as u16 & 0x8000);
+        return half_value(h);
+    }
+    let wide = has(BicubicTexels::WIDE16);
+    let scale = if wide { 65535 } else { 255 };
+    (rng.next() % (scale + 1)) as f32 / scale as f32
+}
+
+/// Candidate `k`'s image at `slot`: its own size, its format class's texels.
+fn image(slot: ResourceSlot, k: u32, class: u32) -> Image {
+    let (w, h) = (5 + k, 4 + k % 3);
+    let mut img = Image::new(slot, [w, h, 1], 1, 1, 1);
+    let mut rng = Lcg(u64::from(k) * 977 + u64::from(class));
+    for y in 0..h {
+        for x in 0..w {
+            let at = img.index(0, 0, 0, [x, y, 0]).expect("texel");
+            img.texels[at] = std::array::from_fn(|_| channel(class, &mut rng).to_bits());
+        }
+    }
+    img
+}
+
+/// Every lane of the shared emulation over `n` candidates of different sizes and formats is its
+/// candidate's own lane, and the null texture reads zero, for Metal's bicubic filter on the
+/// interpreter: each candidate its slot's element of the set-1 array and its format's bits pushed,
+/// every lane equals the lane of its candidate read alone, through a function of that one slot.
+#[test]
+fn the_shared_emulation_answers_each_candidates_own_lane() {
+    let identity = lavapipe_identity();
+    let classes: Vec<u32> = [
+        PixelFormat::RGBA8Unorm,
+        PixelFormat::RGBA32Float,
+        PixelFormat::R8Unorm,
+    ]
+    .iter()
+    .map(|pf| {
+        crate::metal::bicubic::texels(*pf)
+            .expect("a bicubic class")
+            .0
+    })
+    .collect();
+    let [repeat, pixel_edge] = forms();
+    for form in [repeat, pixel_edge, clamped()] {
+        for n in [3u32, 4] {
+            let what = format!("{} n={n}", form.name);
+            let one = assemble(&kernel(None, form));
+            let many = assemble(&kernel(Some(n), form));
+            let lanes = 40u32;
+            let mut rng = Lcg(u64::from(n) + 5);
+            let pixel = form.name.contains("pixel");
+            let mut coords = Vec::new();
+            for _ in 0..lanes {
+                let (u, v) = if pixel {
+                    (rng.unit(-1.0, 9.0), rng.unit(-1.0, 7.0))
+                } else {
+                    (rng.unit(-0.75, 1.75), rng.unit(-0.75, 1.75))
+                };
+                coords.extend(u.to_le_bytes());
+                coords.extend(v.to_le_bytes());
+            }
+            let index: Vec<u32> = (0..lanes).map(|l| l % (n + 1)).collect();
+            let ks: Vec<u8> = index.iter().flat_map(|k| k.to_le_bytes()).collect();
+            let size = 16;
+            let out = vec![0xabu8; size * lanes as usize];
+            let class_of = |k: u32| classes[k as usize % classes.len()];
+            // The set-1 sampled-image array of a function's slots, element `k` slot `k`'s.
+            let compiled = |bc: &[u8]| {
+                let (a, plan, m) =
+                    compile_kept(bc, "k", &identity).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let (table, _) =
+                    link_and_validate(&a, &identity).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let set1 = (table.bindings.iter())
+                    .find_map(|(s, b)| (*b == (1, 0)).then_some(*s))
+                    .unwrap_or_else(|| panic!("{what}: no set-1 sampled-image array"));
+                (plan, m, set1)
+            };
+            // Each candidate alone.
+            let (plan, m, set1) = compiled(&one);
+            let mut alone = Vec::new();
+            for k in 0..n {
+                let res = identity_resources(
+                    &plan,
+                    &[coords.clone(), out.clone(), ks.clone()],
+                    &[class_of(k)],
+                    lanes,
+                );
+                alone.push(run(&m, &res, vec![image(set1, k, class_of(k))], lanes));
+            }
+            // All of them behind the switch, each candidate `k` the set-1 element `k`.
+            let (plan, m, set1) = compiled(&many);
+            let images = (0..n)
+                .map(|k| {
+                    let mut img = image(set1, k, class_of(k));
+                    img.element = k;
+                    img
+                })
+                .collect();
+            let kinds: Vec<u32> = (0..n).map(class_of).collect();
+            let res = identity_resources(
+                &plan,
+                &[coords.clone(), out.clone(), ks.clone()],
+                &kinds,
+                lanes,
+            );
+            let got = run(&m, &res, images, lanes);
+            for (lane, k) in index.iter().enumerate() {
+                let at = lane * size..(lane + 1) * size;
+                let want = match alone.get(*k as usize) {
+                    Some(a) => a[at.clone()].to_vec(),
+                    None => vec![0; size],
+                };
+                assert_eq!(got[at], want[..], "{what} lane {lane} (candidate {k})");
+            }
+        }
+    }
+}

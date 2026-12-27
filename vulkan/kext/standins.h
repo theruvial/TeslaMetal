@@ -1,0 +1,295 @@
+// Host-only IOKit substitutes. Exercise actual client, dispatch and mapping
+// lifetimes without importing kernel headers or making any system calls.
+#include <stdint.h>
+#include <stddef.h>
+using UInt32=uint32_t;
+using UInt64=uint64_t;
+using IOByteCount=uint64_t;
+using SInt32=int32_t;
+using IOReturn=int;
+using task_t=void*;
+using vm_size_t=size_t;
+#define OSDeclareDefaultStructors(T) public: T() = default;
+#define OSDefineMetaClassAndStructors(T,B)
+#define OSDynamicCast(T,p) static_cast<T*>(p)
+#define IOLog(...)
+#define bzero(p,n) memset(p,0,n)
+#define bcopy(p,q,n) memcpy(q,p,n)
+extern "C" void *memset(void *p,int c,size_t n){
+    while(n--) ((volatile uint8_t*)p)[n]=c;
+    return p;
+}
+extern "C" void *memcpy(void *p,const void *q,size_t n){
+    while(n--) ((volatile uint8_t*)p)[n]=((const uint8_t*)q)[n];
+    return p;
+}
+enum {
+    kIOReturnSuccess, kIOReturnNotPrivileged, kIOReturnNoMemory, kIOReturnNoResources,
+    kIOReturnBadArgument, kIOReturnNotOpen,kIOClientPrivilegeAdministrator,kIOClientPrivilegeLocalUser,
+    kIOPCIConfigVendorID,kIOPCIConfigBaseAddress0,kIOPCIConfigCommand,gIOServicePlane,
+    kIOMessageSystemWillSleep,kIOMessageSystemWillRestart,kIOMessageSystemWillPowerOff,
+    THREAD_ABORTSAFE,THREAD_AWAKENED,kIODirectionOut,kIODirectionInOut,
+    kIOMapUnique=1,kIOMapInhibitCache=2,kIOMapAnywhere=4,kIOMapReadOnly=8,kIOMemoryKernelUserShared=32
+};
+static int directArg,consoleArg,consoleOK,directFlags;
+static int mbArg,mutateTail,wideReads,wideWrites;
+static int sysArg,pciCommand=6;
+static int boot,off,denyOpen,uid,unmaps,failMapping,opens,tasks,allocated;
+static task_t kernel_task=&boot,task=&uid;
+static unsigned pos;
+alignas(16) static char pool[4000000];
+static void *IOMalloc(size_t n){
+    pos+=(n+15)&~15ull;
+    if(pos>=sizeof(pool)) __builtin_trap();
+    ++allocated;
+    return pool+pos-((n+15)&~15ull);
+}
+static void IOFree(void*,size_t){--allocated;}
+void *operator new(size_t n){return IOMalloc(n);}
+void operator delete(void *p) noexcept {IOFree(p,0);}
+static bool PE_parse_boot_argn(const char *k,int *v,unsigned){
+    *v=k[3]=='g'?boot:k[3]=='o'?off:k[3]=='m'?mbArg:k[3]=='d'?directArg:k[3]=='c'?consoleArg:
+       k[3]=='s'&&k[4]=='y'?sysArg:0;
+    return true;
+}
+static task_t current_task(){return task;}
+static void task_reference(task_t){tasks++;}
+static void task_deallocate(task_t){tasks--;}
+static int kauth_cred_get(){return uid;}
+static int kauth_cred_getuid(int v){return v;}
+// A deterministic, nonzero clock step detects missing duration accounting.
+static uint64_t mach_absolute_time(){static uint64_t t; return t+=73;}
+static void absolutetime_to_nanoseconds(uint64_t v,uint64_t *p){*p=v;}
+static void nanoseconds_to_absolutetime(uint64_t v,uint64_t *p){*p=v;}
+static uint32_t regs[0x400000],frontWords[0x650000/4],arenaWords[0x800000];
+static void IOSleep(int){
+    frontWords[0x10000/4]++;
+    if(mutateTail) ++arenaWords[0x7fffff];
+}
+static void IODelay(int){}
+struct IOLock {bool held=false;};
+static IOLock *IOLockAlloc(){return new IOLock;}
+static void IOLockFree(IOLock*l){delete l;}
+static void IOLockLock(IOLock*l){if(l->held)__builtin_trap();l->held=true;}
+static void IOLockUnlock(IOLock*l){if(!l->held)__builtin_trap();l->held=false;}
+static int sleeps;
+static int IOLockSleepDeadline(IOLock*,void*,uint64_t,int){++sleeps;return 0;}
+static void IOLockWakeup(IOLock*,void*,bool){}
+struct OSObject {
+    int refs=1;
+    virtual ~OSObject()=default;
+    virtual void free(){}
+    void retain(){++refs;}
+    void release(){if(!--refs){free();delete this;}}
+    bool mapper=false;
+    bool metaCast(const char*name){const char *key="IOMapper";
+        while(*key && *name==*key){++name;++key;}
+        return mapper && !*key && !*name;}
+    OSObject *getNextObject(){return nullptr;}
+    bool isValid(){return true;}
+};
+enum { kIORegistryIterateRecursively=1 };
+static int registryCase;
+struct IORegistryIterator:OSObject {
+    bool first=true;
+    OSObject entry;
+    static IORegistryIterator *iterateOver(int plane,int options){
+        if(plane!=gIOServicePlane||options!=1)__builtin_trap();
+        return registryCase==3?nullptr:new IORegistryIterator;
+    }
+    OSObject *getNextObject(){
+        if(!first)return nullptr;
+        first=false;
+        entry.mapper=registryCase==1;
+        return &entry;
+    }
+    bool isValid(){return registryCase!=2;}
+};
+struct IOMemoryMap:OSObject {
+    void *p;
+    size_t n;
+    IOMemoryMap(void *v,size_t bytes):p(v),n(bytes){}
+    uintptr_t getAddress(){return (uintptr_t)p;}
+    uintptr_t getVirtualAddress(){return getAddress();}
+    size_t getLength(){return n;}
+    void unmap(){++unmaps;}
+};
+struct IODeviceMemory:OSObject {
+    void *p=regs;
+    size_t n=sizeof(regs);
+    size_t getLength(){return n;}
+    IOMemoryMap *map(int flags){
+        if(p==arenaWords && n==0x2000000){
+            if(flags & kIOMapReadOnly) ++wideReads;
+            else ++wideWrites;
+        }
+        return new IOMemoryMap(p,n);
+    }
+    IOMemoryMap *createMappingInTask(task_t t,int,int flags){
+        directFlags=flags;
+        return failMapping||t!=task?nullptr:new IOMemoryMap(p,n);
+    }
+    static IODeviceMemory *withRange(uint32_t a,size_t n){
+        auto r=new IODeviceMemory;
+        r->p=a==0xaf000000?frontWords:arenaWords+(a-0xb3000000)/4;
+        r->n=n;
+        return r;
+    }
+};
+// Scatter at 8 KiB intervals above 4 GiB. Corrupt only a specified page
+// so a successful boot probe or first page cannot hide later failures.
+enum {kIOMemoryMapperNone=128};
+static int dmaMode,dmaLive,dmaChecks,bufferFlags;
+static size_t dmaBadOffset;
+static void (*beforeDetach)();
+static uint64_t nextAddress=0x105000000ull;
+struct IOBufferMemoryDescriptor:OSObject {
+    void *page;
+    size_t size;
+    uint64_t base;
+    bool attached=false;
+    static IOBufferMemoryDescriptor *inTaskWithOptions(task_t t,int,size_t n,int align){
+        if(t!=kernel_task || !n || n>1048576 || n%4096 || align!=4096)return nullptr;
+        auto b=new IOBufferMemoryDescriptor;
+        b->size=n;
+        b->base=nextAddress;
+        nextAddress+=2*n;
+        b->page=IOMalloc(n);
+        memset(b->page,0x5a,n);
+        return b;
+    }
+    void free() override {
+        if(attached)__builtin_trap();
+        IOFree(page,size);
+    }
+    void *getBytesNoCopy(){return page;}
+    size_t getLength(){return size;}
+    IOMemoryMap *createMappingInTask(task_t t,int,int flags){
+        bufferFlags=flags;
+        return failMapping||t!=task?nullptr:new IOMemoryMap(page,size);
+    }
+    uint64_t address(size_t offset) {
+        if(offset==dmaBadOffset)switch(dmaMode){
+            case 2:return 0;
+            case 3:return 0x10000000000ull;
+            case 4:return 0x123004;
+            case 5:return 0xaf000000;
+            case 6:return 0xbefff000;
+            case 7:return 0xfffffff000ull;
+        }
+        return base+offset*2;
+    }
+    uint64_t getPhysicalSegment(IOByteCount off,IOByteCount *length,unsigned flags){
+        if(off>=size||off%4096||flags!=kIOMemoryMapperNone)__builtin_trap();
+        *length=off==dmaBadOffset && dmaMode==8 ? 2048:4096;
+        return address(off);
+    }
+};
+struct IODMACommand:OSObject {
+    enum {OutputHost64=4,kMapped=8};
+    struct Segment64 {UInt64 fIOVMAddr,fLength;};
+    IOBufferMemoryDescriptor *buffer=nullptr;
+    static IODMACommand *withSpecification(int format,unsigned bits,UInt64 limit,int flags) {
+        if(format!=OutputHost64||bits!=64||limit!=4096||flags!=kMapped)__builtin_trap();
+        return new IODMACommand;
+    }
+    IOReturn setMemoryDescriptor(IOBufferMemoryDescriptor *b) {
+        if(buffer||b->attached)__builtin_trap();
+        buffer=b;
+        b->attached=true;
+        b->retain();
+        ++dmaLive;
+        return 0;
+    }
+    IOReturn gen64IOVMSegments(UInt64 *offset,Segment64 *segment,UInt32 *count) {
+        auto off=*offset;
+        if(!buffer||*count!=1||off>=buffer->size||off%4096)__builtin_trap();
+        ++dmaChecks;
+        int mode=off==dmaBadOffset?dmaMode:0;
+        if(mode==9)return kIOReturnNoResources;
+        segment->fIOVMAddr=buffer->address(off)+(mode==1?4096:0);
+        segment->fLength=mode==10?4095:4096;
+        if(mode!=11)*offset+=segment->fLength;
+        if(mode==12)*count=0;
+        return 0;
+    }
+    IOReturn clearMemoryDescriptor() {
+        if(!buffer)__builtin_trap();
+        if(beforeDetach)beforeDetach();
+        buffer->attached=false;
+        buffer->release();
+        buffer=nullptr;
+        --dmaLive;
+        return 0;
+    }
+    void free() override {if(buffer)__builtin_trap();}
+};
+struct IOUserClient;
+struct IOService:OSObject {
+    bool inactive=false;
+    virtual IOService *probe(IOService*,int*){return this;}
+    virtual bool start(IOService*){return true;}
+    virtual void stop(IOService*){}
+    virtual int newUserClient(task_t,void*,UInt32,IOUserClient**){return -1;}
+    void registerService(){}
+    bool isInactive(){return inactive;}
+    bool setProperty(const char*,void*,int n){return n==9;}
+    void terminate(){inactive=true;}
+};
+struct IOPCIDevice:IOService {
+    IODeviceMemory bar;
+    bool open(IOService*){if(denyOpen)return false;++opens;return true;}
+    void close(IOService*){--opens;}
+    IODeviceMemory *getDeviceMemoryWithRegister(int){return &bar;}
+    unsigned configRead32(int){return 0x08a010de;}
+    unsigned configRead16(int){return pciCommand;}
+    OSObject *getChildIterator(int){return new OSObject;}
+    int getBusNumber(){return 1;}
+    int getDeviceNumber(){return 0;}
+    int getFunctionNumber(){return 0;}
+};
+struct Descriptor {
+    void *p;
+    size_t n;
+    unsigned reads,done,shortRead;
+    size_t getLength(){return n;}
+    int prepare(int){return 0;}
+    int complete(int){done++;return 0;}
+    size_t readBytes(int,void *q,size_t len){reads++;memcpy(q,p,len);return len-shortRead;}
+};
+struct IOExternalMethodArguments {
+    unsigned asyncWakePort,scalarInputCount,scalarOutputCount,structureInputSize,structureOutputSize;
+    Descriptor *structureInputDescriptor,*structureOutputDescriptor;
+    void *structureInput,*structureOutput;
+    uint64_t *scalarInput,*scalarOutput;
+};
+struct IOExternalMethodDispatch {};
+struct IOUserClient:IOService {
+    static int clientHasPrivilege(task_t,int kind){
+        return kind==kIOClientPrivilegeLocalUser && !consoleOK?kIOReturnNotPrivileged:0;
+    }
+    bool initWithTask(task_t,void*,UInt32){return true;}
+    bool attach(IOService*){return true;}
+    void detach(IOService*){}
+    virtual int externalMethod(uint32_t,IOExternalMethodArguments*,IOExternalMethodDispatch*,OSObject*,void*){return -1;}
+    virtual int clientClose(){return -1;}
+    virtual int clientDied(){return -1;}
+};
+struct IONotifier:OSObject {void remove(){release();}};
+static auto sleepAction=(IOReturn(*)(void*,void*,UInt32,IOService*,void*,vm_size_t))nullptr;
+static IONotifier *registerPrioritySleepWakeInterest(decltype(sleepAction) cb,void*,void*){
+    sleepAction=cb;return new IONotifier;
+}
+struct IOTimerEventSource:OSObject {
+    static IOTimerEventSource *timerEventSource(OSObject*,void(*)(OSObject*,IOTimerEventSource*)){
+        return new IOTimerEventSource;
+    }
+    void cancelTimeout(){}
+    int setTimeoutMS(int){return 0;}
+};
+struct IOWorkLoop:OSObject {
+    static IOWorkLoop *workLoop(){return new IOWorkLoop;}
+    int addEventSource(OSObject*){return 0;}
+    void removeEventSource(OSObject*){}
+};
+void operator delete(void *p,size_t n) noexcept {IOFree(p,n);}

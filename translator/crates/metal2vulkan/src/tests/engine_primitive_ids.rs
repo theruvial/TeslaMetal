@@ -1,0 +1,164 @@
+//! `[[primitive_id]]` on a device that cannot declare a fragment `PrimitiveId` (neither
+//! `geometryShader` nor `tessellationShader`): the fragment function reads a flat varying
+//! (`IoRole::PrimitiveId`), which no plain vertex function writes. The owned fixture
+//! `engine/primitive_ids` on `lavapipe` with both features withheld, on `runtime-floor` without
+//! `tessellationShader` (below the runtime's floor), and on `lavapipe` as it is, where the fragment
+//! stage declares the builtin.
+
+use crate::budget::Budget;
+use crate::device::requirements::VkFeature;
+use crate::device::Device;
+use crate::error::{Error, Feature, Needs, RuntimeInput};
+use crate::library::{CompiledFunction, Library};
+use crate::metal::PixelFormat;
+use crate::pipeline::descriptor::{
+    ColorAttachmentDescriptor, FunctionDescriptor, RenderPipelineDescriptor, StageSource,
+};
+use crate::pipeline::stage_io::{IoRole, StageBuiltin, StageIo};
+use crate::pipeline::testing::{description, engine_dir, llvm_assemble};
+use crate::pipeline::{LoweringInputs, RenderPipeline};
+
+fn fixture() -> Vec<u8> {
+    llvm_assemble(&engine_dir().join("primitive_ids.ll"))
+}
+
+/// `lavapipe` without `geometryShader` and `tessellationShader` (and the features that need
+/// either), drawing `colors` color attachments at once.
+fn withheld(colors: u32) -> Device {
+    withholding(colors, &[])
+}
+
+/// `withheld(colors)` without `more` either.
+fn withholding(colors: u32, more: &[VkFeature]) -> Device {
+    let mut desc = description("lavapipe").expect("lavapipe");
+    for f in [
+        VkFeature::GeometryShader,
+        VkFeature::TessellationShader,
+        VkFeature::ShaderTessellationAndGeometryPointSize,
+        VkFeature::MultiviewTessellationShader,
+    ]
+    .iter()
+    .chain(more)
+    {
+        desc.features.remove(f);
+    }
+    desc.limits.max_color_attachments = colors;
+    desc.limits.max_fragment_output_attachments = colors;
+    Device::from_queries(desc).expect("device")
+}
+
+fn device(stem: &str) -> Device {
+    Device::from_queries(description(stem).expect("profile")).expect("device")
+}
+
+fn function(bc: &[u8], name: &str) -> FunctionDescriptor {
+    FunctionDescriptor::new(
+        Library::from_air(bc)
+            .expect("library")
+            .function(name)
+            .expect("function"),
+    )
+}
+
+/// The pipeline of vertex function `vertex` and fragment function `fragment` (none for `None`),
+/// with `colors` `RGBA32Uint` attachments.
+fn pipeline(
+    bc: &[u8],
+    vertex: &str,
+    fragment: Option<&str>,
+    colors: usize,
+) -> RenderPipelineDescriptor {
+    let mut d = RenderPipelineDescriptor::new(StageSource::Function(function(bc, vertex)));
+    d.fragment = fragment.map(|f| StageSource::Function(function(bc, f)));
+    for slot in d.color_attachments.iter_mut().take(colors) {
+        *slot = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Uint));
+    }
+    d
+}
+
+fn compile(dev: &Device, d: &RenderPipelineDescriptor) -> Result<RenderPipeline, Error> {
+    dev.compile_render_pipeline(d, &Budget::standard())
+}
+
+fn reads_varying(io: &StageIo) -> bool {
+    io.inputs.iter().any(|v| v.role == IoRole::PrimitiveId)
+}
+
+fn standalone(dev: &Device, bc: &[u8], name: &str) -> CompiledFunction {
+    dev.compile_function(
+        &function(bc, name),
+        &LoweringInputs::new(),
+        &Budget::standard(),
+    )
+    .unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+/// A fragment function compiled on its own for a device with neither feature reads
+/// `[[primitive_id]]` from a flat `uint` varying, declaring no `PrimitiveId`; with them it reads
+/// the builtin. `runtime-floor` without `tessellationShader` has neither: the function no longer
+/// needs either feature.
+#[test]
+fn without_either_feature_the_id_is_a_flat_varying() {
+    let bc = fixture();
+    let mut floor = description("runtime-floor").expect("runtime-floor");
+    for f in [
+        VkFeature::TessellationShader,
+        VkFeature::ShaderTessellationAndGeometryPointSize,
+        VkFeature::MultiviewTessellationShader,
+    ] {
+        floor.features.remove(&f);
+    }
+    let floor = Device::from_queries(floor).expect("device");
+    for dev in [withheld(8), floor] {
+        let f = standalone(&dev, &bc, "pi_ids");
+        let io = &f.artifact().interface.io;
+        let input = io
+            .inputs
+            .iter()
+            .find(|v| v.role == IoRole::PrimitiveId)
+            .expect("the varying");
+        assert_eq!(input.ty.components, 1);
+        assert!(!io.builtins.contains(&StageBuiltin::PrimitiveId));
+        let r = &f.artifact().requirements;
+        assert!(!r.features.contains(&VkFeature::GeometryShader), "{r:?}");
+        assert!(
+            !r.features.contains(&VkFeature::TessellationShader),
+            "{r:?}"
+        );
+    }
+    let f = standalone(&device("lavapipe"), &bc, "pi_ids");
+    let io = &f.artifact().interface.io;
+    assert!(io.builtins.contains(&StageBuiltin::PrimitiveId));
+    assert!(!reads_varying(io));
+}
+
+/// A pipeline whose fragment function reads the primitive ID is refused there, its vertex function
+/// writing none, and one without a fragment function is not.
+#[test]
+fn a_plain_vertex_function_writes_no_id() {
+    let bc = fixture();
+    let dev = withheld(8);
+    compile(&dev, &pipeline(&bc, "pi_place", None, 0)).expect("no fragment");
+    match compile(&dev, &pipeline(&bc, "pi_place", Some("pi_ids"), 1)) {
+        Err(Error::Unsupported(u)) => {
+            assert_eq!(u.feature, Feature::PrimitiveId);
+            assert_eq!(u.needs, Needs::NotImplemented);
+        }
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+}
+
+/// Link refuses a vertex function compiled without the input behind a fragment function that
+/// reads the varying: it writes none (`NeedsInput(PrimitiveId)`), and the fragment function is
+/// flat at a location no stage writes otherwise.
+#[test]
+fn a_vertex_function_compiled_without_the_input_needs_it() {
+    let bc = fixture();
+    let dev = withheld(8);
+    let mut d = pipeline(&bc, "pi_place", Some("pi_ids"), 1);
+    d.vertex = StageSource::Compiled(standalone(&dev, &bc, "pi_place"));
+    match compile(&dev, &d) {
+        Err(Error::NeedsInput(RuntimeInput::PrimitiveId)) => {}
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+}

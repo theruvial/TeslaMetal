@@ -1,0 +1,163 @@
+"""2026-12-27. Inspect Mach-O imports independently of the layer's dispatch table.
+
+No SDK on the host. Stand-ins are for compile checks only, never linked.
+Run after the Vulkan cross build and after packaging translator/libtvk_m2v.a.
+"""
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+here = Path(__file__).resolve().parent
+root = here.parent
+tools = Path(os.environ.get('CLANG_BIN', 'C:/Program Files/LLVM/bin'))
+driver = root / 'vulkan/build-tools/audit'
+library = root / 'translator/libtvk_m2v.a'
+cc = tools / 'clang.exe'
+nm = tools / 'llvm-nm.exe'
+flags = '-target x86_64-apple-macos12 -march=core2 -std=gnu11 -O1 -ffreestanding -fobjc-arc -fblocks -DTVK_CHECK -Wall -Werror -Wno-unused-function'.split()
+flags += ['-I'+str(root/p) for p in ['check/sdk','vulkan/build-tools/standins','vulkan/mesa/include',
+                                     'translator/crates/tvk-m2v','metal',
+                                     'vulkan/driver','vulkan/big']]
+
+# Explicit symbols only. Standard C stream names and mach_task_self are
+# simplifications in the declaration stubs (see README).
+runtime = set("""
+___bzero ___CFConstantStringClassReference ___objc_personality_v0 ___stack_chk_fail
+___stack_chk_guard __Block_object_assign __Block_object_dispose __NSConcreteStackBlock
+__NSConcreteGlobalBlock __Unwind_Resume __objc_empty_cache _objc_alloc _objc_alloc_init
+_objc_autoreleasePoolPop _objc_autoreleasePoolPush _objc_autoreleaseReturnValue
+_objc_msgSend _objc_msgSendSuper2 _objc_msgSend_stret _objc_release _objc_retain
+_objc_retainAutoreleasedReturnValue _objc_getProperty _objc_setProperty_atomic_copy _objc_setProperty_nonatomic_copy _objc_setProperty_nonatomic
+_objc_storeStrong _objc_retainBlock _objc_opt_new
+_objc_opt_class _objc_opt_isKindOfClass _objc_sync_enter _objc_sync_exit _objc_enumerationMutation
+_objc_loadWeakRetained _objc_storeWeak _objc_destroyWeak _objc_copyWeak _objc_initWeak
+_class_copyProtocolList _protocol_getMethodDescription _protocol_copyProtocolList
+_NSLog _NSStringFromSelector _NSStringFromClass _NSLocalizedDescriptionKey _NSDefaultRunLoopMode
+_dispatch_once _dispatch_sync _dispatch_async _dispatch_get_main_queue _dispatch_data_create_map
+_dispatch_data_get_size _dispatch_get_global_queue _dispatch_data_create
+_CACurrentMediaTime _CGColorSpaceCreateDeviceRGB _CGColorSpaceRelease _CGDataProviderCreateWithCFData
+_CGDataProviderRelease _CGImageCreate _CGImageRelease _CGBitmapContextCreate _CGBitmapContextCreateImage
+_CGContextRelease _MTLCreateSystemDefaultDevice _MTLCopyAllDevices
+_calloc _cos _cosf _fabs _fclose _fflush _floor _fmax _fmin _fopen _fprintf _free _fwrite
+_geteuid _mach_task_self _memcmp _memcpy _memset _printf _sin _sinf _stderr _stdout _strcmp
+_atexit _getenv _setenv _strtod _strtol _task_info _usleep _dlopen _dlsym _dladdr _malloc _strlen _snprintf _strncmp ___NSArray0__struct _objc_retainAutorelease _objc_retainAutoreleaseReturnValue _objc_unsafeClaimAutoreleasedReturnValue
+""".split())
+runtime.update('_OBJC_CLASS_$_'+name for name in """
+CALayer CATransaction MTLDepthStencilDescriptor MTLRenderPassDescriptor MTLRenderPipelineDescriptor
+MTLSamplerDescriptor MTLTextureDescriptor MTLVertexDescriptor NSApplication NSDate NSURL NSView NSWindow
+NSObject NSString NSArray NSMutableArray NSDictionary NSNumber NSError NSMethodSignature NSData NSMutableData
+NSThread
+""".split())
+runtime.update('_OBJC_METACLASS_$_'+name for name in ['NSObject','CALayer'])
+
+
+def symbols(directory, files, undefined=False):
+    out = subprocess.run([nm, '-g', '-u' if undefined else '-U', *files], cwd=directory,
+                         capture_output=True, check=True, text=True, timeout=90).stdout
+    return set(re.findall(r'^(?:\w+ \w )?(_\S+)$',out,re.M))
+
+
+def require(required, provided, what):
+    if required - provided:
+        raise RuntimeError(f'{what}: {sorted(required - provided)}')
+
+
+def vulkan(obj):
+    # Require NUL-terminated procedure names from compiled code, not a source
+    # regex over X-macros. String merging can fold a suffix into another name.
+    names = {n.decode() for n in re.findall(rb'vk([A-Z]\w+)\0',obj.read_bytes())}
+    require({'CreateInstance','CreateDevice','CreateGraphicsPipelines','CmdDraw',
+             'CmdDrawIndexed','QueueSubmit','GetDeviceProcAddr'},names,'expected calls absent')
+    defined = symbols(driver, sorted(p.name for p in driver.glob('*.o')))
+    require({'_vk_icdGetInstanceProcAddr'},defined,'ICD loader missing')
+    implementations = {s.split('_',2)[2] for s in defined if s.startswith('_tvk_')}
+    implementations.update(s[len('_vk_common_'):] for s in defined if s.startswith('_vk_common_'))
+    require(names,implementations,'no cross-compiled Vulkan implementation')
+    print(len(names),'Vulkan procedures backed by driver or Mesa code')
+
+
+def null_resettable():
+    """A nil test of these is always true, so every depth state was refused (2026-12-27)."""
+    text = (root/'metal/TVKMetal.m').read_text()
+    for name in ('frontFaceStencil','backFaceStencil'):
+        uses = len(re.findall(r'\bd\.'+name+r'\b',text))
+        judged = len(re.findall(r'stencilUsed\(d\.'+name+r'\)',text))
+        if uses != judged:
+            raise RuntimeError(f'{name} is null_resettable: judge its contents, not its presence')
+
+
+def selectors(tmp):
+    # Method *implementations*, not protocol metadata or selector references.
+    data = subprocess.check_output([nm,'-U',tmp/'TVKMetal.o'],text=True)
+    methods = set(re.findall(r' t -\[\w+ (\w[:\w]*)\]',data))
+    public = set("""
+    newCommandQueue name contents length commandBuffer blitCommandEncoder endEncoding
+    copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size: status addCompletedHandler:
+    newBufferWithBytes:length:options: commit waitUntilCompleted error pixelFormat
+    newSamplerStateWithDescriptor: replaceRegion:mipmapLevel:withBytes:bytesPerRow:
+    renderCommandEncoderWithDescriptor: setRenderPipelineState: setViewport: setScissorRect:
+    setVertexBuffer:offset:atIndex: setFragmentTexture:atIndex: setFragmentSamplerState:atIndex:
+    drawPrimitives:vertexStart:vertexCount: getBytes:bytesPerRow:fromRegion:mipmapLevel:
+    newTextureWithDescriptor: newRenderPipelineStateWithDescriptor:error: newLibraryWithURL:error:
+    newFunctionWithName: newDepthStencilStateWithDescriptor: setVertexBytes:length:atIndex:
+    setDepthStencilState: drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:
+    presentDrawable: nextDrawable
+    """.split())
+    calls = set()
+    for client in ['tests','demo','surface']:
+        raw = subprocess.check_output([tools/'llvm-objdump.exe','--macho','--section=__TEXT,__objc_methname',
+                                       tmp/(client+'.o')],text=True)
+        calls.update(re.findall(r'^[0-9a-f]+ +([\w:]+)$',raw,re.M))
+    require(public,calls,'probe/demo coverage gap')
+    require(public | {'newLibraryWithData:error:', 'newLibraryWithSource:options:error:',
+                      'drawPrimitives:vertexStart:vertexCount:instanceCount:',
+                      'drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:',
+                      'methodSignatureForSelector:', 'forwardInvocation:'},
+            methods,'missing Objective-C implementation')
+    print(len(public),'probe and demo selectors present as method bodies')
+
+
+def main():
+    with tempfile.TemporaryDirectory(dir=here) as directory:
+        tmp = Path(directory)
+        imports, exports = {}, {}
+        # descriptors.m needs Apple's real classes; build-on-mac.sh compiles and runs it.
+        sources = sorted(p for p in (root/'metal').rglob('*.m') if p.name != 'descriptors.m')
+        for src in sources:
+            obj = tmp/(src.stem+'.o')
+            subprocess.run([cc,*flags,'-c',src,'-o',obj],check=True,timeout=60,
+                           env=dict(os.environ,TMP=directory,TEMP=directory))
+            imports[src.stem] = symbols(tmp,[obj],True)
+            exports[src.stem] = symbols(tmp,[obj])
+            print(src.relative_to(root),'compiled,',len(imports[src.stem]),'imports',flush=True)
+        require({'TVKMetal','Insert','tests','demo','surface'},set(imports),'missing source')
+        null_resettable()
+        vulkan(tmp/'TVKMetal.o')
+        rust = symbols(root,[library])
+        require({'_tvk_m2v_'+n for n in 'abi open count function close render compute output free'.split()},
+                rust,'missing Rust bridge export')
+        api = {'_TVKMetalCreateDevice','_TVKMetalCreateLayer'}
+        require(api,exports['TVKMetal'],'missing layer export')
+        require({'_TVKMetalCreateDevice'},imports['tests'],'test bypassed factory')
+        require({'_MTLCreateSystemDefaultDevice'},imports['demo'],'demo bypassed public API')
+        require({'_MTLCreateSystemDefaultDevice','_MTLCopyAllDevices','_TVKMetalCreateDevice'},
+                imports['Insert'],'missing interposer references')
+        if b'__interpose' not in (tmp/'Insert.o').read_bytes():
+            raise RuntimeError('missing interpose section')
+        for name,refs in imports.items():
+            allowed = runtime.copy()
+            if name == 'TVKMetal':
+                allowed.update(s for s in rust if s.startswith('_tvk_m2v_'))
+                allowed.update({'_tvk_layer_open','_tvk_layer_close','_tvk_layer_publish'})
+            elif name == 'demo':
+                allowed.update(exports['surface'])
+            else:
+                allowed.update(api)
+            require(refs,allowed,name+' unexpected public imports or unresolved symbols')
+        print('Mach-O imports passed. Apple SDK link, runtime and GPU not exercised.')
+
+
+if __name__ == '__main__':
+    main()

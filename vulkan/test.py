@@ -1,0 +1,54 @@
+"""Offline regression suite. A failure stops the run and keeps the stage name."""
+from pathlib import Path
+import os, subprocess, sys, tempfile
+root=Path(__file__).resolve().parent
+os.chdir(root)
+sys.path.insert(0,str(root/'build-tools'))
+from link import missing_symbols
+from raw.measure import summarize
+def snapshot(n):
+    return dict(lost=0,batches=n,total=dict(scanned_bytes=100*n,upload_bytes=4*n,
+                merge_bytes=32*n,upload_ns=700*n,merge_ns=300*n))
+trial=dict(frames=3,elapsed_ms=100,submit_ms=42,first_error=None)
+sample=summarize(snapshot(5),trial,snapshot(9))
+assert sample['reached_30_fps'] and sample['per_batch']['upload_bytes']==4
+assert not sample['reached_60_fps']
+assert summarize(snapshot(0), dict(trial, frames=6), snapshot(6))['reached_60_fps']
+assert sample['submit_ms_per_frame']==14 and sample['shadow_ms_including_setup']==0.004
+try:
+    summarize(snapshot(9),trial,snapshot(5))
+except ValueError:
+    pass
+else:
+    raise AssertionError('accepted reset counters')
+assert missing_symbols([
+ '(undefined) weak external _tvk_Missing',
+ '(undefined) weak external _tvk_Implemented',
+ '000002 (__TEXT,__text) private external _tvk_Implemented',
+ '(undefined) external _required',
+ '(undefined) weak external _required'
+]) == (['_required'],['_tvk_Missing'])
+for script in [Path('build-on-mac.sh'),*Path('.').glob('*/build.sh'),Path('raw/run.sh'),Path('install/manage.sh')]:
+    assert b'\r' not in script.read_bytes(),script
+    bash=Path('C:/Program Files/Git/bin/bash.exe')
+    if bash.exists():
+        subprocess.run([bash,'--noprofile','--norc','-n',script.as_posix()],check=True)
+def run(*args):
+    print('Running',*args,flush=True)
+    subprocess.run([sys.executable,'-B',*args],check=True,timeout=240)
+for path in ['core/tests.py','backend/tests.py','memory-tests/test.py','kext/test.py']:
+    run(path)
+with tempfile.TemporaryDirectory(dir=root) as tmp:
+    trace=Path(tmp)/'trace.txt'
+    run('fake/test.py','--trace',trace)
+    run('review/check.py','--trace',trace)
+run('driver/test_sync.py')
+run('vulkan-tests/tests.py')
+run('build-tools/build.py','--cross')
+run('build-tools/legacy.py')
+run('live/check.py')
+run('features/check.py')
+run('driver/test_wsi.py')
+run('install/check.py')
+run('review/direct.py')
+print('Offline checks passed. SDK and hardware runs are separate.')

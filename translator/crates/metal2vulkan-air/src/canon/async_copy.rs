@@ -1,0 +1,299 @@
+//! Simdgroup asynchronous copies as plain AIR.
+//!
+//! MPS's matrix kernels copy tiles from device to threadgroup memory with
+//! `air.simdgroup_async_copy_2d.p3i8.p1i8(size, align, dst, dst_epr, dst_stride, dst_tile, src,
+//! src_epr, src_stride, src_tile, offset, clamp)`, which returns an event (Metal 2.3 declares it
+//! without `align`: the same operands in the same order after `size`), beside
+//! `air.get_null_simdgroup_event`, `air.is_null_simdgroup_event`, and
+//! `air.wait_simdgroup_events(count, events)` ([`AsyncCopy`]). After inlining and before SCCP,
+//! [`expand`] makes each such call of a kernel a call of a function built here, and inlines it:
+//!
+//! - **The copy** of `size`-byte elements (1, 2, or 4): the destination tile's element `(x, y)`,
+//!   `x < dst_tile.x` and `y < dst_tile.y`, at byte `(y · dst_epr + x · dst_stride) · size` from
+//!   `dst`, takes the source element `(sx, sy) = (x + offset.x, y + offset.y)` at byte
+//!   `(sy · src_epr + sx · src_stride) · size` from `src` when `sx < src_tile.x` and
+//!   `sy < src_tile.y` compared unsigned, and zero otherwise; nothing else is written. The lanes of
+//!   the simdgroup that execute the call share the whole tile: of the `n` lanes (`simd_sum(1)`),
+//!   the lane of rank `r` (`simd_prefix_exclusive_sum(1)`) copies columns `r, r + n, …` of every
+//!   row, so the copy has completed when the call returns. Its event carries nothing but what
+//!   `is_null` answers of it (below).
+//! - **Events.** `is_null` of a copy's event answers `false` (an empty tile's too) and of the null
+//!   event `true`, read from the event's own call. An event that went through memory, a PHI, or a
+//!   select stays a call, which lowering refuses.
+//! - **Waits** become `simdgroup_barrier(mem_flags::mem_threadgroup)`: every copy has completed,
+//!   and the barrier makes each lane's part visible to the simdgroup. A wait then reads no event,
+//!   so an event stored into thread memory that only waits read goes with the unobserved code.
+//!
+//! **Measured** (an M4 and the M3 Max, with and without Metal's validation layers; our own kernels
+//! whose declared functions are renamed to the intrinsics): the threadgroup memory after the wait
+//! of one-, two-, and four-byte copies over tiles from 0x4 to 64x16, element strides 1 to 3, a
+//! destination pitch past its tile, offsets positive, negative, mixed, and past the source, source
+//! tiles smaller than the destination's, empty, and of a negative extent (every column copied: the
+//! test is unsigned), two simdgroups copying apart, simdgroups that copy nothing, and partial
+//! simdgroups of 8 lanes and of 1 lane (each copies the whole tile); and every event's `is_null`.
+//!
+//! The accesses of a copy without `align` claim none.
+//!
+//! Not expanded (lowering refuses each call left, typed): a copy outside a kernel, from
+//! threadgroup to device memory, of another element size, with a `clamp` operand other than 0
+//! (clamping to the source's edge is not modeled), or whose size, alignment, or clamp is not a
+//! literal constant.
+
+use crate::abi::{EntryPoint, Stage};
+use crate::budget::Meter;
+use crate::error::Error;
+use crate::intrinsics::{AirIntrinsic, AsyncCopy};
+use crate::ir::{
+    AddrSpace, ArgIdx, BinOp, Body, Call, CastOp, Const, FuncId, InstKind, IntPredicate,
+    ModuleParts, Type, TypeId, Value,
+};
+
+use super::inline;
+use super::out::Out;
+use super::pieces::literal;
+use super::rewrite::invariant;
+
+/// What one call becomes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Lowered {
+    /// A copy of `size`-byte elements whose accesses are aligned to `align` bytes.
+    Copy { size: u8, align: u8 },
+    /// The null event's value, the null pointer. A copy's event is the same value: only `is_null`
+    /// reads an event, and it is answered from the event's call ([`Lowered::IsNull`]).
+    Event,
+    /// `is_null` of an event whose answer is `null`.
+    IsNull { null: bool },
+    /// A wait: a simdgroup barrier ordering threadgroup memory.
+    Wait,
+}
+
+/// The copy's operands after its size and alignment: `(dst, dst_epr, dst_stride, dst_tile, src,
+/// src_epr, src_stride, src_tile, offset, clamp)`.
+const COPY_ARGS: usize = 10;
+
+/// How the copy `call` of `op` is expanded, or `None` when it is not (module doc).
+fn copy(parts: &ModuleParts, op: AsyncCopy, call: &Call) -> Option<Lowered> {
+    let AsyncCopy::Copy2d {
+        dst: AddrSpace::Threadgroup,
+        src: AddrSpace::Device,
+        aligned,
+    } = op
+    else {
+        return None;
+    };
+    let size = literal(parts, *call.args.first()?)?;
+    let align = if aligned {
+        literal(parts, *call.args.get(1)?)?
+    } else {
+        1
+    };
+    let clamp = literal(parts, *call.args.last()?)?;
+    if !matches!(size, 1 | 2 | 4) || clamp != 0 {
+        return None;
+    }
+    // Each element is at a multiple of its size from a pointer aligned to `align`.
+    let align = if align.is_power_of_two() {
+        align.min(size)
+    } else {
+        1
+    };
+    Some(Lowered::Copy {
+        size: u8::try_from(size).ok()?,
+        align: u8::try_from(align).ok()?,
+    })
+}
+
+/// What the asynchronous-copy operation `op` of `call`, a call of `body`, becomes, or `None` when it
+/// is not expanded (module doc).
+fn lowered(parts: &ModuleParts, body: &Body, op: AsyncCopy, call: &Call) -> Option<Lowered> {
+    match op {
+        AsyncCopy::Copy2d { .. } => copy(parts, op, call),
+        AsyncCopy::NullEvent => Some(Lowered::Event),
+        AsyncCopy::IsNullEvent => {
+            let Value::Inst(event) = *call.args.first()? else {
+                return None;
+            };
+            match body.insts.get(event)?.kind.air_call()? {
+                (_, AirIntrinsic::AsyncCopy(AsyncCopy::NullEvent), _) => {
+                    Some(Lowered::IsNull { null: true })
+                }
+                (_, AirIntrinsic::AsyncCopy(op), c) => {
+                    copy(parts, op, c).map(|_| Lowered::IsNull { null: false })
+                }
+                _ => None,
+            }
+        }
+        AsyncCopy::WaitEvents => Some(Lowered::Wait),
+    }
+}
+
+/// Make each asynchronous-copy call of kernel `ep`'s inlined `body` that the module doc lists a
+/// call of a function built for it, and inline the result.
+pub(super) fn expand(
+    body: Body,
+    parts: &mut ModuleParts,
+    ep: &EntryPoint,
+    m: &mut Meter,
+) -> Result<Body, Error> {
+    if !matches!(ep.stage, Stage::Kernel { .. }) {
+        return Ok(body);
+    }
+    // One function for each lowering and callee type.
+    let key = |parts: &ModuleParts, body: &Body, kind: &InstKind| match kind.air_call()? {
+        (decl, AirIntrinsic::AsyncCopy(op), call) => {
+            Some((lowered(parts, body, op, call)?, parts.funcs.get(decl)?.ty))
+        }
+        _ => None,
+    };
+    let build = |parts: &mut ModuleParts, (lowered, ty), _: &Call, m: &mut Meter| {
+        function(parts, lowered, ty, m)
+    };
+    inline::inline_built(body, parts, ep.func, key, build, m)
+}
+
+/// The function `lowered` of the callee type `ty`: its parameters are the call's operands.
+fn function(
+    parts: &mut ModuleParts,
+    lowered: Lowered,
+    ty: TypeId,
+    m: &mut Meter,
+) -> Result<FuncId, Error> {
+    let (ret, n) = match parts.types.get(ty) {
+        Some(Type::Function {
+            ret,
+            params,
+            vararg: false,
+        }) => (*ret, params.len()),
+        _ => return Err(invariant("an asynchronous copy's callee is not a function")),
+    };
+    let arg = |i: usize| -> Result<Value, Error> {
+        u32::try_from(i)
+            .map(|i| Value::Arg(ArgIdx::new(i)))
+            .map_err(|_| invariant("parameters"))
+    };
+    let mut out = Out::new(parts);
+    out.blocks.open(None)?;
+    let result = match lowered {
+        Lowered::Copy { size, align } => {
+            let first = n
+                .checked_sub(COPY_ARGS)
+                .ok_or_else(|| invariant("an asynchronous copy's operands"))?;
+            let mut args = [Value::Arg(ArgIdx::new(0)); COPY_ARGS];
+            for (i, a) in args.iter_mut().enumerate() {
+                *a = arg(first + i)?;
+            }
+            copy_body(&mut out, &args, (size, align), m)?;
+            Some(out.constant(ret, Const::Null, m)?)
+        }
+        Lowered::Event => Some(out.constant(ret, Const::Null, m)?),
+        Lowered::IsNull { null } => Some(out.int(1, u64::from(null), m)?),
+        Lowered::Wait => {
+            simdgroup_barrier(&mut out, m)?;
+            None
+        }
+    };
+    out.ret(result, m)?;
+    out.define("async_copy", (ty, n), m)
+}
+
+/// `simdgroup_barrier(mem_flags::mem_threadgroup)`, in the form the module declares
+/// `air.simdgroup.barrier` (an AIR 2.9 declaration's order operand is `seq_cst`), else AIR 2.8's.
+fn simdgroup_barrier(out: &mut Out<'_>, m: &mut Meter) -> Result<(), Error> {
+    const NAME: &str = "air.simdgroup.barrier";
+    let void = out.ty(Type::Void, m)?;
+    let i32t = out.int_ty(32, m)?;
+    let ordered = out.parts.funcs.values().any(|f| {
+        f.body.is_none()
+            && out.parts.symbols.get(f.name) == Some(NAME.as_bytes())
+            && matches!(
+                out.parts.types.get(f.ty),
+                Some(Type::Function { params, .. }) if params.len() == 3
+            )
+    });
+    // `mem_flags::mem_threadgroup` (2), `memory_order_seq_cst` (5), simdgroup scope (4).
+    let flags = out.k32(2, m)?;
+    let scope = out.k32(4, m)?;
+    if ordered {
+        let order = out.k32(5, m)?;
+        out.intrinsic(NAME, void, &[i32t; 3], &[flags, order, scope], m)?;
+    } else {
+        out.intrinsic(NAME, void, &[i32t; 2], &[flags, scope], m)?;
+    }
+    Ok(())
+}
+
+/// The copy of `size`-byte elements over the call's operands `a` ([`COPY_ARGS`]), each access
+/// aligned to `align` bytes.
+fn copy_body(
+    out: &mut Out<'_>,
+    a: &[Value; COPY_ARGS],
+    (size, align): (u8, u8),
+    m: &mut Meter,
+) -> Result<(), Error> {
+    let [dst, dst_epr, dst_stride, dst_tile, src, src_epr, src_stride, src_tile, offset, _] = *a;
+    let i64t = out.int_ty(64, m)?;
+    let i32t = out.int_ty(32, m)?;
+    let bits = size.saturating_mul(8);
+    let elem = out.int_ty(bits, m)?;
+    let null = out.int(bits, 0, m)?;
+    let lane = |out: &mut Out<'_>, i: u32, vec: Value, m: &mut Meter| -> Result<Value, Error> {
+        let idx = out.k32(i, m)?;
+        out.push(i64t, InstKind::ExtractElement { vec, idx }, m)
+    };
+    let (dtx, dty) = (lane(out, 0, dst_tile, m)?, lane(out, 1, dst_tile, m)?);
+    let (stx, sty) = (lane(out, 0, src_tile, m)?, lane(out, 1, src_tile, m)?);
+    let (ox, oy) = (lane(out, 0, offset, m)?, lane(out, 1, offset, m)?);
+    // The calling lane's rank among the lanes executing the call, and their number.
+    let one = out.k32(1, m)?;
+    let rank = out.intrinsic(
+        "air.simd_prefix_exclusive_sum.u.i32",
+        i32t,
+        &[i32t],
+        &[one],
+        m,
+    )?;
+    let lanes = out.intrinsic("air.simd_sum.u.i32", i32t, &[i32t], &[one], m)?;
+    let rank = out.cast(CastOp::ZExt, rank, i64t, m)?;
+    let lanes = out.cast(CastOp::ZExt, lanes, i64t, m)?;
+    let zero = out.k64(0, m)?;
+    let row_step = out.k64(1, m)?;
+    let size = out.k64(u64::from(size), m)?;
+    out.range_loop((i64t, zero, dty, row_step), &[], m, &mut |out, y, _, m| {
+        out.range_loop((i64t, rank, dtx, lanes), &[], m, &mut |out, x, _, m| {
+            // The source element and whether it lies inside the source tile, compared unsigned
+            // (a coordinate below 0 is outside; a negative tile extent holds every coordinate).
+            let sx = out.bin(i64t, BinOp::Add, x, ox, m)?;
+            let sy = out.bin(i64t, BinOp::Add, y, oy, m)?;
+            let in_x = out.icmp(IntPredicate::Ult, sx, stx, m)?;
+            let in_y = out.icmp(IntPredicate::Ult, sy, sty, m)?;
+            let i1 = out.int_ty(1, m)?;
+            let inside = out.bin(i1, BinOp::And, in_x, in_y, m)?;
+            let v = out.cond_value(inside, elem, null, m, &mut |out, m| {
+                let at = element(out, (src_epr, src_stride), (sx, sy), size, m)?;
+                let p = out.byte_gep(AddrSpace::Device, src, at, m)?;
+                out.load(elem, p, u64::from(align), m)
+            })?;
+            let at = element(out, (dst_epr, dst_stride), (x, y), size, m)?;
+            let p = out.byte_gep(AddrSpace::Threadgroup, dst, at, m)?;
+            out.store(v, p, u64::from(align), m)?;
+            Ok(Vec::new())
+        })?;
+        Ok(Vec::new())
+    })?;
+    Ok(())
+}
+
+/// The byte offset `(y · epr + x · stride) · size` of element `(x, y)`, in `i64`.
+fn element(
+    out: &mut Out<'_>,
+    (epr, stride): (Value, Value),
+    (x, y): (Value, Value),
+    size: Value,
+    m: &mut Meter,
+) -> Result<Value, Error> {
+    let i64t = out.int_ty(64, m)?;
+    let row = out.bin(i64t, BinOp::Mul, y, epr, m)?;
+    let col = out.bin(i64t, BinOp::Mul, x, stride, m)?;
+    let index = out.bin(i64t, BinOp::Add, row, col, m)?;
+    out.bin(i64t, BinOp::Mul, index, size, m)
+}

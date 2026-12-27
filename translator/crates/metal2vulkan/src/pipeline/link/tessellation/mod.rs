@@ -1,0 +1,287 @@
+//! Tessellation pipelines: the fetch projection of a post-tessellation vertex function and the
+//! stages link adds around its evaluation stage.
+//!
+//! **The projection.** Every attribute a post-tessellation vertex function reads (a patch input
+//! or a control-point field) is pulled: a tessellation evaluation shader has no fixed-function
+//! vertex input. So the projection is each read attribute's descriptor entry as it stands
+//! (`VertexFetch::pulled`), after the numeric-class check a vertex function's projection makes
+//! (`fetch::class_match`): an unnormalized 8- or 16-bit integer format converts into a `float`
+//! attribute, as Metal's does (an Apple M3 Max reads a control point's and a patch input's `UChar4`
+//! as a plain vertex function's), a 32-bit one there is an invalid descriptor, and a float-class
+//! format read into an integer attribute is refused. Which step
+//! functions the evaluation shader fetches is `lower::tessellation`'s. The pipeline's
+//! `VertexInputState` lists every attribute pulled and no fixed-function binding
+//! ([`vertex_input_state`]).
+//!
+//! **The control stage** ([`control`]). A render pipeline whose vertex function is
+//! post-tessellation draws each patch as one vertex of a `PATCH_LIST` of one control point
+//! through a synthesized vertex stage and a synthesized tessellation control stage that reads the
+//! patch's factors from the encoder's factor buffer, its patch index from the draw's patch index
+//! buffer when the draw has one, and its control points' indices from the draw's control-point
+//! index buffer when the pipeline has a control-point index type. [`control_plan`] checks the
+//! descriptor's tessellation state (`None` is Metal's defaults) against Metal's rules and the
+//! profile:
+//!
+//! - `maxTessellationFactor` between 1 and 64, a power of two for `pow2`, even for the fractional
+//!   partitions (`InvalidDescriptor(MaxTessellationFactor)` otherwise), and at most the device's
+//!   `maxTessellationGenerationLevel` (`Unsupported{Tessellation; Limit}`);
+//! - a pipeline of vertex amplification above 1 (multiview) with tessellation stages needs
+//!   `multiviewTessellationShader` (`Unsupported{VertexAmplification; Feature}` without it);
+//! - the control stage reads the factors and the indices through their addresses ([`control`]),
+//!   so a control-point index type with a per-instance factor step or an enabled factor scale is
+//!   not implemented (`Unsupported{Tessellation; NotImplemented}`): the indices' address takes the
+//!   place of the step's stride and the scale in the stage's push range
+//!   ([`control::address_fits`]).
+//!
+//! The control stage binds no buffer. Link places its push range
+//! ([`control::Control::push_bytes`]), 8-aligned for the addresses, at the first offset no other
+//! stage's range covers ([`push_offset`]), within `maxPushConstantsSize`
+//! (`Unsupported{Tessellation; Limit}` otherwise): 0, as the post-tessellation vertex function's
+//! window starts past those bytes (`push::TESSELLATION_BASE`) and its fragment function's behind
+//! it, so the range fits beside theirs on every device the floor admits. A fragment function that
+//! reads `[[primitive_id]]` behind the evaluation stage reads the varying the evaluation stage
+//! writes, the patch's position (`lower::tessellation`): Vulkan's `PrimitiveId` there counts the
+//! draw's patches from 0 and restarts in each instance, where Metal's is the patch's position,
+//! patch start included, in every instance, with or without a patch index buffer. One compiled to
+//! read Vulkan's is `NeedsInput(PrimitiveId)` ([`check_fragment`]).
+//!
+//! Link states the control stage's push fields in the pipeline's interface as a vertex-stage
+//! placement ([`Control::placement`]), as a function's own fields are stated.
+
+pub mod control;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
+
+use crate::budget::Meter;
+use crate::device::requirements::{Requirements, VkFeature, VkLimit};
+use crate::device::DeviceProfile;
+use crate::error::{
+    Capability, DescriptorError, Error, Feature, RuntimeInput, TessellationCause, Unsupported,
+};
+use crate::lower::insert_sorted;
+use crate::lower::stage_io::fetch::{class_match, encoding};
+use crate::metal::TessellationPartitionMode as Partition;
+use crate::pipeline::artifact::{PrecisionNote, StageModule};
+use crate::pipeline::descriptor::{TessellationDescriptor, VertexDescriptor};
+use crate::pipeline::interface::{StageInterface, TessellationStage};
+use crate::pipeline::layout::PushConstantRange;
+use crate::pipeline::lower_inputs::{VertexFetch, VertexFetchProjection};
+use crate::pipeline::stage_io::{IoNumeric, StageBuiltin};
+use crate::pipeline::vertex::VertexInputState;
+use crate::spirv::serialize::SymbolTable;
+use crate::vk;
+
+use super::vertex::{pulled, stated};
+use control::Control;
+
+/// The projection of `attributes` (the Metal attribute indices a post-tessellation vertex
+/// function reads, with the numeric class it reads each as) for vertex descriptor `desc`: every
+/// one pulled. An attribute the descriptor lacks is an invalid descriptor, and so is any of its
+/// attributes whose layout it lacks, read or not (`VertexDescriptor::check_layouts`).
+pub fn patch_fetch_projection(
+    desc: Option<&VertexDescriptor>,
+    attributes: &BTreeMap<u32, IoNumeric>,
+) -> Result<VertexFetchProjection, Error> {
+    if let Some(d) = desc {
+        d.check_layouts()?;
+    }
+    let mut out = VertexFetchProjection::new();
+    for (&a, &numeric) in attributes {
+        let (attr, layout) = stated(desc, a)?;
+        class_match(encoding(attr.format)?, numeric == IoNumeric::Float, a)?;
+        out.attributes.insert(a, VertexFetch::pulled(attr, layout));
+    }
+    Ok(out)
+}
+
+/// The vertex input state of the evaluation stage `vs` for descriptor `desc`: every attribute it
+/// reads pulled, as its projection states it. A stage compiled under another projection (a
+/// `Compiled` stage source whose inputs do not fit this descriptor) is an invalid descriptor, as
+/// for a vertex function (`link::vertex::vertex_input_state`).
+pub fn vertex_input_state(
+    vs: &StageInterface,
+    desc: Option<&VertexDescriptor>,
+) -> Result<VertexInputState, Error> {
+    let used = vs.io.attributes();
+    let numeric: BTreeMap<u32, IoNumeric> = used.iter().map(|(a, (n, _))| (*a, *n)).collect();
+    let projection = patch_fetch_projection(desc, &numeric)?;
+    let mut state = VertexInputState::default();
+    for (&a, (_, fetch)) in &used {
+        if projection.attributes.get(&a) != Some(fetch) {
+            return Err(Error::InvalidDescriptor(DescriptorError::VertexAttribute {
+                attribute: a,
+            }));
+        }
+        let (attr, layout) = stated(desc, a)?;
+        state.pulled.push(pulled(a, attr, layout));
+    }
+    Ok(state)
+}
+
+/// The control stage of a pipeline whose descriptor's tessellation state is `desc` (`None`: Metal's
+/// defaults), whose evaluation stage is `stage`, reading its command's record or not (`records`),
+/// and whose `maxVertexAmplificationCount` is `amplification`, checked on profile `p` (see the
+/// module docs), its push range not placed yet.
+pub fn control_plan(
+    desc: Option<&TessellationDescriptor>,
+    (stage, records): (TessellationStage, bool),
+    amplification: u32,
+    p: &DeviceProfile,
+) -> Result<Control, Error> {
+    let desc = checked(desc)?;
+    let fits = control::address_fits(
+        desc.factor_step_function,
+        desc.factor_scale_enabled,
+        desc.control_point_index_type,
+    );
+    if !fits {
+        return Err(Unsupported::tessellation(TessellationCause::IndexedPatchFactors).into());
+    }
+    let max = desc.max_tessellation_factor;
+    let f = p.fields();
+    p.within(
+        Feature::Tessellation,
+        VkLimit::MaxTessellationGenerationLevel,
+        u64::from(max),
+    )?;
+    if amplification > 1
+        && !f
+            .enabled
+            .features
+            .contains(&VkFeature::MultiviewTessellationShader)
+    {
+        return Err(Unsupported::needs(
+            Feature::VertexAmplification,
+            Capability::Feature(VkFeature::MultiviewTessellationShader),
+        )
+        .into());
+    }
+    Ok(Control {
+        domain: stage.domain,
+        partition: desc.partition_mode,
+        winding: desc.output_winding_order,
+        max_factor: max,
+        step: desc.factor_step_function,
+        scale_enabled: desc.factor_scale_enabled,
+        push_offset: 0,
+        control_points: stage.control_points,
+        index_type: desc.control_point_index_type,
+        base_instance: f.draw_parameters,
+        records,
+    })
+}
+
+/// The descriptor's tessellation state `desc` (`None`: Metal's defaults), held to Metal's rules: a
+/// `maxTessellationFactor` between 1 and 64, a power of two for `pow2` and even for the
+/// fractional partitions (`InvalidDescriptor(MaxTessellationFactor)` otherwise).
+fn checked(desc: Option<&TessellationDescriptor>) -> Result<TessellationDescriptor, Error> {
+    let desc = desc.copied().unwrap_or_default();
+    let max = desc.max_tessellation_factor;
+    let valid = (1..=64).contains(&max)
+        && match desc.partition_mode {
+            Partition::Pow2 => max.is_power_of_two(),
+            Partition::FractionalOdd | Partition::FractionalEven => max % 2 == 0,
+            _ => true,
+        };
+    if !valid {
+        return Err(Error::InvalidDescriptor(
+            DescriptorError::MaxTessellationFactor {
+                factor: max,
+                partition_mode: desc.partition_mode,
+            },
+        ));
+    }
+    Ok(desc)
+}
+
+/// A fragment stage `fs` behind an evaluation stage reads `[[primitive_id]]` from its varying
+/// (`IoRole::PrimitiveId`), which the evaluation stage writes (the module docs): one that reads
+/// Vulkan's `PrimitiveId`, compiled for another pipeline, is `NeedsInput(PrimitiveId)`.
+pub fn check_fragment(fs: Option<&StageInterface>) -> Result<(), Error> {
+    if fs.is_some_and(|f| f.io.builtins.contains(&StageBuiltin::PrimitiveId)) {
+        return Err(Error::NeedsInput(RuntimeInput::PrimitiveId));
+    }
+    Ok(())
+}
+
+/// The byte offset of a synthesized stage's push range of `bytes` beside the stages' `ranges`
+/// (the control stage's [`PUSH_BYTES`](control::PUSH_BYTES) of words, the launcher's address): the
+/// first offset, a multiple of `align`, whose `bytes` no range covers, within
+/// `maxPushConstantsSize`; refused as `feature` needing a larger limit otherwise.
+pub fn push_offset(
+    ranges: &[PushConstantRange],
+    (bytes, align): (u32, u32),
+    feature: Feature,
+    p: &DeviceProfile,
+) -> Result<u32, Error> {
+    let max = p.fields().limits.max_push_constants_size;
+    let free = |at: u32| {
+        ranges
+            .iter()
+            .all(|r| at + bytes <= r.offset || at >= r.offset.saturating_add(r.size))
+    };
+    (0..max)
+        .step_by(align as usize)
+        .take_while(|&at| at + bytes <= max)
+        .find(|&at| free(at))
+        .ok_or_else(|| {
+            let end = ranges
+                .iter()
+                .map(|r| u64::from(r.offset) + u64::from(r.size))
+                .max()
+                .unwrap_or(0);
+            Unsupported::needs(
+                feature,
+                Capability::Limit {
+                    limit: VkLimit::MaxPushConstantsSize,
+                    required: end + u64::from(bytes),
+                    available: u64::from(max),
+                },
+            )
+            .into()
+        })
+}
+
+/// Note what control stage `c` takes without a Metal observation ([`Control::notes`]) on the
+/// pipeline's evaluation stage among `modules`, and the device's triangle order
+/// (`PrecisionNote::TessellationTriangleOrder`, on every device: no Vulkan query tells Apple's
+/// tessellator apart): its output is what the readings change, and the synthesized stages are no
+/// function's module (a census leaves them out).
+pub fn note_evaluation_stage(c: &Control, modules: &mut [StageModule]) {
+    let mut notes = c.notes();
+    notes.push(PrecisionNote::TessellationTriangleOrder);
+    for m in modules
+        .iter_mut()
+        .filter(|m| m.stage == vk::ShaderStage::TESSELLATION_EVALUATION)
+    {
+        for &note in &notes {
+            insert_sorted(&mut m.precision_notes, note);
+        }
+    }
+}
+
+/// The synthesized vertex and tessellation control stages of `c` (in pipeline order) as final
+/// modules under link table `table`, each with the requirements of its module: verified by the
+/// owned verifier, serialized, and relocated, as a compiled function's module is.
+pub fn synthesized_stages(
+    c: &Control,
+    table: &impl SymbolTable,
+    p: &DeviceProfile,
+    m: &mut Meter,
+) -> Result<Vec<(StageModule, Requirements)>, Error> {
+    let modules = [
+        (control::vertex_module(c)?, vk::ShaderStage::VERTEX),
+        (
+            control::control_module(c)?,
+            vk::ShaderStage::TESSELLATION_CONTROL,
+        ),
+    ];
+    let mut out = Vec::with_capacity(modules.len());
+    for (module, stage) in modules {
+        out.push(super::synthesized(module, stage, table, p, m)?);
+    }
+    Ok(out)
+}

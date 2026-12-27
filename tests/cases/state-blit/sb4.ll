@@ -1,0 +1,39 @@
+source_filename = "state.metal"
+target triple = "air64_v28-apple-macosx26.0.0"
+!air.version = !{!44}
+!air.language_version = !{!45}
+!44 = !{i32 2, i32 8, i32 0}
+!45 = !{!"Metal", i32 4, i32 0, i32 0}
+!air.vertex = !{!0}
+!0 = !{ptr @sb4_v, !1, !4}
+!1 = !{!2, !3}
+!2 = !{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"pos"}
+!3 = !{!"air.vertex_output", !"user(tint)", !"air.arg_type_name", !"float4", !"air.arg_name", !"tint"}
+!4 = !{!5, !6}
+!5 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"p"}
+!6 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"packed"}
+define <{ <4 x float>, <4 x float> }> @sb4_v(<4 x float> %p, ptr addrspace(2) %packed) {
+  %v = load i32, ptr addrspace(2) %packed, align 4
+  %r = and i32 %v, 255
+  %g0 = lshr i32 %v, 8
+  %g = and i32 %g0, 255
+  %b0 = lshr i32 %v, 16
+  %b = and i32 %b0, 255
+  %av0 = lshr i32 %v, 24
+  %av = and i32 %av0, 255
+  %rf = uitofp i32 %r to float
+  %gf = uitofp i32 %g to float
+  %bf = uitofp i32 %b to float
+  %avf = uitofp i32 %av to float
+  %rd = fdiv float %rf, 2.550000e+02
+  %gd = fdiv float %gf, 2.550000e+02
+  %bd = fdiv float %bf, 2.550000e+02
+  %avd = fdiv float %avf, 2.550000e+02
+  %t0 = insertelement <4 x float> undef, float %rd, i64 0
+  %t1 = insertelement <4 x float> %t0, float %gd, i64 1
+  %t2 = insertelement <4 x float> %t1, float %bd, i64 2
+  %tint = insertelement <4 x float> %t2, float %avd, i64 3
+  %o0 = insertvalue <{ <4 x float>, <4 x float> }> undef, <4 x float> %p, 0
+  %o1 = insertvalue <{ <4 x float>, <4 x float> }> %o0, <4 x float> %tint, 1
+  ret <{ <4 x float>, <4 x float> }> %o1
+}

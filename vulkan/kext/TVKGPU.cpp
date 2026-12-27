@@ -1,0 +1,832 @@
+// TVKGPU for the measured MCP89. One sleepable lock protects core, mappings,
+// chip access and the workloop timer. No client controls the level or BAR.
+#ifdef TVK_OFFLINE
+#include "standins.h"
+#else
+#include <IOKit/IOService.h>
+#include <IOKit/IORegistryEntry.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IODMACommand.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/IOUserClient.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#include <pexpert/pexpert.h>
+#include <mach/kmod.h>
+#include <sys/kauth.h>
+#include <kern/clock.h>
+#include <mach/mach_time.h>
+#include <kern/task.h>
+extern "C" {
+extern kern_return_t _start(kmod_info_t *, void *);
+extern kern_return_t _stop(kmod_info_t *, void *);
+KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.2.0", _start, _stop);
+__private_extern__ kmod_start_func_t *_realmain = nullptr;
+__private_extern__ kmod_stop_func_t *_antimain = nullptr;
+__private_extern__ int _kext_apple_cc = __APPLE_CC__;
+}
+#endif
+#include "tvk_hw.h"
+#include "display.h"
+
+static int arg(const char *key) {
+    int v = 0;
+    return PE_parse_boot_argn(key, &v, sizeof v) ? v : 0;
+}
+static int bootLevel() {
+    int v = arg("tvkgpu");
+    return (v >= 1 && v <= 3 && !arg("tvkoff") && !arg("tvkstep") &&
+            !arg("tvkinv") && !arg("tvks1a")) ? v : 0;
+}
+static uint64_t clockNS(void *) {
+    uint64_t ns;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+static void pauseUS(void *, uint32_t us) {
+    if (us >= 1000) IOSleep(us / 1000);
+    if (us % 1000) IODelay(us % 1000);
+}
+static IOMemoryMap *mapping(IODeviceMemory *range, bool writable, uint64_t bytes) {
+    if (!range || range->getLength() < bytes) return nullptr;
+    auto m = range->map(kIOMapUnique | kIOMapInhibitCache | (writable ? 0 : kIOMapReadOnly));
+    if (m && (!m->getVirtualAddress() || m->getLength() < bytes)) {
+        m->release();
+        return nullptr;
+    }
+    return m;
+}
+static IOMemoryMap *physical(uint32_t offset, uint32_t length, bool writable) {
+    auto range = IODeviceMemory::withRange(GPU_PHYS + offset, length);
+    auto m = mapping(range, writable, length);
+    if (range) range->release();
+    return m;
+}
+static volatile uint32_t *words(IOMemoryMap *m) {
+    return reinterpret_cast<volatile uint32_t *>(m->getVirtualAddress());
+}
+struct Apertures {
+    IOMemoryMap *bar = nullptr, *front = nullptr, *arena = nullptr;
+    uint32_t level, arenaEnd;
+};
+static uint32_t readReg(void *c, uint32_t a) {
+    auto m = static_cast<Apertures *>(c);
+    if ((a & 3) || a >= 0x1000000 || !m->bar) return ~0u;
+    return words(m->bar)[a / 4];
+}
+static void writeReg(void *c, uint32_t a, uint32_t v) {
+    auto m = static_cast<Apertures *>(c);
+    if ((a & 3) || a >= 0x1000000 || !m->bar || m->level < 2) return;
+    words(m->bar)[a / 4] = v;
+    __sync_synchronize();
+}
+static uint32_t readMem(void *c, uint32_t a) {
+    auto m = static_cast<Apertures *>(c);
+    if (a & 3) return ~0u;
+    if (a < 0x650000 && m->front) return words(m->front)[a / 4];
+    if (a >= GPU_BASE && a < m->arenaEnd && m->arena) return words(m->arena)[(a - GPU_BASE) / 4];
+    return ~0u;
+}
+static void writeMem(void *c, uint32_t a, uint32_t v) {
+    auto m = static_cast<Apertures *>(c);
+    if (!(a & 3) && a >= GPU_BASE && a < m->arenaEnd && m->arena && m->level >= 2)
+        words(m->arena)[(a - GPU_BASE) / 4] = v;
+}
+static void clearMem(void *c, uint32_t a, uint32_t n) {
+    auto m = static_cast<Apertures *>(c);
+    if (((a | n) & 3) || a < GPU_BASE || a >= m->arenaEnd || n > m->arenaEnd - a ||
+        m->level < 2 || !m->arena) return;
+    auto p = words(m->arena) + (a - GPU_BASE) / 4;
+    for (uint32_t i = 0; i < n / 4; i++) p[i] = 0;
+    __sync_synchronize();
+}
+// One descriptor backs both the cached user alias and the live DMA mapping.
+// No pageable option. setMemoryDescriptor prepares the command until detach.
+struct Wired : gpu_system {
+    IOBufferMemoryDescriptor *buffer;
+    IODMACommand *command;
+    bool attached;
+};
+static void unwire(gpu_system *entry) {
+    auto w = static_cast<Wired *>(entry);
+    if (w->attached && w->command->clearMemoryDescriptor() != kIOReturnSuccess) {
+        IOLog("TVKGPU: DMA detach failed, retaining buffer until reboot\n");
+        return;
+    }
+    if (w->command) w->command->release();
+    if (w->buffer) w->buffer->release();
+    IOFree(w, sizeof(Wired) + w->size / TVK_PAGE_SIZE * sizeof(uint64_t));
+}
+class TVKGPUClient;
+// A retained service owns the quarantine for the rest of this boot.
+// Never start another allocator over pages that might still have aliases.
+static class TVKGPU *arenaOwner;
+struct Shadow {
+    Shadow *next;
+    uint32_t client, type;
+    tvk_mapping grant;
+    IOBufferMemoryDescriptor *buffer;
+    IOMemoryMap *map;
+    uint32_t *before;
+    bool direct, merge;
+};
+
+class TVKGPU : public IOService, public Apertures {
+    OSDeclareDefaultStructors(TVKGPU)
+    friend class TVKGPUClient;
+    IOLock *lock = nullptr;
+    IOPCIDevice *pci = nullptr;
+    IODeviceMemory *barRange = nullptr;
+    IOWorkLoop *loop = nullptr;
+    IOTimerEventSource *timer = nullptr;
+    IONotifier *power = nullptr;
+    gpu *g = nullptr;
+    Shadow *shadows = nullptr;
+    bool opened = false, online = false, observed = false, armed = false, pinned = false;
+    bool allowConsole = false, allowDirect = false, exposed = false;
+    bool identity();
+    bool alone();
+    static int safe(void *);
+    static gpu_system *wire(void *, uint32_t);
+    static void tick(OSObject *, IOTimerEventSource *);
+    static IOReturn interest(void *, void *, UInt32, IOService *, void *, vm_size_t);
+    void halt();
+    void cleanup();
+    gpu_transfers pendingStats = {};
+    gpu_status_ext metrics = {};
+    static void prepare(void *, const tvk_resolved_buffer *, uint32_t);
+    uint64_t transfer(Shadow *, bool);
+    void finish(bool);
+    void closeID(uint32_t);
+    void keepLost();
+    IOReturn addMap(uint32_t, uint32_t, task_t, uint64_t *, bool);
+    IOReturn dropMap(uint32_t, uint32_t, bool);
+  public:
+    IOService *probe(IOService *, SInt32 *) override;
+    bool start(IOService *) override;
+    void stop(IOService *) override;
+    void free() override;
+    IOReturn newUserClient(task_t, void *, UInt32, IOUserClient **) override;
+};
+OSDefineMetaClassAndStructors(TVKGPU, IOService)
+
+class TVKGPUClient : public IOUserClient {
+    OSDeclareDefaultStructors(TVKGPUClient)
+    friend class TVKGPU;
+    TVKGPU *dev = nullptr;
+    task_t owner = nullptr;
+    uint32_t id = 0;
+    bool direct = false;
+    void closeOnce();
+    static bool privileged(task_t task, bool console) {
+        if (!task || task != current_task()) return false;
+        if (!kauth_cred_getuid(kauth_cred_get()))
+            return clientHasPrivilege(task, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+        return console && clientHasPrivilege(task, kIOClientPrivilegeLocalUser) == kIOReturnSuccess;
+    }
+    int request(const tvk_hdr *, size_t, void *, size_t);
+  public:
+    IOReturn externalMethod(uint32_t, IOExternalMethodArguments *, IOExternalMethodDispatch *,
+                            OSObject *, void *) override;
+    IOReturn clientClose() override;
+    IOReturn clientDied() override;
+    void stop(IOService *) override;
+    void free() override;
+};
+OSDefineMetaClassAndStructors(TVKGPUClient, IOUserClient)
+
+// Reject even an apparently identity-mapped command if the service plane
+// contains a DMA mapper. A changing registry is inconclusive. This conservative
+// check can also reject mappers serving unrelated devices.
+static bool mapperAbsent() {
+    auto it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively);
+    if (!it) return false;
+    bool ok = false;
+    while (auto entry = it->getNextObject()) {
+        if (entry->metaCast("IOMapper")) {
+            it->release();
+            return false;
+        }
+        ok = true;
+    }
+    ok = ok && it->isValid();
+    it->release();
+    return ok;
+}
+
+gpu_system *TVKGPU::wire(void *ctx, uint32_t bytes) {
+    auto s = static_cast<TVKGPU *>(static_cast<Apertures *>(ctx));
+    if (!s->identity() || !mapperAbsent()) return nullptr;
+    uint16_t cmd = s->pci->configRead16(kIOPCIConfigCommand);
+    if (cmd == 0xffff || (cmd & 6) != 6) return nullptr;
+    auto w = static_cast<Wired *>(IOMalloc(sizeof(Wired) + bytes / TVK_PAGE_SIZE * sizeof(uint64_t)));
+    if (!w) return nullptr;
+    bzero(w, sizeof(*w));
+    w->size = bytes;
+    w->dma = reinterpret_cast<uint64_t *>(w + 1);
+    w->buffer = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+        kIODirectionInOut | kIOMemoryKernelUserShared, bytes, TVK_PAGE_SIZE);
+    if (!w->buffer || w->buffer->getLength() != bytes || !w->buffer->getBytesNoCopy()) {
+        unwire(w);
+        return nullptr;
+    }
+    bzero(w->buffer->getBytesNoCopy(), bytes);
+    w->command = IODMACommand::withSpecification(IODMACommand::OutputHost64, 64,
+                                                TVK_PAGE_SIZE, IODMACommand::kMapped);
+    if (!w->command || w->command->setMemoryDescriptor(w->buffer) != kIOReturnSuccess) {
+        unwire(w);
+        return nullptr;
+    }
+    w->attached = true;
+    // The chip needs an identity path. Compare the mapped bus view to the
+    // raw wired page at every offset. A successful probe alone is insufficient.
+    for (UInt64 off = 0; off < bytes; off += TVK_PAGE_SIZE) {
+        IOByteCount length = 0;
+        UInt64 phys = w->buffer->getPhysicalSegment(off, &length, kIOMemoryMapperNone);
+        UInt64 cursor = off;
+        UInt32 count = 1;
+        IODMACommand::Segment64 seg = {};
+        if (!phys || phys % TVK_PAGE_SIZE || length < TVK_PAGE_SIZE ||
+            phys >= (1ull << 40) || (phys >= GPU_PHYS && phys < GPU_PHYS + scanout::Stolen) ||
+            w->command->gen64IOVMSegments(&cursor, &seg, &count) != kIOReturnSuccess ||
+            count != 1 || cursor != off + TVK_PAGE_SIZE || seg.fLength != TVK_PAGE_SIZE ||
+            seg.fIOVMAddr != phys) {
+            IOLog("TVKGPU: refusing unverifiable or translated DMA page\n");
+            unwire(w);
+            return nullptr;
+        }
+        w->dma[off / TVK_PAGE_SIZE] = phys;
+    }
+    return w;
+}
+
+bool TVKGPU::identity() {
+    if (!pci || !barRange || pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0) != barRange ||
+        pci->configRead32(kIOPCIConfigVendorID) != 0x08a010de) return false;
+    uint16_t cmd = pci->configRead16(kIOPCIConfigCommand);
+    return cmd != 0xffff && (cmd & 2) && barRange->getLength() >= 0x1000000;
+}
+bool TVKGPU::alone() {
+    // Only the two firmware display nubs are peers in the baseline capture.
+    auto it = pci->getChildIterator(gIOServicePlane);
+    if (!it) return false;
+    bool ok = true;
+    while (auto peer = it->getNextObject()) {
+        if (peer != this && !peer->metaCast("IONDRVDevice")) { ok = false; break; }
+    }
+    ok = ok && it->isValid();
+    it->release();
+    return ok;
+}
+static uint64_t picture(gpu *d) {
+    uint64_t h = 0;
+    for (uint32_t a = 0x10000; a < 0x650000; a += 256)
+        h = h * 1099511628211ull + ld(d, a);
+    return h;
+}
+static int refuse(const char *why, uint32_t detail) {
+    // New kernel code needs a restart, so a refusal must explain itself the first time.
+    IOLog("TVKGPU: chip not touched, %s (%u)\n", why, detail);
+    return -1;
+}
+int TVKGPU::safe(void *ctx) {
+    TVKGPU *s = static_cast<TVKGPU *>(static_cast<Apertures *>(ctx));
+    gpu *d = s->g;
+    if (s->level < 2 || !s->identity() || !s->alone() || rd(d,0) != 0x0af000a2 ||
+        !scanout::boundsOK(d)) return refuse("identity, peers or memory bounds", s->alone());
+    uint32_t bus = rd(d, 0x1100);
+    if (!s->front) s->front = physical(0, 0x650000, false);
+    // Every wider activation starts with a read-only mapping. Do not
+    // clear a single page until both full-range samples agree.
+    const bool wide = d->limit == GPU_MAX_END;
+    const uint32_t bytes = d->limit - GPU_BASE;
+    if (wide && s->arena) {
+        s->arena->release();
+        s->arena = nullptr;
+    }
+    if (!s->arena) s->arena = physical(GPU_BASE, bytes, !wide);
+    if (!s->front || !s->arena || bus == ~0u) return refuse("memory mapping or bus status", bus);
+    unsigned cause = scanout::display(d, s->observed);
+    if (cause && cause != scanout::UnknownBase) return refuse("display state", cause);
+    uint64_t initial = scanout::sample(d);
+    uint64_t frame = picture(d);
+    IOSleep(200);
+    bool changed = frame != picture(d);
+    for (unsigned i = 0; cause && !changed && i < 10; i++) {
+        IOSleep(100);
+        changed = frame != picture(d);
+    }
+    if (initial != scanout::sample(d) || scanout::display(d, changed || s->observed) ||
+        !scanout::boundsOK(d) || !s->alone()) {
+        return refuse("static desktop, unknown display base or changing arena", changed);
+    }
+    uint32_t after = rd(d,0x1100);
+    if (after == ~0u || ((after & ~bus) & 8)) return refuse("new bus fault", after);
+    if (wide) {
+        s->arena->release();
+        s->arena = physical(GPU_BASE, bytes, true);
+        if (!s->arena) return refuse("wider arena writable mapping", bytes);
+    }
+    if (changed) s->observed = true;
+    return 0;
+}
+
+// Cached shadow comparisons avoid uncached reads on upload. A GPU write
+// can coincide with host edits to other bytes in the same aligned word.
+uint64_t TVKGPU::transfer(Shadow *s, bool upload) {
+    if (s->direct) {
+        __sync_synchronize();
+        return 0;
+    }
+    bool writable = s->grant.access & TVK_ACCESS_WRITE;
+    if (upload && !writable) return 0;
+    auto data = static_cast<uint32_t *>(s->buffer->getBytesNoCopy());
+    auto vram = words(arena) + (s->grant.cookie - GPU_BASE) / 4;
+    uint64_t bytes = 0;
+    if (upload) {
+        for (size_t i = 0; i < s->grant.size / 4; ++i) {
+            auto v = __atomic_load_n(data + i, __ATOMIC_RELAXED);
+            if (v != s->before[i]) {
+                vram[i] = s->before[i] = v;
+                bytes += 4;
+            }
+        }
+    } else {
+        // Page-aligned stolen RAM, never MMIO. One scalar 64-bit read per
+        // pair of pixels. Do not touch SIMD/FPU state inside the kernel.
+        bytes = s->grant.size;
+        auto src = reinterpret_cast<volatile const uint64_t *>(vram);
+        for (size_t k = 0; k < bytes / 8; ++k) {
+            uint64_t pair = src[k];
+            if (!writable) {
+                reinterpret_cast<uint64_t *>(data)[k] = pair;
+                continue;
+            }
+            for (unsigned half = 0; half < 2; ++half) {
+                size_t i = 2*k + half;
+                uint32_t v = uint32_t(pair >> (32*half));
+                uint32_t old = s->map ? s->before[i] : 0;
+                if (!s->map) {
+                    data[i] = v;
+                } else if (old != v && !__atomic_compare_exchange_n(data+i, &old, v, false,
+                            __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                    auto dst = reinterpret_cast<uint8_t *>(data + i);
+                    for (unsigned j = 0; j < 4; ++j) {
+                        uint8_t prior = s->before[i] >> (8*j);
+                        __atomic_compare_exchange_n(dst+j, &prior, uint8_t(v >> (8*j)), false,
+                                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+                    }
+                }
+                s->before[i] = v;
+            }
+        }
+    }
+    __sync_synchronize();
+    return bytes;
+}
+
+void TVKGPU::prepare(void *ctx, const tvk_resolved_buffer *buffers, uint32_t count) {
+    auto dev = static_cast<TVKGPU *>(static_cast<Apertures *>(ctx));
+    auto &stats = dev->pendingStats;
+    stats = {};
+    uint64_t start = clockNS(nullptr);
+    for (Shadow *s = dev->shadows; s; s = s->next) {
+        s->merge = false;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (buffers[i].cookie != s->grant.cookie) continue;
+            // WRITE includes read-modify-write in TVK1.
+            s->merge = buffers[i].access & TVK_ACCESS_WRITE;
+            if (!s->direct && (s->grant.access & TVK_ACCESS_WRITE))
+                stats.scanned_bytes += s->grant.size;
+            stats.upload_bytes += dev->transfer(s, true);
+            break;
+        }
+    }
+    stats.upload_ns = clockNS(nullptr) - start;
+}
+
+void TVKGPU::keepLost() {
+    if (g->s.lost && !pinned) {
+        // Hardware may still DMA. Keep this instance and its reservations until reboot.
+        pinned = true;
+        retain();
+        IOLog("TVKGPU: device lost, reason 0x%x, retaining arena until reboot\n", g->s.reason);
+        IOLockWakeup(lock, g, false);
+    }
+}
+
+void TVKGPU::finish(bool wait) {
+    if (!g->pending || g->s.lost) return;
+    if (wait) gpu_sync(g);
+    else gpu_poll(g);
+    if (!g->pending && !g->s.lost) {
+        uint64_t start = clockNS(nullptr);
+        for (Shadow *s = shadows; s; s = s->next)
+            if (s->merge) pendingStats.merge_bytes += transfer(s, false);
+        pendingStats.merge_ns = clockNS(nullptr) - start;
+        metrics.last = pendingStats;
+        ++metrics.batches;
+        auto &t = metrics.total;
+        t.scanned_bytes += pendingStats.scanned_bytes;
+        t.upload_bytes += pendingStats.upload_bytes;
+        t.upload_ns += pendingStats.upload_ns;
+        t.merge_bytes += pendingStats.merge_bytes;
+        t.merge_ns += pendingStats.merge_ns;
+    }
+    keepLost();
+    if (!g->pending) IOLockWakeup(lock, g, false);
+}
+
+IOReturn TVKGPU::addMap(uint32_t client, uint32_t type, task_t task, uint64_t *out, bool direct) {
+    if (level != 3 || g->s.active != client || g->s.lost) return kIOReturnNotOpen;
+    finish(true);
+    if (g->s.lost) return kIOReturnNotOpen;
+    Shadow *s = static_cast<Shadow *>(IOMalloc(sizeof(Shadow)));
+    if (!s) return kIOReturnNoMemory;
+    bzero(s, sizeof(*s));
+    auto &m = s->grant;
+    if (tvk_mapping_take(&g->core, client, type, &m)) {
+        IOFree(s, sizeof(*s));
+        return kIOReturnBadArgument;
+    }
+    s->type = type;
+    s->client = client;
+    s->next = shadows;
+    shadows = s;
+    bool write = m.access & TVK_ACCESS_WRITE;
+    if (m.cookie >= GPU_SYS) {
+        for (auto e = g->system; e; e = e->next) {
+            if (e->va != m.cookie || e->size != m.size) continue;
+            // The core map reference keeps Wired alive through unmap.
+            auto b = static_cast<Wired *>(e)->buffer;
+            s->direct = true;
+            s->map = b->createMappingInTask(task, 0, kIOMapAnywhere | (write ? 0 : kIOMapReadOnly));
+            if (s->map && s->map->getAddress() && s->map->getLength() == m.size) {
+                out[0] = s->map->getAddress();
+                out[1] = m.size;
+                return kIOReturnSuccess;
+            }
+            break;
+        }
+    }
+    if (arena && m.size && !((m.cookie | m.size) & (TVK_PAGE_SIZE - 1)) &&
+        m.cookie >= GPU_USER && m.cookie < g->limit && m.size <= g->limit - m.cookie) {
+        if (direct && allowDirect && m.cookie >= GPU_END) {
+            // The core has already rejected tiled, foreign, and duplicate
+            // grants. Never expose a prefix page, even on a failed map.
+            auto range = IODeviceMemory::withRange(GPU_PHYS + m.cookie, m.size);
+            if (range) {
+                s->map = range->createMappingInTask(task, 0, kIOMapAnywhere |
+                    kIOMapUnique | kIOMapInhibitCache | (write ? 0 : kIOMapReadOnly));
+                range->release();
+            }
+            if (s->map) {
+                if (!exposed) {
+                    retain();
+                    exposed = true;
+                }
+                for (uint64_t at = m.cookie; at < m.cookie + m.size; at += TVK_PAGE_SIZE)
+                    g->exposed[(at - GPU_END) / TVK_PAGE_SIZE] = 1;
+                s->direct = true;
+                if (s->map->getAddress() && s->map->getLength() == m.size) {
+                    out[0] = s->map->getAddress();
+                    out[1] = m.size;
+                    return kIOReturnSuccess;
+                }
+            }
+            dropMap(client, type, false);
+            return kIOReturnNoResources;
+        }
+        s->buffer = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+                        kIODirectionInOut | kIOMemoryKernelUserShared, m.size, TVK_PAGE_SIZE);
+        if (write) s->before = static_cast<uint32_t *>(IOMalloc(m.size));
+        if (s->buffer && s->buffer->getBytesNoCopy() && (!write || s->before)) {
+            transfer(s, false);
+            s->map = s->buffer->createMappingInTask(task, 0, kIOMapAnywhere |
+                                                    (write ? 0 : kIOMapReadOnly));
+            if (s->map && s->map->getAddress() && s->map->getLength() == m.size) {
+                out[0] = s->map->getAddress();
+                out[1] = m.size;
+                return kIOReturnSuccess;
+            }
+        }
+    }
+    dropMap(client, type, false);
+    return kIOReturnNoResources;
+}
+
+IOReturn TVKGPU::dropMap(uint32_t client, uint32_t type, bool save) {
+    Shadow **slot = &shadows;
+    while (*slot && ((*slot)->client != client || (*slot)->type != type)) slot = &(*slot)->next;
+    Shadow *s = *slot;
+    if (!s) return kIOReturnBadArgument;
+    if (save) {
+        finish(true);
+        if (!g->s.lost) transfer(s, true);
+    }
+    *slot = s->next;
+    if (s->map) {
+        s->map->unmap();
+        s->map->release();
+    }
+    if (s->buffer) s->buffer->release();
+    if (s->before) IOFree(s->before, s->grant.size);
+    int rc = tvk_unmapped(&g->core, s->grant.ref);
+    IOFree(s, sizeof(*s));
+    keepLost();
+    return rc ? kIOReturnBadArgument : kIOReturnSuccess;
+}
+
+void TVKGPU::closeID(uint32_t client) {
+    if (g->s.active == client) {
+        finish(true);
+        while (shadows) dropMap(shadows->client, shadows->type, false);
+    }
+    gpu_close(g, client);
+    keepLost();
+    IOLockWakeup(lock, g, false);
+}
+
+void TVKGPU::tick(OSObject *owner, IOTimerEventSource *source) {
+    auto s = static_cast<TVKGPU *>(owner);
+    IOLockLock(s->lock);
+    if (s->online && s->g->pending) {
+        s->finish(false);
+        if (s->g->pending && !s->g->s.lost && source->setTimeoutMS(1))
+            s->finish(true);
+    }
+    IOLockUnlock(s->lock);
+}
+
+// A wake may change the framebuffer or stolen layout. Require reload after
+// sleep. Complete synchronously without requesting deferred acknowledgement.
+void TVKGPU::halt() {
+    IOLockLock(lock);
+    if (online) {
+        online = false;
+        if (g->s.active) closeID(g->s.active);
+        gpu_shutdown(g);
+        keepLost();
+        IOLockWakeup(lock, g, false);
+    }
+    IOLockUnlock(lock);
+}
+
+IOReturn TVKGPU::interest(void *target, void *, UInt32 msg, IOService *, void *, vm_size_t) {
+    if (msg == kIOMessageSystemWillSleep || msg == kIOMessageSystemWillPowerOff ||
+        msg == kIOMessageSystemWillRestart)
+        static_cast<TVKGPU *>(target)->halt();
+    return kIOReturnSuccess;
+}
+
+IOService *TVKGPU::probe(IOService *provider, SInt32 *score) {
+    return bootLevel() ? IOService::probe(provider, score) : nullptr;
+}
+
+bool TVKGPU::start(IOService *provider) {
+    level = bootLevel();
+    if (!level || !IOService::start(provider)) return false;
+    TVKGPU *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&arenaOwner, &expected, this, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        IOService::stop(provider);
+        return false;
+    }
+    pci = OSDynamicCast(IOPCIDevice, provider);
+    lock = IOLockAlloc();
+    // The exclusive claim is a bonus. Apple's display code may already hold it, and
+    // TVKSteps ran on Misty without one (2026-12-24). alone() is the real peer check.
+    bool sole = lock && pci && alone();
+    if (sole) opened = pci->open(this);
+    if (sole) barRange = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
+    if (identity() && alone()) bar = mapping(barRange, level >= 2, 0x1000000);
+    if (bar) g = static_cast<gpu *>(IOMalloc(sizeof(gpu)));
+    gpu_io io = {static_cast<Apertures *>(this), readReg, writeReg, readMem, writeMem,
+                 clearMem, clockNS, pauseUS, safe};
+    if (g) {
+        IOLockLock(lock);
+        int mb = arg("tvkmb");
+        if (mb && mb != 16 && mb != 32)
+            IOLog("TVKGPU: unsupported tvkmb=%d, using 16 MiB\n", mb);
+        arenaEnd = mb == 32 ? GPU_MAX_END : GPU_END;
+        allowConsole = arg("tvkconsole") == 1;
+        allowDirect = !allowConsole && level == 3 && arenaEnd == GPU_MAX_END &&
+                      arg("tvkdirect") == 1;
+        if (allowConsole) IOLog("TVKGPU: console applications can submit unrestricted GPU commands\n");
+        bool ok = !gpu_init_limit(g, &io, level, arenaEnd);
+        if (ok) g->prepare_submit = prepare;
+        int sys = arg("tvksys");
+        if (ok && sys && level == 3) {
+            auto probe = sys > 0 && sys <= 256 ? wire(io.ctx, TVK_PAGE_SIZE) : nullptr;
+            if (probe) {
+                unwire(probe);
+                gpu_enable_system(g, sys, wire, unwire);
+            } else IOLog("TVKGPU: tvksys=%d refused, arena only\n", sys);
+        }
+        IOLockUnlock(lock);
+        if (ok) loop = IOWorkLoop::workLoop();
+    }
+    if (loop) timer = IOTimerEventSource::timerEventSource(this, tick);
+    if (timer) armed = loop->addEventSource(timer) == kIOReturnSuccess;
+    if (armed) {
+        uint8_t info[] = {0xde, 0x10, 0xa0, 0x08, 0, 0, uint8_t(pci->getBusNumber()),
+                          uint8_t(pci->getDeviceNumber()), uint8_t(pci->getFunctionNumber())};
+        if (setProperty("TVKPCI", info, sizeof(info))) {
+            online = true;
+            power = registerPrioritySleepWakeInterest(interest, this, nullptr);
+            if (power) {
+                registerService();
+                IOLog("TVKGPU: started, level %d, exclusive claim %d\n", int(level), opened);
+                return true;
+            }
+            halt();
+        }
+    }
+    // A failed start costs a restart, so say how far it got.
+    IOLog("TVKGPU: start failed, level %d sole %d open %d range %d bar %d gpu %d boot0 0x%x loop %d timer %d power %d\n",
+          int(level), sole, opened, barRange != nullptr, bar != nullptr, g != nullptr,
+          g ? g->s.boot0 : 0, loop != nullptr, armed, power != nullptr);
+    cleanup();
+    IOService::stop(provider);
+    return false;
+}
+
+void TVKGPU::cleanup() {
+    if (power) power->remove();
+    if (armed) {
+        timer->cancelTimeout();
+        loop->removeEventSource(timer);
+    }
+    if (timer) timer->release();
+    if (loop) loop->release();
+    if (pinned) return;
+    if (arena) arena->release();
+    if (front) front->release();
+    if (bar) bar->release();
+    if (opened) pci->close(this);
+    if (!exposed) __atomic_store_n(&arenaOwner, static_cast<TVKGPU *>(nullptr), __ATOMIC_RELEASE);
+}
+void TVKGPU::stop(IOService *provider) {
+    halt();
+    cleanup();
+    IOService::stop(provider);
+}
+void TVKGPU::free() {
+    if (g) IOFree(g, sizeof(*g));
+    if (lock) IOLockFree(lock);
+    IOService::free();
+}
+
+IOReturn TVKGPU::newUserClient(task_t task, void *security, UInt32 type, IOUserClient **out) {
+    if (!out || type > 1 || (type && !allowDirect) ||
+        !TVKGPUClient::privileged(task, allowConsole && !type)) return kIOReturnNotPrivileged;
+    TVKGPUClient *c = new TVKGPUClient;
+    if (!c) return kIOReturnNoMemory;
+    if (!c->initWithTask(task, security, type)) {
+        c->release();
+        return kIOReturnNoResources;
+    }
+    IOLockLock(lock);
+    bool ok = online && !isInactive() && !gpu_open(g, &c->id);
+    if (ok) {
+        retain();
+        c->dev = this;
+        c->direct = type == 1;
+        task_reference(task);
+        c->owner = task;
+    }
+    IOLockUnlock(lock);
+    bool attached = ok && c->attach(this);
+    if (!attached || !c->start(this)) {
+        if (attached) c->detach(this);
+        c->release();
+        return kIOReturnNoResources;
+    }
+    *out = c;
+    return kIOReturnSuccess;
+}
+
+void TVKGPUClient::closeOnce() {
+    if (!dev) return;
+    IOLockLock(dev->lock);
+    if (id && dev->online) dev->closeID(id);
+    id = 0;
+    IOLockUnlock(dev->lock);
+}
+IOReturn TVKGPUClient::clientClose() {
+    closeOnce();
+    if (!isInactive()) terminate();
+    return kIOReturnSuccess;
+}
+IOReturn TVKGPUClient::clientDied() { return clientClose(); }
+void TVKGPUClient::stop(IOService *provider) {
+    closeOnce();
+    IOUserClient::stop(provider);
+}
+void TVKGPUClient::free() {
+    closeOnce();
+    if (owner) task_deallocate(owner);
+    if (dev) dev->release();
+    IOUserClient::free();
+}
+
+// Called under the device lock. Drain before mutating operations so the
+// device layer cannot reap a completed submission behind the shadow copies.
+int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
+    gpu *g = dev->g;
+    if (id == g->s.active && !g->s.lost) {
+        if (q->op == TVK_OP_WAIT) dev->finish(false);
+        if (q->op == TVK_OP_SUBMIT || q->op == TVK_OP_BUFFER_CREATE ||
+            q->op == TVK_OP_BUFFER_CLOSE || q->op == TVK_OP_CHANNEL_CREATE ||
+            q->op == TVK_OP_CHANNEL_DESTROY) dev->finish(true);
+    }
+    if (q->op == TVK_OP_STATUS && m == sizeof(gpu_status_ext)) {
+        auto &snapshot = dev->metrics;
+        int rc = gpu_request(g, id, q, n, &snapshot.base, sizeof(snapshot.base));
+        if (!rc) bcopy(&snapshot, out, sizeof(snapshot));
+        return rc;
+    }
+    g->prefer_direct = direct;
+    int rc = gpu_request(g, id, q, n, out, m);
+    g->prefer_direct = 0;
+    if (!rc && q->op == TVK_OP_SUBMIT && dev->timer->setTimeoutMS(1)) {
+        dev->finish(true);
+        if (g->s.lost) {
+            bzero(out, m);
+            rc = TVK_E_DEVICE;
+        }
+    }
+    dev->keepLost();
+    if (rc != TVK_E_BUSY || q->op != TVK_OP_WAIT || n != sizeof(tvk_wait_req)) return rc;
+    auto wait = reinterpret_cast<const tvk_wait_req *>(q);
+    if (id != g->s.active || !wait->timeout_ns || wait->timeout_ns > TVK_MAX_WAIT_NS || (wait->flags & TVK_WAIT_NOWAIT)) return rc;
+    uint64_t delta;
+    nanoseconds_to_absolutetime(wait->timeout_ns, &delta);
+    uint64_t end = mach_absolute_time() + delta;
+    while (rc == TVK_E_BUSY && mach_absolute_time() < end) {
+        int result = IOLockSleepDeadline(dev->lock, g, end, THREAD_ABORTSAFE);
+        if (!id || !dev->online) return TVK_E_DEVICE;
+        if (result != THREAD_AWAKENED) return TVK_E_BUSY;
+        rc = gpu_request(g, id, q, n, out, m);
+    }
+    return rc;
+}
+
+IOReturn TVKGPUClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
+                                   IOExternalMethodDispatch *, OSObject *, void *) {
+    if (!dev || !privileged(owner, dev->allowConsole && !direct)) return kIOReturnNotPrivileged;
+    if (!a || selector > 2 || a->asyncWakePort || a->structureOutputDescriptor ||
+        (a->scalarOutputCount && !a->scalarOutput)) return kIOReturnBadArgument;
+    auto desc = a->structureInputDescriptor;
+    size_t n = a->structureInputSize, m = a->structureOutputSize;
+    IOReturn result = kIOReturnNotOpen;
+    if (selector) {
+        if (n || m || desc || a->scalarInputCount != 1 || !a->scalarInput ||
+            a->scalarOutputCount != (selector == 1 ? 2u : 0u)) return kIOReturnBadArgument;
+        uint64_t key = a->scalarInput[0];
+        if (key > UINT32_MAX) return kIOReturnBadArgument;
+        IOLockLock(dev->lock);
+        if (dev->online && id && !isInactive() && !dev->isInactive())
+            result = selector == 1 ? dev->addMap(id, key, owner, a->scalarOutput, direct)
+                                   : dev->dropMap(id, key, true);
+        IOLockUnlock(dev->lock);
+        return result;
+    }
+    if (a->scalarInputCount || a->scalarOutputCount != 1 || m > sizeof(gpu_status_ext) ||
+        (m && !a->structureOutput)) return kIOReturnBadArgument;
+    if (desc) {
+        if (n || desc->getLength() != sizeof(tvk_submit_req))
+            return kIOReturnBadArgument;
+        n = sizeof(tvk_submit_req);
+    } else if (!a->structureInput || n < sizeof(tvk_hdr) || n > sizeof(tvk_channel_create_req))
+        return kIOReturnBadArgument;
+
+    auto q = static_cast<tvk_hdr *>(IOMalloc(n));
+    if (!q) return kIOReturnNoMemory;
+    bool copied = false;
+    if (!desc) {
+        bcopy(a->structureInput, q, n);
+        copied = true;
+    } else if (desc->prepare(kIODirectionOut) == kIOReturnSuccess) {
+        copied = desc->readBytes(0, q, n) == n;
+        if (desc->complete(kIODirectionOut) != kIOReturnSuccess) copied = false;
+    }
+    alignas(8) uint8_t reply[sizeof(gpu_status_ext)] = {};
+    if (!copied || (q->op == TVK_OP_SUBMIT) != bool(desc)) result = kIOReturnBadArgument;
+    else {
+        IOLockLock(dev->lock);
+        if (dev->online && id && !isInactive() && !dev->isInactive()) {
+            a->scalarOutput[0] = request(q, n, m ? reply : nullptr, m);
+            result = kIOReturnSuccess;
+        }
+        IOLockUnlock(dev->lock);
+        if (!result && m) bcopy(reply, a->structureOutput, m);
+    }
+    IOFree(q, n);
+    return result;
+}

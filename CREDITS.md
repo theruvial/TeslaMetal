@@ -1,0 +1,17 @@
+# Credits and licences
+
+TeslaMetal stands on other people's work. Each part keeps its own licence, and the notices in the individual files always apply.
+
+| Part | Where | From | Licence |
+|---|---|---|---|
+| Tesla Vulkan driver | `vulkan/driver/`, `vulkan/generated/tesla/` | [tesla-vulkan](https://github.com/jlcampana/tesla-vulkan) v0.1.0 by Jose Luis Campaña Perez, ported to macOS and changed | MIT (`vulkan/driver/LICENSE`) |
+| Shader compiler and Vulkan runtime | `vulkan/mesa/`, `vulkan/generated/` | A subset of [Mesa](https://gitlab.freedesktop.org/mesa/mesa), commit `f4a7eabe72a5a70ae38f9f9ffd35259f562b7c7b` | Mostly MIT. Exceptions are marked per file, with texts in `vulkan/mesa/licenses/` |
+| Chip programming: registers, memory tables, context program | `vulkan/hw/`, `vulkan/kext/`, `vulkan/raw/`, `vulkan/fake/`, `vulkan/review/` | Adapted from [nouveau](https://nouveau.freedesktop.org/) in Linux 6.12. Authors include Ben Skeggs, Marcin Kościelnicki, Martin Peres and Red Hat | MIT. Full notices in the `NOTICE` files next to the code |
+| Metal shader translator | `translator/` | [metal2vulkan](https://github.com/steelbrain/metal2vulkan) 0.2.0, commit `2b35d6f6d76014799c52ef7714cfcccf3eca9bf5`, plus our profile for this chip and the `tvk-m2v` C interface | GPL-2.0-or-later OR LGPL-3.0-or-later (`translator/LICENSE`), our changes included |
+| Everything else | `metal/`, `tests/`, `check/`, `vulkan/core/`, `vulkan/backend/`, `vulkan/live/` and so on | TeslaMetal | MIT (`LICENSE`) |
+
+The translator is built into its own library, `libtvk_m2v.dylib`, and the MIT Metal layer calls it through a small C interface. We use it under the LGPL-3.0-or-later option. If you pass on binaries, follow that licence too: include its text and the translator's source, and let people replace the library.
+
+`check/sdk/` holds small stand-in headers written for syntax checks on a PC. They are not Apple's SDK.
+
+Not affiliated with NVIDIA or Apple. Their names are used only to say what the hardware and interfaces are.

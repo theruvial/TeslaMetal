@@ -1,0 +1,315 @@
+//! Caching: keys, versions, and artifact encodings. The crate keeps no cache of its own; the
+//! consumer owns storage, bounding, and eviction.
+//!
+//! Keys are SHA-256 content hashes over a canonical encoding this crate owns: equal keys mean
+//! equal output under the stated [`SEMANTICS_VERSION`], and every key includes the device
+//! profile's fingerprint, so an artifact never serves another device.
+//!
+//! - A pipeline's [`PipelineKey`] comes before compiling from `Device::compute_pipeline_key` (no
+//!   decode) or `Device::render_pipeline_key` (which also gives each stage's
+//!   [`FunctionCompileKey`](crate::library::FunctionCompileKey)); a compiled pipeline carries it
+//!   as `key`.
+//! - [`PipelineArtifact`], implemented by `ComputePipeline` and `RenderPipeline`, encodes an
+//!   artifact ([`PipelineArtifact::to_bytes`]) and decodes the bytes stored under a key
+//!   ([`PipelineArtifact::from_bytes_for_key`]); `CompiledFunction` has the same pair. A decode
+//!   checks the format and semantics versions, the key, the device's profile fingerprint, and a
+//!   checksum, then scans the modules; it does not re-run the verifier. Every [`ArtifactError`]
+//!   is a cache miss: compile again and replace the entry.
+//!
+//! [`VariantKey`] names a variant of a pipeline, the lowering inputs each of its functions
+//! compiles under ([`VariantKey::lowering_inputs`]).
+//!
+//! Three versions move independently: the crate's (the API), [`SEMANTICS_VERSION`] (the output:
+//! every key includes it, so a bump misses every cached artifact), and [`ARTIFACT_FORMAT_VERSION`]
+//! (the encoding).
+
+// Key derivation is `pipeline::compile::key`. `CompiledFunction::to_bytes`/`from_bytes` and the
+// `PipelineArtifact` impls frame a canonical body encoding (`codec`) with magic,
+// `ARTIFACT_FORMAT_VERSION`, `SEMANTICS_VERSION`, the key, the profile fingerprint, and an XXH64
+// checksum (`envelope`, `checksum`). A load is trusted by that identity plus a linear sanity scan
+// of every module (`scan`), not by re-running the owned verifier.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+pub use crate::air::container::Hash256;
+use crate::device::Device;
+use crate::pipeline::lower_inputs::StorageImageChoice;
+use crate::pipeline::sym::SlotRef;
+
+mod artifacts;
+mod checksum;
+mod codec;
+// Content digests: `ComputePipeline::content_digest` and `RenderPipeline::content_digest`.
+pub(crate) mod digest;
+mod envelope;
+mod scan;
+#[cfg(test)]
+mod tests;
+
+/// The output-semantics version: the version of what the translator emits. Every pipeline and
+/// function key includes it and every encoded artifact carries it, so a bump misses every cached
+/// artifact and key.
+///
+/// Bump it whenever the output for any input may change under an unchanged key: a module's words,
+/// a refusal or its class, a requirement, a reflection, interface or binding-plan fact (whether a
+/// kernel observes its threadgroup partition among them, which a runtime may keep beside the
+/// lowerings), or a precision note. `src/tests/golden_hashes.rs` fails when a golden output hash changes under an
+/// unchanged version, and its bless records the version. Independent of the crate's version and of
+/// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+/// history.
+pub const SEMANTICS_VERSION: u32 = 2526;
+
+/// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+/// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+/// value is an [`ArtifactError`], a cache miss. Independent of [`SEMANTICS_VERSION`].
+///
+/// Bump it whenever the encoding changes: a field, variant or tag added, removed, reordered or
+/// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
+/// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
+/// bumps it says what changed; this comment keeps no history.
+pub const ARTIFACT_FORMAT_VERSION: u32 = 649;
+
+/// The version of what this crate gives a runtime for the runs of a compiled pipeline, beside the
+/// compile: the device a run opens and what it enables, the Vulkan and Metal vocabularies a runtime
+/// maps, the record and table formats it writes (indirect commands, the rate map, function
+/// tables, argument-buffer layouts), the texel decoders, and the other run-time data `bind` holds.
+/// Independent of [`SEMANTICS_VERSION`] (what is compiled) and [`ARTIFACT_FORMAT_VERSION`] (how it
+/// is encoded): two runs of byte-identical artifacts under one runtime version do the same thing. A
+/// consumer that keeps records of what runs of an artifact did (its own regression records, or what
+/// a run refused) keys them on it beside the artifact, as it keys cached artifacts on
+/// [`SEMANTICS_VERSION`].
+///
+/// Bump it whenever a run of an unchanged artifact may do something else: an answer, a refusal or
+/// its class, an announcement, or what the run records and submits. A field added to an encoded
+/// artifact whose zero value would change what existing pipelines do needs the same bump (or the
+/// executor's), since its digest omits it.
+///
+/// The validation crate's runtime guard fails when the runtime's sources no longer hash to the hash
+/// it pins (`runtime-sources.sha256`). An edit there either
+/// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+/// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+/// keeps no history.
+pub const RUNTIME_VERSION: u32 = 2698;
+
+/// Writes a digest as lowercase hex.
+pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+    f.write_str(name)?;
+    f.write_str("(")?;
+    for b in hash {
+        write!(f, "{b:02x}")?;
+    }
+    f.write_str(")")
+}
+
+/// The cache key of a pipeline: H(`SEMANTICS_VERSION`, profile fingerprint, per stage the
+/// `FunctionCompileKey`, translation-relevant descriptor fields).
+#[non_exhaustive]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PipelineKey(pub Hash256);
+
+impl PipelineKey {
+    /// The key with this digest (for keys the consumer stored itself).
+    pub const fn new(hash: Hash256) -> PipelineKey {
+        PipelineKey(hash)
+    }
+
+    /// The digest.
+    pub const fn digest(&self) -> &Hash256 {
+        &self.0
+    }
+}
+
+impl fmt::Debug for PipelineKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_hex(f, "PipelineKey", &self.0)
+    }
+}
+
+/// The per-function variant choices of a pipeline: storage-image choices for slots whose
+/// `StorageTextureFormat` fact maps to `Variant`, vertex buffers fetched in the shader, a kernel's emulated simdgroups, and the
+/// other forms each field names. Canonical (ordered maps) and empty on the common path.
+///
+/// [`VariantKey::lowering_inputs`] is each function's `LoweringInputs` under the key, so the
+/// choice reaches `select` and the `FunctionCompileKey`; a render pipeline's keys under one are
+/// `Device::render_variant_key`'s.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct VariantKey {
+    #[cfg_attr(feature = "serde", serde(with = "crate::pipeline::serde_pairs"))]
+    pub storage_images: BTreeMap<SlotRef, StorageImageChoice>,
+    /// The kernel's simdgroups run in the emulated tier, which is exact for every threadgroup size:
+    /// a dispatch whose threadgroup has a partial simdgroup asks for it where the kernel's own tier
+    /// runs simdgroups on whole subgroups.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub emulated_simdgroups: bool,
+    /// The kernel runs a ragged `dispatchThreads` grid in the threadgroups its threads fill, at the
+    /// call's threadgroup size, the last along an axis Metal's partial threadgroup
+    /// (`LoweringInputs::partial_threadgroups`): the variant such a dispatch of a kernel that
+    /// observes its threadgroup partition runs on, one `VkPipeline` of the call's size in place of
+    /// an edge region's of each remainder.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub partial_threadgroups: bool,
+    /// Texture slots bound in one of Apple's extended-range formats, by the format
+    /// (`LoweringInputs::extended_range`): the function reads and writes the bound texture's raw
+    /// texels there, decoding and encoding Metal's values.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, with = "crate::pipeline::serde_pairs")
+    )]
+    pub extended_range: BTreeMap<SlotRef, crate::metal::format::ExtendedRange>,
+    /// The render pipeline draws a rasterization-rate-mapped pass's regions several at a time,
+    /// each one draw of a multi-draw whose index selects its viewport and scissor: its vertex
+    /// function stores `ViewportIndex` as `DrawIndex`
+    /// (`LoweringInputs::region_viewports`, `RuntimeFact::RegionViewports`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub region_viewports: bool,
+    /// The vertex function folds the draw's viewport depth range into its position's z and stores
+    /// clip space's z bounds as two clip distances (`LoweringInputs::depth_range_fold`): the
+    /// variant a draw that reads the depth through a range past `[0, 1]` runs.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub depth_range_fold: bool,
+    /// The vertex function folds the map of the draw's viewport into its position's x and y
+    /// (`LoweringInputs::viewport_fold`): the variant a draw through a viewport Vulkan takes no
+    /// form of runs.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub viewport_fold: bool,
+    /// The vertex function fetches every attribute it reads in the shader (`VertexFetch::Pulled`),
+    /// as a state made for indirect command buffers does, with no execution range: the variant a
+    /// draw runs whose bind set a stride Vulkan's vertex input does not fetch at
+    /// (`PushField::VertexBufferStride`). Given lowered to `Device::compile_render_pipeline`, such
+    /// a function links with every attribute pulled.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub pulled_attributes: bool,
+    /// The render pipeline runs an indirect command buffer's commands as the draws of a multi-draw
+    /// over their records, and its functions read what a command states there
+    /// (`LoweringInputs::indirect_records`): the form of a state made for indirect command buffers
+    /// on a device a consumer runs no generated commands on.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub indirect_records: bool,
+    /// The render pipeline is made against a render pass object whose one subpass takes each
+    /// colour attachment below [`IN_PLACE_COLORS`](crate::pipeline::IN_PLACE_COLORS) as the
+    /// input attachment of its own index too (`LoweringInputs::input_attachments`): its fragment
+    /// function reads such an attachment at the fragment's own pixel through that input where
+    /// the consumer's pushed word says so (`docs/API.md` section 5).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub input_attachments: bool,
+    /// The fragment function reads each colour it may read in place through the colour's tile
+    /// image (`VK_EXT_shader_tile_image`, `LoweringInputs::tile_image_attachments`), coherent, in
+    /// rasterization order, under dynamic rendering, and no texture slot in place: the variant of
+    /// every render content on a device whose attachment feedback loop and coherent tile-image
+    /// colour reads `metal2vulkan-runtime` takes. Its module declares no input attachment and
+    /// no set 3.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub tile_image_attachments: bool,
+}
+
+impl VariantKey {
+    /// The empty key: no variant is needed.
+    pub fn new() -> VariantKey {
+        VariantKey::default()
+    }
+
+    /// Whether nothing needs a variant (the common path).
+    pub fn is_empty(&self) -> bool {
+        *self == VariantKey::default()
+    }
+
+    /// The lowering inputs of the function of `stage` under this key. For every function: its
+    /// storage-image choices and its slots of an extended-range format. For a kernel: the
+    /// emulated simdgroups and the partial threadgroups. For the vertex function: the region
+    /// viewports, the folds of the depth range and of the viewport, and its commands' records.
+    /// The key's other fields are not copied here: the render pipeline's compile reads the pulled
+    /// attributes and the two forms of attachment reads (a vertex function's projection is derived
+    /// from the vertex descriptor there too, `Device::render_variant_key`). A key carries no stage-input descriptor: a kernel of a
+    /// compute pipeline with one compiles its variant under these inputs with the pipeline's
+    /// `stage_input` added (`LoweringInputs::stage_input`).
+    pub fn lowering_inputs(
+        &self,
+        stage: crate::pipeline::sym::Stage,
+    ) -> crate::pipeline::LoweringInputs {
+        let mut out = crate::pipeline::LoweringInputs::new();
+        out.storage_images = self
+            .storage_images
+            .iter()
+            .filter(|(s, _)| s.stage == stage)
+            .map(|(s, c)| (*s, *c))
+            .collect();
+        out.emulated_simdgroups =
+            self.emulated_simdgroups && stage == crate::pipeline::sym::Stage::Kernel;
+        out.partial_threadgroups =
+            self.partial_threadgroups && stage == crate::pipeline::sym::Stage::Kernel;
+        out.region_viewports =
+            self.region_viewports && stage == crate::pipeline::sym::Stage::Vertex;
+        out.depth_range_fold =
+            self.depth_range_fold && stage == crate::pipeline::sym::Stage::Vertex;
+        out.viewport_fold = self.viewport_fold && stage == crate::pipeline::sym::Stage::Vertex;
+        out.indirect_records =
+            self.indirect_records && stage == crate::pipeline::sym::Stage::Vertex;
+        out.extended_range = self
+            .extended_range
+            .iter()
+            .filter(|(s, _)| s.stage == stage)
+            .map(|(s, x)| (*s, *x))
+            .collect();
+        out
+    }
+}
+
+/// Why encoded artifact bytes were rejected. The consumer treats every variant as a cache miss.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ArtifactError {
+    /// The magic, format version, or semantics version differs from this build's.
+    Stale,
+    /// The bytes fail the checksum or the linear sanity scan.
+    Corrupt,
+    /// The artifact was compiled for a different profile fingerprint or key.
+    WrongDevice,
+}
+
+impl fmt::Display for ArtifactError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
+impl std::error::Error for ArtifactError {}
+
+/// A pipeline artifact that can be cached across processes.
+///
+/// `from_bytes` checks the magic, format version, [`SEMANTICS_VERSION`], key, the device's profile
+/// fingerprint, and a checksum, then runs a linear sanity scan; it trusts the words by identity and
+/// does not re-run the owned verifier.
+pub trait PipelineArtifact: Sized + Send + Sync {
+    /// The artifact's key.
+    fn key(&self) -> &PipelineKey;
+    /// The versioned, self-checking encoding.
+    fn to_bytes(&self) -> Vec<u8>;
+    /// Write [`PipelineArtifact::to_bytes`] to `out` without holding the encoding whole: the
+    /// pipelines write it a chunk at a time, so writing one holds little beside it. An unstable
+    /// internal of the validation worker, not API.
+    #[doc(hidden)]
+    fn write_to(&self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+        out.write_all(&self.to_bytes())
+    }
+    /// Decodes an artifact compiled for `device`, or says why the bytes cannot be trusted.
+    fn from_bytes(bytes: &[u8], device: &Device) -> Result<Self, ArtifactError>;
+    /// [`PipelineArtifact::from_bytes`] for the bytes a cache stored under `key`: bytes of any
+    /// other key are [`ArtifactError::WrongDevice`], like bytes of another profile.
+    fn from_bytes_for_key(
+        bytes: &[u8],
+        key: &PipelineKey,
+        device: &Device,
+    ) -> Result<Self, ArtifactError> {
+        let artifact = Self::from_bytes(bytes, device)?;
+        if artifact.key() == key {
+            Ok(artifact)
+        } else {
+            Err(ArtifactError::WrongDevice)
+        }
+    }
+}

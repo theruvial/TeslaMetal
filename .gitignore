@@ -1,0 +1,17 @@
+build/
+target/
+live-run.*/
+__pycache__/
+*.a
+*.o
+*.dylib
+*.kext/
+*.dll
+*.exe
+.DS_Store
+.env
+*.key
+*.pem
+*.log
+vulkan/build-tools/audit/
+vulkan/build-tools/logs/

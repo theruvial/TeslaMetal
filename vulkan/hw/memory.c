@@ -1,0 +1,262 @@
+/*
+ * MCP89 stolen-memory VM. One CHID was demonstrated on 2026-12-24.
+ * Rebuild its directory and leaves between clients. No user allocation
+ * overlaps control pages and no client-supplied value becomes a physical
+ * address. The outer sleeping lock serializes all operations with polling.
+ * SPDX-License-Identifier: MIT
+ * See memory.NOTICE for the nouveau source notices and revisions.
+ */
+#include "tvk_hw.h"
+
+#define PG TVK_PAGE_SIZE
+static inline uint32_t page_count(const struct gpu *g)
+{
+    return (g->limit - GPU_USER) / PG;
+}
+#define TAIL 0xffffffffu
+#define DIR (GPU_INST + 0x200u) /* mcp77_mmu.vmm.pd_offset */
+#define PT_BYTES 0x40000u
+#define PDE_FLAGS 0x23u /* nv50_vmm_pde, small pages */
+#define CTRL 0x400500u
+#define INV 0x100c80u
+
+_Static_assert(GPU_BASE >= 0x01000000 && GPU_MAX_END <= 0x0c000000, "provisional envelope");
+_Static_assert(GPU_USER >= GPU_BASE + 0x100000 && GPU_USER < GPU_END, "reserved prefix");
+_Static_assert(GPU_END <= GPU_MAX_END && GPU_MAX_END / PG <= PT_BYTES / 8, "PT coverage");
+_Static_assert(GPU_PT >= GPU_BASE && GPU_PT + PT_BYTES <= GPU_USER, "isolated PT");
+_Static_assert((GPU_PT | GPU_USER | GPU_END | GPU_MAX_END) % PG == 0, "page alignment");
+_Static_assert(sizeof(((struct gpu *)0)->pages) >=
+               (GPU_MAX_END - GPU_USER) / PG * sizeof(uint32_t), "metadata");
+
+static uint32_t leaf(struct gpu *g, uint32_t va)
+{
+    return (g->core.system_limit ? GPU_USER : GPU_PT) + (va / PG) * 8;
+}
+
+/* nv50_vmm_valid. Stolen RAM is noncoherent aperture 3, valid bit 0,
+ * read-only bit 3 and kind bits 40..46. Use uncompressed single pages.
+ * Store valid last. The caller drains work before modifying live tables. */
+static void map_page(struct gpu *g, uint32_t va, uint32_t kind, int ro)
+{
+    st(g, leaf(g, va) + 4, kind << 8);
+    st(g, leaf(g, va), (GPU_PHYS + va) | 0x31u | (ro ? 8u : 0));
+}
+
+int gpu_vm(struct gpu *g)
+{
+    if (g->system || g->s.lost || g->s.bound || g->pending)
+        return -1;
+    /* Never reset the allocator to discard outstanding references. */
+    for (uint32_t i = 0; i < page_count(g); i++)
+        if (g->pages[i])
+            return -1;
+
+    zero_mem(g, DIR, 0x4000); /* 2048 PDEs covering 40-bit VA */
+    if (g->core.system_limit) zero_mem(g, GPU_USER, GPU_FULL_PT);
+    else zero_mem(g, GPU_PT, PT_BYTES);
+    map_page(g, GPU_IB, 0, 1);
+    map_page(g, GPU_IB + PG, 0, 1); /* 1024 entries including prefix and fence */
+    map_page(g, GPU_PUSH, 0, 1);
+    map_page(g, GPU_SEM, 0, 0);
+    /* Same 4K page format, clear the short-table size field for 512 MiB. */
+    st(g, DIR, g->core.system_limit ? GPU_USER | 3u : GPU_PT | PDE_FLAGS);
+    return 0; /* No MMIO before up. Flush and invalidate before binding. */
+}
+
+static int unhealthy(struct gpu *g)
+{
+    return (rd(g, 0x1100) & 8u) || (rd(g, 0x100c90) & 0x80000000u) ||
+           rd(g, 0x2100) || rd(g, 0x400100);
+}
+
+/* g84_gr_tlb_flush with the stricter idle checks of first-work F-invalidate.
+ * Only GR is attached to this VM. On failure never resume or reuse pages. */
+int gpu_tlb(struct gpu *g)
+{
+    if (!g->s.up || g->s.lost)
+        return -1;
+    if (gpu_flush(g) || unhealthy(g))
+        return gpu_fault(g, INV);
+
+    uint32_t ctrl = rd(g, CTRL);
+    if (ctrl != 0x10001u)
+        return gpu_fault(g, CTRL);
+    wr(g, CTRL, ctrl & ~1u);
+    static const uint32_t idle[] = { 0x400380, 0x400384, 0x400388, 0x400700 };
+    for (size_t i = 0; i < sizeof(idle) / sizeof(*idle); i++)
+        if (gpu_wait(g, idle[i], 0xffffffffu, 0))
+            return gpu_fault(g, idle[i]);
+    if (unhealthy(g) || (rd(g, INV) & 1u))
+        return gpu_fault(g, INV);
+    wr(g, INV, 1);
+    if (gpu_wait(g, INV, 1, 0) || unhealthy(g))
+        return gpu_fault(g, INV);
+    wr(g, CTRL, ctrl);
+    if (rd(g, CTRL) != ctrl || unhealthy(g))
+        return gpu_fault(g, CTRL);
+    return 0;
+}
+
+/* The kernel ABI permits the intersection of Mesa's tvk_tiled_kinds
+ * and nv50_mmu_kind. Tiled memory is GPU-only, untested on Misty. */
+static int valid_storage(uint32_t domain, uint32_t kind)
+{
+    if (domain == TVK_DOMAIN_GART)
+        return kind == 0;
+    if (domain != TVK_DOMAIN_VRAM)
+        return 0;
+    switch (kind) {
+    case 0: case 0x70: case 0x74: case 0x6c: case 0x18: case 0x40:
+    case 0x78: case 0x7c: case 0x6e: case 0x1a: case 0x42:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* pages[] uses 0 for a hole, run length for a head and TAIL otherwise.
+ * Skip each occupied page and its preceding short gap in a single pass. */
+static uint32_t find_run(const struct gpu *g, uint32_t count, uint32_t align, uint32_t start)
+{
+    const uint32_t upper = (GPU_END - GPU_USER) / PG;
+    if (g->core.system_limit && start < GPU_FULL_PT / PG) start = GPU_FULL_PT / PG;
+    uint32_t run = 0;
+    for (uint32_t i = start; i < page_count(g); i++) {
+        if (g->pages[i] || (i >= upper && g->exposed[i - upper]))
+            run = 0;
+        else if (run || !((GPU_USER + i * PG) & (align - 1))) {
+            if (++run == count)
+                return i + 1 - run;
+        }
+    }
+    return page_count(g);
+}
+
+/* Keep a sorted list independent of core handles. Even a failed create
+ * can leave live translations, so transfer ownership before publishing. */
+static int system_alloc(struct gpu *g, uint64_t size, uint32_t align, uint32_t flags,
+                        uint64_t *cookie, uint64_t *va)
+{
+    if (!g->wire || size > g->core.system_limit || (g->pending && gpu_drain(g)))
+        return -1;
+    struct gpu_system **slot = &g->system;
+    uint32_t base = GPU_SYS;
+    while (*slot && base + size > (*slot)->va) {
+        base = ((*slot)->va + (*slot)->size + align - 1) & ~(align - 1);
+        slot = &(*slot)->next;
+    }
+    if (base + size > GPU_SYS + g->core.system_limit) return -1;
+    struct gpu_system *s = g->wire(g->io.ctx, (uint32_t)size);
+    if (!s) return -1;
+    s->scatter = 0;
+    for (uint32_t i = 0; i < size / PG; ++i) {
+        uint64_t a = s->dma[i];
+        if (!a || a % PG || a >= (1ull << 40) ||
+            (a >= GPU_PHYS && a < GPU_PHYS + 0x10000000u)) {
+            g->unwire(s);
+            return -1;
+        }
+        if (i >= 2 && i + 1 < size / PG && a != s->dma[i-1] + PG) s->scatter = 1;
+    }
+    s->va = base;
+    s->size = (uint32_t)size;
+    s->next = *slot;
+    *slot = s;
+    for (uint32_t i = 0; i < size / PG; ++i) {
+        uint32_t p = leaf(g, base + i * PG);
+        /* SYS_COH target 2, kind 0, no compression. */
+        st(g, p + 4, (uint32_t)(s->dma[i] >> 32));
+        st(g, p, (uint32_t)s->dma[i] | 0x21u | ((flags & TVK_BUF_GPU_READONLY) ? 8u : 0));
+    }
+    if (gpu_tlb(g)) return -1;
+    *cookie = *va = base;
+    return 0;
+}
+
+static void system_release(struct gpu *g, uint64_t cookie)
+{
+    struct gpu_system **slot = &g->system;
+    while (*slot && (*slot)->va != cookie) slot = &(*slot)->next;
+    if (!*slot || (g->pending && gpu_drain(g))) return;
+    struct gpu_system *s = *slot;
+    for (uint32_t off = 0; off < s->size; off += PG) {
+        uint32_t p = leaf(g, s->va + off);
+        st(g, p, 0);
+        st(g, p + 4, 0);
+    }
+    if (gpu_tlb(g)) return;
+    /* Recheck GR after the invalidate has acknowledged. PFIFO instruction
+     * fetch and all its private allocations remain outside the SYS range. */
+    static const uint32_t idle[] = { 0x400380, 0x400384, 0x400388, 0x400700 };
+    for (unsigned i = 0; i < 4; ++i)
+        if (gpu_wait(g, idle[i], ~0u, 0)) return;
+    if (unhealthy(g)) { gpu_fault(g, INV); return; }
+    *slot = s->next;
+    g->unwire(s);
+}
+
+int gpu_alloc(void *ctx, uint32_t client, uint64_t size, uint32_t align,
+              uint32_t domain, uint32_t kind, uint32_t flags,
+              uint64_t *cookie, uint64_t *va)
+{
+    struct gpu *g = ctx;
+    *cookie = *va = 0;
+    if (g->s.lost || !g->s.up || !client || client != g->s.active ||
+        !size || size % PG ||
+        align < PG || align > TVK_MAX_ALIGN || (align & (align - 1)) ||
+        !valid_storage(domain, kind) || (flags & ~(uint32_t)(TVK_BUF_GPU_READONLY | TVK_BUF_SYSTEM)))
+        return -1;
+    if (flags & TVK_BUF_SYSTEM)
+        return domain == TVK_DOMAIN_GART ? system_alloc(g, size, align, flags, cookie, va) : -1;
+    if (size > g->limit - GPU_USER) return -1;
+    uint32_t count = (uint32_t)size / PG;
+    uint32_t first = page_count(g);
+    if (g->prefer_direct && !kind)
+        first = find_run(g, count, align, (GPU_END - GPU_USER) / PG);
+    if (first == page_count(g))
+        first = find_run(g, count, align, 0);
+    if (first == page_count(g))
+        return -1;
+    if (g->pending && gpu_drain(g))
+        return gpu_fault(g, INV);
+
+    uint32_t addr = GPU_USER + first * PG;
+    for (uint32_t i = 0; i < count; i++)
+        g->pages[first + i] = i ? TAIL : count;
+    zero_mem(g, addr, (uint32_t)size);
+    for (uint32_t i = 0; i < count; i++)
+        map_page(g, addr + i * PG, kind, flags & TVK_BUF_GPU_READONLY);
+    if (gpu_tlb(g))
+        return -1; /* Retain the run if the GPU may have observed its PTEs. */
+    *cookie = *va = addr;
+    return 0;
+}
+
+void gpu_release(void *ctx, uint64_t cookie)
+{
+    struct gpu *g = ctx;
+    if (g->s.lost || !g->s.up) return;
+    if (cookie >= GPU_SYS) { system_release(g, cookie); return; }
+    if (cookie < GPU_USER || cookie >= g->limit || cookie % PG)
+        return;
+    uint32_t addr = (uint32_t)cookie;
+    uint32_t first = (addr - GPU_USER) / PG;
+    uint32_t count = g->pages[first];
+    if (!count || count > page_count(g) - first)
+        return;
+    /* A delayed CPU unmap can race later submissions mentioning other BOs.
+     * gpu_drain waits for hardware without reentering tvk_completed. */
+    if (g->pending && gpu_drain(g)) {
+        gpu_fault(g, INV);
+        return;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t p = leaf(g, addr + i * PG);
+        st(g, p, 0);
+        st(g, p + 4, 0);
+    }
+    if (gpu_tlb(g))
+        return;
+    for (uint32_t i = 0; i < count; i++)
+        g->pages[first + i] = 0;
+}

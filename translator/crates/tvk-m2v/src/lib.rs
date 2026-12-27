@@ -1,0 +1,478 @@
+//! Own translator allocations behind opaque handles so Objective-C never frees Rust storage.
+//! All views point into immutable heap allocations. The caller owns the handle lifetime.
+mod profile;
+use metal2vulkan::{
+    library::{FunctionStage, Library},
+    metal,
+    pipeline::*,
+    vk, Budget,
+};
+use std::{
+    ffi::{c_char, CString},
+    panic::{catch_unwind, AssertUnwindSafe},
+    ptr,
+    time::{Duration, Instant},
+};
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+fn budget() -> Budget {
+    Budget::with_deadline(Instant::now().checked_add(Duration::from_secs(20)))
+}
+
+#[repr(C)]
+pub struct FnInfo {
+    name: *const c_char,
+    reflection: *const c_char,
+    stage: u32,
+}
+pub struct Lib {
+    library: Library,
+    functions: Vec<(FnInfo, CString, CString)>,
+}
+#[repr(C)]
+#[derive(Default)]
+pub struct Render {
+    color: u32,
+    depth: u32,
+    attrs: [[u32; 3]; 31],
+    layouts: [[u32; 3]; 31],
+}
+#[repr(C)]
+#[derive(Default)]
+struct Module {
+    words: *const u32,
+    bytes: usize,
+    entry: *const c_char,
+}
+#[repr(C)]
+#[derive(Default)]
+pub struct Output {
+    vertex: Module,
+    fragment: Module,
+    compute: Module,
+    nvb: usize,
+    nva: usize,
+    nbinding: usize,
+    nrange: usize,
+    npush: usize,
+    nspec: usize,
+    vb: *const [u32; 4],
+    va: *const [u32; 4],
+    bindings: *const [u32; 6],
+    ranges: *const [u32; 3],
+    push: *const [u32; 7],
+    spec: *const [u32; 2],
+    json: *const c_char,
+}
+#[derive(Default)]
+pub struct Pipe {
+    view: Output,
+    stages: Vec<StageModule>,
+    json: CString,
+    vb: Vec<[u32; 4]>,
+    va: Vec<[u32; 4]>,
+    bindings: Vec<[u32; 6]>,
+    ranges: Vec<[u32; 3]>,
+    push: Vec<[u32; 7]>,
+    spec: Vec<[u32; 2]>,
+}
+
+fn guarded<T>(error: *mut c_char, body: impl FnOnce() -> Result<T>) -> *mut T {
+    let why = match catch_unwind(AssertUnwindSafe(|| {
+        body().map(Box::new).map_err(|e| e.to_string())
+    })) {
+        Ok(Ok(value)) => return Box::into_raw(value),
+        Ok(Err(reason)) => reason,
+        Err(payload) => {
+            std::mem::forget(payload);
+            String::from("translator panic caught")
+        }
+    };
+    if !error.is_null() {
+        let n = why.floor_char_boundary(1023);
+        unsafe {
+            ptr::copy_nonoverlapping(why.as_ptr(), error.cast(), n);
+            *error.add(n) = 0;
+        }
+    }
+    ptr::null_mut()
+}
+
+#[no_mangle]
+pub extern "C" fn tvk_m2v_abi() -> u32 {
+    1
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tvk_m2v_open(data: *const u8, len: usize, error: *mut c_char) -> *mut Lib {
+    guarded(error, || {
+        if data.is_null() || !(1..=16 * 1024 * 1024).contains(&len) {
+            return Err("invalid AIR/metallib input (limit 16 MiB)".into());
+        }
+        let library = Library::parse(std::slice::from_raw_parts(data, len))?;
+        let mut functions = vec![];
+        let budget = budget();
+        for (i, f) in library.functions().enumerate() {
+            if i >= 1024 {
+                return Err("library exceeds 1024 functions".into());
+            }
+            let name = CString::new(f.name)?;
+            let reflection = CString::new(serde_json::to_vec(
+                &library.function_at(i as u32)?.reflection(&budget)?,
+            )?)?;
+            let stage = match f.stage {
+                FunctionStage::Vertex => 1,
+                FunctionStage::Fragment => 2,
+                FunctionStage::Kernel => 3,
+                _ => 0,
+            };
+            functions.push((
+                FnInfo {
+                    name: name.as_ptr(),
+                    reflection: reflection.as_ptr(),
+                    stage,
+                },
+                name,
+                reflection,
+            ))
+        }
+        if functions.is_empty() {
+            return Err("library has no functions".into());
+        }
+        Ok(Lib { library, functions })
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn tvk_m2v_count(lib: *const Lib) -> usize {
+    lib.as_ref().map_or(0, |l| l.functions.len())
+}
+#[no_mangle]
+pub unsafe extern "C" fn tvk_m2v_function(lib: *const Lib, index: usize) -> *const FnInfo {
+    lib.as_ref()
+        .and_then(|l| l.functions.get(index))
+        .map_or(ptr::null(), |f| &f.0)
+}
+#[no_mangle]
+pub unsafe extern "C" fn tvk_m2v_output(pipe: *const Pipe) -> *const Output {
+    pipe.as_ref().map_or(ptr::null(), |p| &p.view)
+}
+unsafe fn release<T>(p: *mut T) {
+    if !p.is_null() {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(p)))) {
+            std::mem::forget(payload)
+        }
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn tvk_m2v_close(lib: *mut Lib) {
+    release(lib)
+}
+#[no_mangle]
+pub unsafe extern "C" fn tvk_m2v_free(pipe: *mut Pipe) {
+    release(pipe)
+}
+
+unsafe fn source(lib: *const Lib, index: usize) -> Result<StageSource> {
+    let library = &lib.as_ref().ok_or("missing shader library")?.library;
+    Ok(StageSource::Function(FunctionDescriptor::new(
+        library.function_at(index.try_into()?)?,
+    )))
+}
+#[no_mangle]
+pub unsafe extern "C" fn tvk_m2v_render(
+    v: *const Lib,
+    vi: usize,
+    f: *const Lib,
+    fi: usize,
+    r: *const Render,
+    error: *mut c_char,
+) -> *mut Pipe {
+    guarded(error, || {
+        let r = r.as_ref().ok_or("missing render descriptor")?;
+        let mut d = RenderPipelineDescriptor::new(source(v, vi)?);
+        d.fragment = Some(source(f, fi)?);
+        d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(
+            metal::PixelFormat::try_from(r.color)?,
+        ));
+        if r.depth != 0 {
+            d.depth_format = Some(metal::PixelFormat::try_from(r.depth)?)
+        }
+        let mut vd = VertexDescriptor::new();
+        for (i, &[format, offset, b]) in r.attrs.iter().enumerate() {
+            if format == 0 {
+                continue;
+            }
+            let &[stride, step, rate] = r
+                .layouts
+                .get(b as usize)
+                .ok_or("invalid vertex buffer index")?;
+            let mut l = VertexBufferLayoutDescriptor::new(Some(stride));
+            l.step_function = metal::VertexStepFunction::try_from(step)?;
+            l.step_rate = rate;
+            vd.layouts.insert(b, l);
+            vd.attributes.insert(
+                i as u32,
+                VertexAttributeDescriptor::new(metal::VertexFormat::try_from(format)?, offset, b),
+            );
+        }
+        if !vd.attributes.is_empty() {
+            d.vertex_descriptor = Some(vd)
+        }
+        let p = profile::device()?.compile_render_pipeline(&d, &budget())?;
+        make_pipe(
+            p.stages,
+            p.layout,
+            p.interface,
+            p.dependencies,
+            p.vertex_input,
+        )
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn tvk_m2v_compute(
+    lib: *const Lib,
+    index: usize,
+    error: *mut c_char,
+) -> *mut Pipe {
+    guarded(error, || {
+        let d = ComputePipelineDescriptor::new(source(lib, index)?);
+        let p = profile::device()?.compile_compute_pipeline(&d, &budget())?;
+        make_pipe(
+            vec![p.stage],
+            p.layout,
+            p.interface,
+            p.dependencies,
+            VertexInputState::default(),
+        )
+    })
+}
+// The generic heap layout reserves all seven arrays. Even unused bindings would
+// consume units on the 320M. Restrict set 1 to declared Binding/DescriptorSet
+// pairs from the emitted modules, without changing any SPIR-V or binding number.
+fn heap_masks(stages: &[StageModule]) -> Result<[u32; 7]> {
+    let mut masks = [0; 7];
+    for stage in stages {
+        let mut decorations = std::collections::BTreeMap::new();
+        let mut words = &stage.spirv[5..];
+        while !words.is_empty() {
+            let n = (words[0] >> 16) as usize;
+            if n == 0 || n > words.len() {
+                return Err("malformed SPIR-V instruction".into());
+            }
+            if words[0] & 65535 == 71 && n == 4 {
+                let d = decorations.entry(words[1]).or_insert((None, None));
+                match words[2] {
+                    33 => d.0 = Some(words[3]),
+                    34 => d.1 = Some(words[3]),
+                    _ => {}
+                }
+            }
+            words = &words[n..];
+        }
+        for (binding, set) in decorations.values() {
+            if *set == Some(1) {
+                let b = binding.ok_or("missing heap binding")?;
+                if !matches!(b, 0 | 2) {
+                    return Err(format!("unsupported heap binding {b}").into());
+                }
+                masks[b as usize] |= stage.stage.as_raw();
+            }
+        }
+    }
+    Ok(masks)
+}
+
+fn make_pipe(
+    stages: Vec<StageModule>,
+    mut layout: PipelineLayout,
+    interface: PipelineInterface,
+    dependencies: Vec<RuntimeDependency>,
+    vertex: VertexInputState,
+) -> Result<Pipe> {
+    for d in &dependencies {
+        if !matches!(d.fact, RuntimeFact::AddressAlignment { .. }) {
+            return Err(format!("unsupported runtime dependency {:?}", d.fact).into());
+        }
+    }
+    let masks = heap_masks(&stages)?;
+    for set in &mut layout.sets {
+        if set.set == 1 {
+            set.bindings.retain_mut(|b| {
+                let mask = masks[b.binding as usize];
+                b.stages = vk::ShaderStageFlags::from_raw(mask);
+                mask != 0
+            });
+        }
+    }
+    let meta: Vec<_> = stages
+        .iter()
+        .map(|s| (&s.precision_notes, &s.specialization))
+        .collect();
+    let json = CString::new(serde_json::to_vec(
+        &serde_json::json!({"layout":layout,"interface":interface,"dependencies":dependencies,"vertex_input":vertex,"stages":meta}),
+    )?)?;
+    #[cfg(test)]
+    println!("{}", json.to_string_lossy());
+    let mut p = Pipe {
+        json,
+        stages,
+        ..Default::default()
+    };
+    if !vertex.pulled.is_empty() {
+        return Err("vertex pulling unsupported".into());
+    }
+    for b in vertex.bindings {
+        let VertexStride::Static(stride) = b.stride else {
+            return Err("dynamic vertex stride unsupported".into());
+        };
+        if b.divisor != 1 {
+            return Err("instance divisor unsupported".into());
+        }
+        p.vb.push([
+            b.binding,
+            b.buffer_index,
+            stride,
+            b.input_rate.as_raw() as u32,
+        ]);
+    }
+    for a in vertex.attributes {
+        p.va.push([a.location, a.binding, a.format.as_raw() as u32, a.offset])
+    }
+    for set in layout.sets {
+        if set.flags.as_raw() != 0 || set.set > 1 {
+            return Err("unsupported descriptor set".into());
+        }
+        for b in set.bindings {
+            if b.flags.as_raw() != 0 {
+                return Err("unsupported descriptor flags".into());
+            }
+            let index = match b.source {
+                BindingSource::Buffer(slot) => slot.index,
+                BindingSource::IdentityArray => u32::MAX,
+                _ => return Err("unsupported binding source".into()),
+            };
+            p.bindings.push([
+                set.set,
+                b.binding,
+                b.ty.as_raw() as u32,
+                b.count,
+                b.stages.as_raw(),
+                index,
+            ]);
+        }
+    }
+    for r in layout.push_constants {
+        p.ranges.push([r.stages.as_raw(), r.offset, r.size])
+    }
+    for stage in interface.push {
+        let mask = match stage.stage {
+            Stage::Vertex => 1,
+            Stage::Fragment => 16,
+            Stage::Kernel => 32,
+            _ => return Err("unsupported stage".into()),
+        };
+        for field in stage.fields {
+            let PushLoc::Push { offset } = field.loc else {
+                return Err("argument tables unsupported".into());
+            };
+            use PushField::*;
+            let (kind, i) = match field.field {
+                SlotGuestBase(s) => (
+                    match s.class {
+                        SlotClass::Buffer => 1,
+                        SlotClass::Texture => 2,
+                        SlotClass::Sampler => 3,
+                    },
+                    s.index,
+                ),
+                SlotBindOffset(s) => (4, s.index),
+                TextureLevels(s) => (5, s.index),
+                TextureLevelBase(s) => (6, s.index),
+                DispatchRegion => (7, 0),
+                TailWord => (8, 0),
+                TextureSize(s) => (9, s.index),
+                SlotBounds(s) => (10, s.index),
+                other => return Err(format!("unsupported push field {other:?}").into()),
+            };
+            let mut alignment = 1;
+            let mut minimum = 0;
+            if let SlotGuestBase(s) = field.field {
+                if s.class == SlotClass::Buffer {
+                    for d in &dependencies {
+                        if let RuntimeFact::AddressAlignment { slot, align } = d.fact {
+                            if slot == s {
+                                alignment = align
+                            }
+                        }
+                    }
+                    if let Some(SlotInterface::Buffer(b)) = interface.slots.get(&s) {
+                        match b.window {
+                            Window::Bounded { start, len } if start >= 0 => {
+                                minimum = u32::try_from(
+                                    (start as u64)
+                                        .checked_add(len)
+                                        .ok_or("buffer range overflow")?,
+                                )?
+                            }
+                            Window::Whole => {}
+                            _ => return Err("unsupported buffer range".into()),
+                        }
+                    } else {
+                        return Err("missing buffer interface".into());
+                    }
+                }
+            }
+            p.push
+                .push([mask, offset, field.size, kind, i, alignment, minimum])
+        }
+    }
+    let v = &mut p.view;
+    for s in &p.stages {
+        if s.constant_data.is_some()
+            || s.required_subgroup_size.is_some()
+            || s.stage_flags.as_raw() != 0
+        {
+            return Err("unsupported shader constants or subgroup mode".into());
+        }
+        let m = Module {
+            words: s.spirv.as_ptr(),
+            bytes: s.spirv.len() * 4,
+            entry: s.entry_point.as_ptr(),
+        };
+        match s.stage {
+            vk::ShaderStage::VERTEX => v.vertex = m,
+            vk::ShaderStage::FRAGMENT => v.fragment = m,
+            vk::ShaderStage::COMPUTE => v.compute = m,
+            _ => return Err("unsupported shader stage".into()),
+        }
+        for c in &s.specialization.constants {
+            let kind = match c.key {
+                SpecKey::LocalSize(axis) | SpecKey::WorkgroupSize(axis) => match axis {
+                    Axis::X => 1,
+                    Axis::Y => 2,
+                    Axis::Z => 3,
+                    _ => return Err("unknown axis".into()),
+                },
+                SpecKey::FlatLocalSize => 4,
+                SpecKey::DeepThreadgroup | SpecKey::MultiRegion if c.default == 0 => continue,
+                other => return Err(format!("unsupported specialization {other:?}").into()),
+            };
+            p.spec.push([c.id, kind])
+        }
+    }
+    v.json = p.json.as_ptr();
+    v.vb = p.vb.as_ptr();
+    v.nvb = p.vb.len();
+    v.va = p.va.as_ptr();
+    v.nva = p.va.len();
+    v.bindings = p.bindings.as_ptr();
+    v.nbinding = p.bindings.len();
+    v.ranges = p.ranges.as_ptr();
+    v.nrange = p.ranges.len();
+    v.push = p.push.as_ptr();
+    v.npush = p.push.len();
+    v.spec = p.spec.as_ptr();
+    v.nspec = p.spec.len();
+    Ok(p)
+}
+#[cfg(test)]
+mod tests;

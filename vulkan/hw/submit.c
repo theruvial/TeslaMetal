@@ -1,0 +1,200 @@
+/*
+ * One CHID and one outstanding batch let us reserve the entire ring before
+ * publishing any work. A failed PUT cannot be replayed (2026-12-24 runs).
+ * Register encodings checked against Linux 6.12 nouveau_dma.c, nv84_fence.c,
+ * regsnv04.h, cl006c.h and cl826f.h.
+ * SPDX-License-Identifier: MIT
+ */
+#include "tvk_hw.h"
+
+enum {
+    IB_GET = 0xc02088, IB_PUT = 0xc0208c, IB_COUNT = 1024,
+    FIFO_ON = 0x100, GR_ON = 0x201000,
+    SKIP = 128, SUFFIX = GPU_PUSH + SKIP,
+    WATCHDOG_NS = 1000000000, POLL_US = 1000
+};
+_Static_assert(TVK_MAX_PUSHES + 2 < IB_COUNT, "reserve one empty IB slot");
+_Static_assert(GPU_IB + 8 * IB_COUNT <= GPU_PUSH, "IB overlaps fence commands");
+
+/* First failure only. Leave MMU selectors, interrupts and all state intact.
+ * Holes have zero address. Two offsets above BAR0 denote stolen words.
+ * Unit gates follow the step runner. Never probe an engine in reset. */
+int gpu_fault(struct gpu *g, uint32_t reason)
+{
+    static const uint32_t regs[] = {
+        0x200, 0x1100, 0x100c90, 0x100c94, 0x100c80, 0x70000,
+        0x2100, 0x2604, 0x3204, 0x3210, 0x3270, 0x3228, 0x3240, 0x3244,
+        0x32ec, 0x32fc, 0x3330, 0x3334, IB_GET, IB_PUT,
+        0x400100, 0x400108, 0x400110, 0x406800, 0x40032c, 0x400330,
+        0x400380, 0x400384, 0x400388, 0x400700, GPU_SEM, SUFFIX + 20
+    };
+    _Static_assert(sizeof regs == sizeof g->s.reg, "snapshot size");
+    if (g->s.lost) return -1;
+    g->s.lost = 1;
+    g->s.reason = reason;
+    uint32_t mc = rd(g, 0x200);
+    for (unsigned i = 0; i < sizeof regs / sizeof regs[0]; ++i) {
+        uint32_t a = regs[i];
+        if (i && mc == UINT32_MAX) break;
+        if (a >= GPU_BASE) {
+            if (!g->s.bound) continue;
+            g->s.value[i] = ld(g, a);
+        } else {
+            if (((a >= 0x2000 && a < 0x4000) || a >= 0xc00000) && !(mc & FIFO_ON))
+                continue;
+            if (a >= 0x400000 && a < 0x410000 && (mc & GR_ON) != GR_ON)
+                continue;
+            g->s.value[i] = i ? rd(g, a) : mc;
+        }
+        g->s.reg[i] = a;
+    }
+    return -1;
+}
+
+/* Valid only with a live channel after the GR boot traps have been cleared. */
+static int healthy(struct gpu *g)
+{
+    uint32_t mc = rd(g, 0x200);
+    if (mc == UINT32_MAX || (mc & (FIFO_ON | GR_ON)) != (FIFO_ON | GR_ON))
+        return gpu_fault(g, 0x200);
+    if (rd(g, 0x1100) & 8) return gpu_fault(g, 0x1100);
+    if (rd(g, 0x100c90) & 0x80000000u) return gpu_fault(g, 0x100c90);
+    if (rd(g, 0x2100)) return gpu_fault(g, 0x2100);
+    if (rd(g, 0x3228) & 0xe0000000u) return gpu_fault(g, 0x3228);
+    if (rd(g, 0x2604) != (0x80000000u | ((GPU_INST + 0x4200) >> 8)))
+        return gpu_fault(g, 0x2604);
+    if (rd(g, 0x400100)) return gpu_fault(g, 0x400100);
+    if (rd(g, 0x400108)) return gpu_fault(g, 0x400108);
+    if (rd(g, 0x400110)) return gpu_fault(g, 0x400110);
+    if (rd(g, 0x406800) & 0x7fffffffu) return gpu_fault(g, 0x406800);
+    return 0;
+}
+
+/* Child virtual addresses all fit 32 bits. Length is bytes, bit 31 is
+ * NO_PREFETCH, and the IB cursor counts 8-byte entries, not dwords. */
+static uint32_t descriptor(struct gpu *g, uint32_t slot, uint32_t va, uint32_t bytes)
+{
+    st(g, GPU_IB + 8 * slot, va);
+    st(g, GPU_IB + 8 * slot + 4, bytes << 8);
+    return (slot + 1) & (IB_COUNT - 1);
+}
+
+int gpu_submit(void *ctx, uint64_t cookie, uint64_t seq,
+               const struct tvk_resolved_buffer *buffers, uint32_t count,
+               const struct tvk_resolved_push *push, uint32_t n)
+{
+    struct gpu *g = ctx;
+    if (g->shutdown || g->s.lost || g->s.level != 3 || !g->s.up || !g->s.bound ||
+        g->pending || !cookie || cookie != g->ref || !seq ||
+        !buffers || !count || count > TVK_MAX_SUBMIT_BUFFERS ||
+        !push || !n || n > TVK_MAX_PUSHES)
+        return -1;
+    /* Core resolved the client's handles, access flags and buffer bounds.
+     * Enforce hardware limits again before touching even an unpublished IB. */
+    for (uint32_t i = 0; i < n; ++i) {
+        uint64_t va = push[i].gpu_va;
+        uint32_t bytes = push[i].length;
+        if ((va | bytes) & 3u || !bytes || bytes > TVK_MAX_PUSH_BYTES ||
+            va < GPU_USER || va >= g->limit || bytes > g->limit - va)
+            return -1;
+    }
+    if (healthy(g)) return -1;
+    uint32_t slot = g->s.put;
+    if (slot >= IB_COUNT || rd(g, IB_GET) != slot) return gpu_fault(g, IB_GET);
+    if (ld(g, GPU_SEM) != g->fence) return gpu_fault(g, GPU_SEM);
+
+    if (g->first) {
+        zero_mem(g, GPU_PUSH, SKIP);
+        slot = descriptor(g, slot, GPU_PUSH, SKIP);
+    }
+    for (uint32_t i = 0; i < n; ++i)
+        slot = descriptor(g, slot, (uint32_t)push[i].gpu_va, push[i].length);
+
+    /* Use a private counter for the hardware's 32-bit payload. Never accept
+     * zero or reuse the previous value, even at a 64-bit core sequence wrap
+     * of the low word. Host subchannel 0, VM DMA object 1, RELEASE, no IRQ. */
+    uint32_t fence = g->fence == UINT32_MAX ? 1 : g->fence + 1;
+    const uint32_t release[] = { (1u << 18) | 0x60, 1, (4u << 18) | 0x10,
+                                 0, GPU_SEM, fence, 2 };
+    for (unsigned i = 0; i < sizeof release / sizeof release[0]; ++i)
+        st(g, SUFFIX + i * 4, release[i]);
+    slot = descriptor(g, slot, SUFFIX, sizeof release);
+    if (gpu_flush(g)) return gpu_fault(g, 0x70000);
+    if (ld(g, SUFFIX + 20) != fence) return gpu_fault(g, SUFFIX + 20);
+    if (healthy(g)) return -1;
+
+    g->first = 0;
+    g->s.put = slot;
+    g->fence = fence;
+    g->pending = g->s.submitted = seq;
+    g->deadline = now_ns(g) + WATCHDOG_NS;
+    wr(g, IB_PUT, slot);
+    /* At this point the batch is owned by hardware even on immediate fault.
+     * Let the core record all pins before gpu_poll can signal anything. */
+    return 0;
+}
+
+/* A semaphore is client-GPU writable. Never release on the semaphore alone.
+ * Require empty CACHE1 and the four idle words from first-work I-drain. This
+ * is progress evidence, not a security boundary against hostile GPU methods. */
+static uint32_t waiting_for(struct gpu *g)
+{
+    static const uint32_t idle[] = { 0x400380, 0x400384, 0x400388, 0x400700 };
+    if (rd(g, IB_GET) != g->s.put) return IB_GET;
+    if (ld(g, GPU_SEM) != g->fence) return GPU_SEM;
+    if (rd(g, 0x3210) != rd(g, 0x3270)) return 0x3270;
+    for (unsigned i = 0; i < sizeof idle / sizeof idle[0]; ++i)
+        if (rd(g, idle[i])) return idle[i];
+    return 0;
+}
+
+/* Return 1 if still busy, 0 when quiescent, -1 on loss. The watchdog starts
+ * at PUT. No user WAIT or spurious wakeup may reset it. */
+static int sample(struct gpu *g)
+{
+    if (g->s.lost) return -1;
+    if (!g->s.up || !g->s.bound)
+        return g->pending ? gpu_fault(g, 0x2604) : 0;
+    if (healthy(g)) return -1;
+    if (!g->pending) return 0;
+    uint32_t reason = waiting_for(g);
+    if (!reason) return healthy(g);
+    /* Unsigned subtraction tolerates rollover of the monotonic clock. */
+    if (now_ns(g) - (g->deadline - WATCHDOG_NS) >= WATCHDOG_NS)
+        return gpu_fault(g, reason);
+    return 1;
+}
+
+/* Safe from a callback. Leave the pending reference for gpu_poll or stop. */
+int gpu_drain(struct gpu *g)
+{
+    for (unsigned i = 0; i <= WATCHDOG_NS / (1000 * POLL_US); ++i) {
+        int rc = sample(g);
+        if (rc <= 0) return rc;
+        if (i == WATCHDOG_NS / (1000 * POLL_US))
+            return gpu_fault(g, 0x200); /* monotonic clock failed to advance */
+        delay_us(g, POLL_US);
+    }
+    return -1;
+}
+
+/* Only the outer event loop may enter this path. Clear pending before
+ * completion as reap can immediately drop pages and invalidate the VM. */
+int gpu_poll(struct gpu *g)
+{
+    int rc = sample(g);
+    if (rc < 0) return -1;
+    if (!rc && g->pending) {
+        uint64_t seq = g->pending;
+        g->pending = 0;
+        g->s.completed = seq;
+        if (tvk_completed(&g->core, g->ref, seq)) return gpu_fault(g, IB_GET);
+    }
+    return g->s.lost ? -1 : 0;
+}
+
+int gpu_sync(struct gpu *g)
+{
+    if (gpu_drain(g) || gpu_poll(g)) return -1;
+    return g->pending ? gpu_fault(g, IB_GET) : 0;
+}

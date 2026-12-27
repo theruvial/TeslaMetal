@@ -1,0 +1,92 @@
+#ifndef TVK_HW_H
+#define TVK_HW_H
+#ifdef __cplusplus
+extern "C" {
+#endif
+#include "tvk_core.h"
+#include "tvk_control.h"
+/* Only the upper edge varies. Both choices fit the original page table. */
+#define GPU_BASE 0x4000000u
+#define GPU_END 0x5000000u
+#define GPU_MAX_END 0x6000000u
+#define GPU_PT (GPU_BASE+0x21000u)
+#define GPU_USER (GPU_BASE+0x100000u)
+#define GPU_INST (GPU_BASE+0x10000u)
+#define GPU_LIST (GPU_BASE+0x62000u)
+#define GPU_IB (GPU_BASE+0x64000u)
+#define GPU_PUSH (GPU_BASE+0x66000u)
+#define GPU_SEM (GPU_BASE+0x68000u)
+#define GPU_NOTE (GPU_BASE+0x6e000u)
+#define GPU_CTX (GPU_BASE+0x80000u)
+#define GPU_PHYS 0xaf000000u
+#define GPU_SYS 0x10000000u
+#define GPU_FULL_PT 0x100000u
+struct gpu_system {
+ struct gpu_system *next;
+ uint64_t *dma;
+ uint32_t va, size, scatter;
+};
+struct gpu_io {
+ void *ctx;
+ uint32_t (*rd)(void*,uint32_t);
+ void (*wr)(void*,uint32_t,uint32_t);
+ uint32_t (*load)(void*,uint32_t);
+ void (*store)(void*,uint32_t,uint32_t);
+ void (*zero)(void*,uint32_t,uint32_t);
+ uint64_t (*now)(void*); /* ns */
+ void (*delay)(void*,uint32_t); /* us */
+ int (*safe)(void*); /* 0 safe */
+};
+struct gpu {
+ struct gpu_io io;
+ struct gpu_status s;
+ struct tvk_core core;
+ struct tvk_client clients[4];
+ struct tvk_object objects[1024];
+ uint32_t limit; /* exclusive stolen offset, immutable after initialization */
+ uint32_t pages[(GPU_MAX_END-GPU_USER)/4096];
+ /* Direct grants survive allocator resets as permanently excluded pages. */
+ uint8_t exposed[(GPU_MAX_END-GPU_END)/TVK_PAGE_SIZE];
+ uint32_t prefer_direct;
+ struct gpu_system *system;
+ struct gpu_system *(*wire)(void *,uint32_t);
+ void (*unwire)(struct gpu_system *);
+ void (*prepare_submit)(void *,const struct tvk_resolved_buffer *,uint32_t);
+ uint64_t ref,pending,deadline;
+ uint32_t fence,first,shutdown;
+};
+static inline uint32_t rd(struct gpu*g,uint32_t a){return g->io.rd(g->io.ctx,a);}
+static inline void wr(struct gpu*g,uint32_t a,uint32_t v){g->io.wr(g->io.ctx,a,v);}
+static inline uint32_t ld(struct gpu*g,uint32_t a){return g->io.load(g->io.ctx,a);}
+static inline void st(struct gpu*g,uint32_t a,uint32_t v){g->io.store(g->io.ctx,a,v);}
+static inline void zero_mem(struct gpu*g,uint32_t a,uint32_t n){g->io.zero(g->io.ctx,a,n);}
+static inline void delay_us(struct gpu*g,uint32_t n){g->io.delay(g->io.ctx,n);}
+static inline uint64_t now_ns(struct gpu*g){return g->io.now(g->io.ctx);}
+int gpu_init(struct gpu*,const struct gpu_io*,uint32_t level);
+int gpu_init_limit(struct gpu*,const struct gpu_io*,uint32_t level,uint32_t limit);
+void gpu_enable_system(struct gpu *,uint32_t,struct gpu_system *(*)(void *,uint32_t),void (*)(struct gpu_system *));
+int gpu_open(struct gpu*,uint32_t*);
+int gpu_close(struct gpu*,uint32_t);
+int gpu_request(struct gpu*,uint32_t,const void*,size_t,void*,size_t);
+int gpu_shutdown(struct gpu*);
+int gpu_wait(struct gpu*,uint32_t reg,uint32_t mask,uint32_t expected); /* 100ms */
+int gpu_flush(struct gpu*);
+int gpu_preflight(struct gpu*);
+int gpu_sync(struct gpu*);
+int gpu_up(struct gpu*);
+int gpu_down(struct gpu*);
+int gpu_context(struct gpu*);
+int gpu_vm(struct gpu*);
+int gpu_tlb(struct gpu*);
+int gpu_alloc(void*,uint32_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint64_t*,uint64_t*);
+void gpu_release(void*,uint64_t);
+int gpu_channel_create(void*,uint32_t,uint64_t,const struct tvk_engine_object*,uint32_t,uint64_t*);
+int gpu_channel_stop(void*,uint64_t); /* 1 stopped, 0 retain */
+int gpu_submit(void*,uint64_t,uint64_t,const struct tvk_resolved_buffer*,uint32_t,const struct tvk_resolved_push*,uint32_t);
+int gpu_poll(struct gpu*);
+int gpu_drain(struct gpu*);
+int gpu_fault(struct gpu*,uint32_t reason); /* sets lost, returns -1 */
+#ifdef __cplusplus
+}
+#endif
+#endif

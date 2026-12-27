@@ -1,0 +1,210 @@
+/* SPDX-License-Identifier: MIT
+ * Fake the clock and backend to observe the exact point a fence is published.
+ */
+#include <assert.h>
+#include <errno.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include "tvk_platform.h"
+#include "vk_sync.h"
+
+struct vk_device { bool lost; };
+#define vk_device_is_lost_no_report(d) ((d)->lost)
+#define vk_device_set_lost(d, ...) ((d)->lost = true, VK_ERROR_DEVICE_LOST)
+static uint64_t now;
+static uint64_t os_time_get_nano(void) { return now; }
+static void (*signal_host)(void);
+static void os_time_sleep(uint64_t us)
+{
+   now += 1000 * us;
+   if (signal_host)
+      signal_host();
+}
+#include "../tvk_macos_sync.c"
+
+struct tvk_device {
+   struct vk_device vk;
+   tvk_dev_t fd;
+   struct tvk_channel chan;
+   struct tvk_bo ring, code;
+   int code_lock;
+   uint32_t ring_used, bda_count;
+   int bda_lock;
+   bool run_global;
+};
+struct tvk_device_memory { struct tvk_bo bo; };
+struct vk_queue { struct { struct vk_device *device; } base; };
+struct tvk_cmd_buffer { int vk; };
+struct vk_queue_submit {
+   uint32_t wait_count, signal_count, command_buffer_count;
+   struct vk_sync_wait *waits;
+   struct vk_sync_signal *signals;
+   int **command_buffers;
+};
+#define container_of(p,t,f) ((t *)((char *)(p) - offsetof(t,f)))
+#define vk_queue_set_lost(q, ...) vk_device_set_lost((q)->base.device, "")
+#define vk_sync_wait_many tvk_sync_wait_many
+#define vk_sync_signal(d,s,v) tvk_sync_signal(d,s,v)
+#define tvk_tls_aplicar(d) 0
+#define tvk_debug_volcar(d,c) ((void)0)
+#define simple_mtx_lock(m) assert(++*(m) == 1)
+#define simple_mtx_unlock(m) assert(--*(m) == 0)
+#define list_for_each_entry(t,m,l,f) for (t *m = NULL; m; m = NULL)
+#define TVK_DEVICE_BO_COUNT 1
+#define tvk_device_bos(d,b) ((b)[0].bo = &(struct tvk_bo){0})
+#define align(x,n) (((x)+(n)-1)&~((n)-1))
+#define util_next_power_of_two(x) (x)
+
+static struct tvk_sync fence, timeline;
+static void host_signal(void)
+{
+   assert(now == 1000000);
+   timeline.value = 7;
+   signal_host = NULL;
+}
+static unsigned allocated, submitted, waited;
+static bool fail_wait, fail_unmap;
+static struct tvk_device *active;
+static unsigned expected_handle = 1, expected_bytes = 4;
+static int tvk_run_cmd(struct tvk_device *, struct tvk_cmd_buffer *);
+int tvk_bo_new(tvk_dev_t fd, uint64_t size, uint32_t alignment, uint32_t domain,
+               uint32_t mode, uint32_t flags, struct tvk_bo *bo)
+{
+   assert(!fd && alignment && domain && !mode && !flags);
+   *bo = (struct tvk_bo){.handle = ++allocated, .size = size};
+   return 0;
+}
+int tvk_bo_map(tvk_dev_t fd, struct tvk_bo *bo)
+{
+   assert(!fd);
+   bo->map = calloc(1, bo->size);
+   return bo->map ? 0 : -ENOMEM;
+}
+void tvk_bo_unmap(struct tvk_bo *bo)
+{
+   if (fail_unmap && bo == &active->code) return;
+   free(bo->map);
+   bo->map = NULL;
+}
+void tvk_bo_free(tvk_dev_t fd, struct tvk_bo *bo)
+{
+   assert(!fd && allocated);
+   tvk_bo_unmap(bo);
+   allocated--;
+   bo->handle = 0;
+}
+int tvk_channel_submit(struct tvk_channel *chan, const struct tvk_push_entry *push,
+                       uint32_t count, const struct tvk_submit_bo *bos, uint32_t n)
+{
+   assert(!chan->fd && count == 1 && push->bytes == expected_bytes);
+   assert(!active->code.map && !active->code_lock);
+   assert(n && bos[n-1].bo->handle == expected_handle && !bos[n-1].write);
+   assert(waited == submitted && !fence.value && !timeline.value);
+   submitted++;
+   return 0;
+}
+int tvk_bo_wait(tvk_dev_t fd, struct tvk_bo *bo, bool write, bool no_block)
+{
+   assert(!fd && write && !no_block && bo->handle == expected_handle);
+   assert(!fence.value && !timeline.value && ++waited == submitted);
+   return fail_wait ? -EIO : 0;
+}
+#include "queue.inc"
+static int tvk_run_cmd(struct tvk_device *dev, struct tvk_cmd_buffer *cmd)
+{
+   uint32_t word = 42;
+   if (!cmd->vk)
+      return tvk_device_run(dev, &word, sizeof(word), NULL, 0, NULL, 0);
+   /* A GPU-written indirect buffer cannot be copied to the ring. */
+   struct tvk_bo bo = {.handle = 7, .size = 4};
+   struct tvk_cmd_ib ib = {.bo = &bo, .bytes = 4};
+   struct tvk_submit_bo ref = {&bo, true};
+   return tvk_device_run(dev, &word, 0, &ib, 1, &ref, 1);
+}
+
+int main(int argc, char **argv)
+{
+   assert(argc == 2);
+   struct tvk_device dev = {0};
+   active = &dev;
+   struct vk_device *d = &dev.vk;
+   const struct vk_sync_type *t = &tvk_macos_sync_type;
+   timeline.base.flags = VK_SYNC_IS_TIMELINE;
+   assert(t->init(d, &fence.base, 0) == VK_SUCCESS);
+   assert(t->init(d, &timeline.base, 0) == VK_SUCCESS);
+   struct vk_sync_wait waits[] = {{.sync=&fence.base}, {.sync=&timeline.base, .wait_value=7}};
+   if (!strcmp(argv[1], "binary")) {
+      struct tvk_sync temp = {0};
+      assert(t->wait_many(d,1,waits,VK_SYNC_WAIT_PENDING,0) == VK_TIMEOUT);
+      assert(t->signal(d,&fence.base,0) == VK_SUCCESS);
+      assert(t->wait_many(d,1,waits,VK_SYNC_WAIT_PENDING,0) == VK_SUCCESS);
+      assert(t->move(d,&temp.base,&fence.base) == VK_SUCCESS);
+      assert(temp.value && !fence.value);
+      assert(t->reset(d,&temp.base) == VK_SUCCESS && !temp.value);
+   } else if (!strcmp(argv[1], "timeline")) {
+      uint64_t value;
+      assert(t->signal(d,&timeline.base,UINT64_MAX) == VK_SUCCESS);
+      assert(t->signal(d,&timeline.base,7) == VK_SUCCESS);
+      assert(t->get_value(d,&timeline.base,&value) == VK_SUCCESS && value == UINT64_MAX);
+      assert(t->wait_many(d,2,waits,VK_SYNC_WAIT_ANY,0) == VK_SUCCESS);
+      assert(t->wait_many(d,2,waits,VK_SYNC_WAIT_COMPLETE,0) == VK_TIMEOUT);
+      d->lost = true;
+      assert(t->wait_many(d,2,waits,VK_SYNC_WAIT_ANY,0) == VK_ERROR_DEVICE_LOST);
+      assert(t->signal(d,&fence.base,0) == VK_ERROR_DEVICE_LOST && !fence.value);
+   } else if (!strcmp(argv[1], "future")) {
+      signal_host = host_signal;
+      assert(t->wait_many(d,1,waits+1,VK_SYNC_WAIT_PENDING,UINT64_MAX) == VK_SUCCESS);
+      assert(!signal_host && timeline.value == 7);
+   } else if (!strcmp(argv[1], "deadline")) {
+      assert(t->wait_many(d,2,waits,0,11000000000ULL) == VK_TIMEOUT);
+      assert(now == 11000000000ULL && !d->lost);
+   } else {
+      assert(!tvk_ring_new(&dev,TVK_RING_SIZE));
+      if (!strcmp(argv[1], "grow_indices")) {
+         /* A CPU-readable index fragment above the new initial ring size
+          * should still be copied as it was with a 1 MiB ring. */
+         assert(dev.ring.size == 65536);
+         expected_bytes = 65540;
+         expected_handle = 2;
+         struct tvk_bo index = {.handle=11,.size=expected_bytes};
+         assert(!tvk_bo_map(0, &index));
+         memset(index.map, 0xa5, expected_bytes);
+         struct tvk_cmd_ib ib = {.bo=&index,.bytes=expected_bytes};
+         assert(!tvk_device_run(&dev, NULL, 0, &ib, 1, NULL, 0));
+         assert(dev.ring.size >= expected_bytes && !memcmp(index.map,dev.ring.map,expected_bytes));
+         assert(allocated == 1 && submitted == 1 && waited == 1);
+         tvk_bo_unmap(&index);
+      } else if (!strcmp(argv[1], "growth")) {
+         assert(!tvk_ring_new(&dev,2*TVK_RING_SIZE));
+         assert(allocated == 1);
+      } else {
+         dev.code.handle = 101;
+         dev.code.size = 4096;
+         assert(!tvk_bo_map(0, &dev.code));
+         struct tvk_cmd_buffer cmds[] = {{0},{1}};
+         int *buffers[] = {&cmds[0].vk,&cmds[1].vk};
+         struct vk_sync_signal signals[] = {{.sync=&timeline.base,.signal_value=7},{.sync=&fence.base}};
+         struct vk_queue q = {.base.device=d};
+         struct vk_queue_submit work = {.signal_count=2,.signals=signals,
+                                        .command_buffer_count=2,.command_buffers=buffers};
+         fail_wait = !strcmp(argv[1], "failure");
+         fail_unmap = !strcmp(argv[1], "publication");
+         if (fail_unmap) {
+            assert(tvk_queue_submit(&q,&work) == VK_ERROR_DEVICE_LOST);
+            assert(!submitted && !waited && !fence.value && !timeline.value);
+            assert(dev.code.map && !dev.code_lock && d->lost);
+            fail_unmap = false;
+            tvk_bo_unmap(&dev.code);
+         } else if (fail_wait) {
+            assert(tvk_queue_submit(&q,&work) == VK_ERROR_DEVICE_LOST);
+            assert(submitted == 1 && waited == 1 && !fence.value && !timeline.value && d->lost);
+         } else {
+            assert(tvk_queue_submit(&q,&work) == VK_SUCCESS);
+            assert(submitted == 2 && waited == 2 && fence.value && timeline.value == 7);
+         }
+      }
+      tvk_bo_free(0,&dev.ring);
+   }
+   return 0;
+}

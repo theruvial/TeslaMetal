@@ -1,0 +1,114 @@
+// Adapted from TVKSteps/run.h. See NOTICE for nouveau MIT attribution.
+// Private helper namespace to avoid collisions with IOKit.
+namespace scanout {
+enum : uint32_t { Physical = GPU_PHYS, Arena = GPU_BASE, Stolen = 0x10000000,
+       OK = 0, Display = 1, Overlap, UnknownBase };
+#define RD(a) rd(d,a)
+#define MEM(a) ld(d,a)
+static inline int boundsOK(gpu *d) {
+    // rammcp77.c:64-65, narrow to the two measurements on this machine.
+    return ((uint64_t)RD(0x100e10) << 12) == Physical && ((uint64_t)RD(0x100e14) << 12) == Stolen;
+}
+static inline unsigned surface(uint32_t size, uint32_t storage, uint32_t offset, uint64_t base,
+                               uint64_t limit, uint32_t arenaEnd) {
+    // cl827d.h:40-56. NV50 GOBs are 64 bytes by four rows.
+    uint64_t pitch = (storage >> 8) & 1023, height = (size >> 16) & 32767;
+    if (!pitch || !height || !(size & 32767) || (size & 0x80008000u) || (storage & ~0x13ff0fu) ||
+        (storage & 15) > 5)
+        return Display;
+    if (storage & 0x100000)
+        pitch *= 256;
+    else {
+        unsigned rows = 4u << (storage & 15);
+        pitch *= 64;
+        height = (height + rows - 1) & ~(uint64_t)(rows - 1);
+    }
+    if (pitch < 4 * (size & 32767))
+        return Display;
+    uint64_t start = base + ((uint64_t)offset << 8), end = start + pitch * height;
+    if (end > Stolen || end - 1 > limit)
+        return Display;
+    return start < arenaEnd && end > Arena ? Overlap : OK;
+}
+static inline unsigned display(gpu *d, bool observed) {
+    // Support only the captured core plane. Reject extra heads, formats and secondary users.
+    uint32_t instance = RD(0x610010);
+    if (instance != 1 && instance != 9)
+        return Display;
+    // Refuse a queued flip even when the currently armed surface is safe.
+    static const uint32_t armed[] = {0x610a88, 0x610a94, 0x610b1c, 0x610b24, 0x610acc, 0x610a3c,
+                                     0x610a28, 0x610c54, 0x610910, 0x610a0c, 0x61095c, 0x610c6c,
+                                     0x610c60, 0x610a5c, 0x610870, 0x610804, 0x610810, 0x61081c};
+    for (unsigned h = 0; h <= 0x540; h += 0x540) {
+        for (unsigned j = 0; j < sizeof armed / sizeof armed[0]; j++) {
+            uint32_t a = armed[j] + h;
+            uint32_t pending = RD(a - 4);
+            if (pending != RD(a))
+                return Display;
+        }
+        if ((RD(0x610a28 + h) & 0x80000000u) || RD(0x610910 + h) || RD(0x610a0c + h) ||
+            RD(0x61095c + h) || RD(0x610c6c + h) || RD(0x610c60 + h) || RD(0x610c54 + h) ||
+            (RD(0x610a5c + h) & 0x80000000u) || RD(0x610870 + h) || RD(0x610804 + h) ||
+            RD(0x610810 + h) || RD(0x61081c + h))
+            return Display;
+    }
+    if (RD(0x61105c) || RD(0x610f7c) || RD(0x610a3c) != 0x636f7265 || RD(0x610acc) != 0xcf00)
+        return Display;
+    uint32_t size = RD(0x610b1c), storage = RD(0x610b24), first = RD(0x610a88), second = RD(0x610a94);
+    // Allow only the Monterey scanout measured on this exact machine.
+    if (size != 0x03200500 || storage != 0x8003 || first != 0x100 || second)
+        return Display;
+    unsigned known = 0, unknown = 0;
+    // engine/disp/nv50.c:628, core/ramht.c:81-94, engine/dma/usernv50.c:44-57.
+    // Scan every aligned entry, including collisions. Never accept the first plausible hit alone.
+    for (uint32_t i = 0; i < 65536; i += 8) {
+        if (MEM(i) != 0x636f7265)
+            continue;
+        uint32_t ctx = MEM(i + 4), obj = (ctx >> 10) & 0x3ffff;
+        if (!obj || obj > 65536 - 24 || (obj & 15)) {
+            unknown++;
+            continue;
+        }
+        uint32_t tag = MEM(obj), hi = MEM(obj + 12);
+        uint64_t base = MEM(obj + 8) | ((uint64_t)(hi & 255) << 32);
+        uint64_t limit = MEM(obj + 4) | ((uint64_t)(hi >> 24) << 32);
+        if (base != 0) {
+            unknown++;
+            continue;
+        }
+        unsigned e = surface(size, storage, first, base, Stolen - 1, d->limit);
+        if (!e)
+            e = surface(size, storage, second, base, Stolen - 1, d->limit);
+        if (e)
+            return e;
+        if ((ctx & 0xf00003ff) || (tag & 0x3ffff) != 0x10002 || (hi & 0xffff00) || MEM(obj + 16) ||
+            limit >= Stolen || limit < base) {
+            unknown++;
+            continue;
+        }
+        e = surface(size, storage, first, base, limit, d->limit);
+        if (!e)
+            e = surface(size, storage, second, base, limit, d->limit);
+        if (e)
+            return e;
+        known++;
+    }
+    if (known == 1 && !unknown)
+        return OK;
+    if (known || unknown || !observed)
+        return UnknownBase;
+    // Explicit uncertainty accepts an unresolved translation only. Keep the relative exclusion.
+    unsigned e = surface(size, storage, first, 0, Stolen - 1, d->limit);
+    return e ? e : surface(size, storage, second, 0, Stolen - 1, d->limit);
+}
+static inline uint64_t sample(gpu *d) {
+    // Stream the entire arena without retaining a framebuffer copy.
+    uint64_t hash = 14695981039346656037ull;
+    for (unsigned a = Arena; a < d->limit; a += 4)
+        hash = (hash ^ MEM(a)) * 1099511628211ull;
+    return hash;
+}
+
+#undef RD
+#undef MEM
+} // namespace scanout
