@@ -8,6 +8,7 @@
 static PFN_vkCmdBlitImage present_blit;
 static PFN_vkCmdCopyBufferToImage present_upload;
 static int present_quad;
+static const char *present_name="copy"; /* what the last present_choose picked */
 
 static void present_load(void)
 {
@@ -37,8 +38,11 @@ static void present_quad_blit(VkCommandBuffer cmd,VkImage from,VkImage to,uint32
             .dstSubresource=sub,.dstOffsets={{0,0,0},{(int32_t)w,(int32_t)h,1}}},VK_FILTER_NEAREST);
 }
 
-/* NULL on success, otherwise why the quad path must not be used. */
-static const char *present_probe_size(uint32_t w,uint32_t h,unsigned rounds)
+/* NULL on success, otherwise why the path must not be used. `direct` draws into
+ * memory this program allocated and the driver imported (TVK_PRESENT=direct),
+ * with a guard page either side. It is ordinary memory, not an IOSurface: the
+ * surface itself is covered by tvk-raw --import and by looking at the window. */
+static const char *present_probe_size(uint32_t w,uint32_t h,unsigned rounds,int direct)
 {
     static char why[200];
     const char *bad=NULL;
@@ -46,6 +50,8 @@ static const char *present_probe_size(uint32_t w,uint32_t h,unsigned rounds)
     VkBuffer staging=VK_NULL_HANDLE;
     VkDeviceMemory srcMem=VK_NULL_HANDLE,dstMem=VK_NULL_HANDLE,stagingMem=VK_NULL_HANDLE;
     VkFence fence=VK_NULL_HANDLE;
+    uint8_t *region=NULL,*area=NULL;
+    size_t want=0;
 #define PROBE_FAIL(reason) do { bad=reason; goto out; } while (0)
 #define PROBE(call) do { if ((call)!=VK_SUCCESS) PROBE_FAIL("a probe call failed: " #call); } while (0)
     PFN_vkGetPhysicalDeviceFormatProperties formats=(PFN_vkGetPhysicalDeviceFormatProperties)
@@ -80,7 +86,20 @@ static const char *present_probe_size(uint32_t w,uint32_t h,unsigned rounds)
     if (type==memory.memoryTypeCount)
         PROBE_FAIL("no cached system memory for the picture (kext without system DMA)");
     size_t bytes=req.size;
-    dstMem=allocate(req,ram);
+    if (direct) {
+        want=(req.size+4095)&~(size_t)4095;
+        region=malloc(want+3*4096);
+        if (!region) PROBE_FAIL("out of memory");
+        uint8_t *guard=(uint8_t *)(((uintptr_t)region+4095)&~(uintptr_t)4095);
+        memset(guard,PROBE_UNTOUCHED,want+2*4096);
+        area=guard+4096;
+        PROBE(vkAllocateMemory(dev,&(VkMemoryAllocateInfo){.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext=&(VkImportMemoryHostPointerInfoEXT){
+                .sType=VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+                .handleType=VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                .pHostPointer=area},
+            .allocationSize=want,.memoryTypeIndex=type},NULL,&dstMem));
+    } else dstMem=allocate(req,ram);
     PROBE(vkBindImageMemory(dev,dst,dstMem,0));
     VkSubresourceLayout row;
     layout(dev,dst,&(VkImageSubresource){VK_IMAGE_ASPECT_COLOR_BIT,0,0},&row);
@@ -93,7 +112,8 @@ static const char *present_probe_size(uint32_t w,uint32_t h,unsigned rounds)
     PROBE(vkBindBufferMemory(dev,staging,stagingMem,0));
     uint8_t *in,*out;
     PROBE(vkMapMemory(dev,stagingMem,0,VK_WHOLE_SIZE,0,(void **)&in));
-    PROBE(vkMapMemory(dev,dstMem,0,VK_WHOLE_SIZE,0,(void **)&out));
+    if (direct) out=area;
+    else PROBE(vkMapMemory(dev,dstMem,0,VK_WHOLE_SIZE,0,(void **)&out));
     PROBE(vkCreateFence(dev,&(VkFenceCreateInfo){.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO},NULL,&fence));
     PFN_vkResetFences reset=(PFN_vkResetFences)vkGetDeviceProcAddr(dev,"vkResetFences");
     if (!reset) PROBE_FAIL("a probe function is missing");
@@ -115,10 +135,13 @@ static const char *present_probe_size(uint32_t w,uint32_t h,unsigned rounds)
         PROBE(vkQueueSubmit(queue,1,&(VkSubmitInfo){.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,
             .commandBufferCount=1,.pCommandBuffers=&cmd},fence));
         if (vkWaitForFences(dev,1,&fence,VK_TRUE,5000000000ull)!=VK_SUCCESS)
-            return "the GPU did not finish the probe"; /* leak: it may still write */
+            return "the GPU did not finish the probe"; /* leak: it may still write, so no free */
         PROBE(reset(dev,1,&fence));
         vkFreeCommandBuffers(dev,pool,1,&cmd);
         if (!probe_matches(out,bytes,row.rowPitch,w,h,round,why,sizeof why)) PROBE_FAIL(why);
+        if (direct) for (size_t i=0;i<4096;i++)
+            if (area[-4096+(ptrdiff_t)i]!=PROBE_UNTOUCHED || area[want+i]!=PROBE_UNTOUCHED)
+                PROBE_FAIL("a guard page round the imported memory changed");
     }
 out:
     vkDestroyFence(dev,fence,NULL);
@@ -127,7 +150,8 @@ out:
     vkDestroyImage(dev,dst,NULL);
     vkFreeMemory(dev,stagingMem,NULL);
     vkFreeMemory(dev,srcMem,NULL);
-    vkFreeMemory(dev,dstMem,NULL);
+    vkFreeMemory(dev,dstMem,NULL); /* releases an import before the memory goes */
+    free(region);
     return bad;
 #undef PROBE
 #undef PROBE_FAIL
@@ -139,12 +163,27 @@ static void present_choose(void)
 {
     present_load();
     const char *wanted=getenv("TVK_PRESENT");
-    if (!wanted || strcmp(wanted,"quad")) return;
-    const char *bad=present_probe_size(331,197,4);
-    if (!bad) bad=present_probe_size(1280,800,2);
+    const int direct=wanted && !strcmp(wanted,"direct");
+    if (!direct && (!wanted || strcmp(wanted,"quad"))) return;
+    unsetenv("TVK_DIRECT_PROBED");
+    const char *bad=present_probe_size(331,197,4,0);
+    if (!bad) bad=present_probe_size(1280,800,2,0);
+    const char *refused=NULL;
+    if (!bad && direct) {
+        refused=present_probe_size(331,197,4,1);
+        if (!refused) refused=present_probe_size(1280,800,2,1);
+    }
     PFN_vkDeviceWaitIdle idle=(PFN_vkDeviceWaitIdle)vkGetDeviceProcAddr(dev,"vkDeviceWaitIdle");
     REQUIRE(idle && idle(dev)==VK_SUCCESS,"GPU lost in the present probe; rerun with TVK_PRESENT=copy");
     present_quad=!bad;
-    printf("{\"present\":\"%s\",\"probe\":\"%s\"}\n",present_quad?"quad":"copy",bad?bad:"passed");
+    present_name=bad?"copy":"quad";
+    if (direct && !bad && !refused) {
+        REQUIRE(!setenv("TVK_DIRECT_PROBED","1",1),"environment");
+        present_name="direct";
+    } else if (direct && !bad) {
+        /* The quad path passed by itself: fall back to it. */
+        REQUIRE(!setenv("TVK_PRESENT","quad",1),"environment");
+    }
+    printf("{\"present\":\"%s\",\"probe\":\"%s\"}\n",present_name,bad?bad:refused?refused:"passed");
     fflush(stdout);
 }

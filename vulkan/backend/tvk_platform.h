@@ -1,5 +1,5 @@
 /*
- * Interface between the «tesla» driver and the kernel that owns the GeForce (2026-12-24, PLAN.md milestone 2).
+ * Interface between the «tesla» driver and the kernel that owns the GeForce (2026-12-24).
  * The driver is being ported to macOS, where nouveau does not exist: everything the callers ask of the kernel
  * goes through these calls, so a backend can be swapped without touching them.
  *   tvk_drm.c             Linux, nouveau classic interface (GEM_NEW / GEM_PUSHBUF)
@@ -71,6 +71,9 @@ int tvk_bo_map_read(tvk_dev_t fd, struct tvk_bo *bo);
 /* dma-buf: es de Linux; otro sistema tiene que fallar aquí hasta tener su forma de compartir */
 int tvk_bo_export(tvk_dev_t fd, struct tvk_bo *bo, int *dmabuf);
 int tvk_bo_import(tvk_dev_t fd, int dmabuf, struct tvk_bo *bo);
+/* macOS only (TVKGPU 1.3.0 with tvkimport=1): wire page aligned memory of this program so the chip can
+ * write it. -EACCES where the kernel does not offer it. tvk_bo_free releases it; there is no map. */
+int tvk_bo_import_memory(tvk_dev_t fd, const void *address, uint64_t size, struct tvk_bo *bo);
 void tvk_bo_unmap(struct tvk_bo *bo);
 void tvk_bo_free(tvk_dev_t fd, struct tvk_bo *bo);
 /* Espera a que la GPU termine con el BO (para leer o escribir desde la CPU) */

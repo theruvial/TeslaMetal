@@ -12,6 +12,7 @@ int gpu_alloc(void*,uint32_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint64
     *c=*v=GPU_USER;return 0;
 }
 void gpu_release(void*,uint64_t){++releases;}
+int gpu_import(void*,uint32_t,uint64_t,uint64_t,uint64_t*,uint64_t*){return -1;}
 int gpu_channel_create(void*,uint32_t,uint64_t ref,const tvk_engine_object*,uint32_t,uint64_t *cookie){
     *cookie=device->ref=ref; return 0;
 }
@@ -65,6 +66,11 @@ extern "C" __declspec(dllexport) int check(){
     regs[0x610a84/4]=1;
     CHECK(!call() && out[0]==TVK_E_DEVICE && !up);
     regs[0x610a84/4]=0x100;
+    // An unmeasured block height stays refused. The one seen after a start with the lid
+    // closed (0x8000) covers the same memory as 0x8003, so it may start the chip.
+    regs[0x610b24/4]=regs[0x610b20/4]=0x8001;
+    CHECK(!call() && out[0]==TVK_E_DEVICE && !up);
+    regs[0x610b24/4]=regs[0x610b20/4]=0x8000;
     CHECK(!call() && !out[0] && up==1 && bo.handle);
     tvk_map_req map={HEADER(BUFFER_MAP,tvk_map_req),bo.handle,3};
     tvk_map_reply grant={};
@@ -197,6 +203,59 @@ extern "C" __declspec(dllexport) int check(){
     s->stop(&pci);s->release();
     CHECK(!opens && !tasks && !allocated);
     mbArg=consoleArg=directArg=0;
+    // tvkdesktop=1 lets uid 88 (WindowServer) open type 0 clients only,
+    // with no console right and no type 1. The parser mock separates
+    // tvkdesktop from tvkdirect by k[4]; each arg alone must not enable
+    // the other's path.
+    desktopArg=1; mbArg=32; consoleOK=0; sysArg=importArg=1;
+    s=new TVKGPU;
+    CHECK(s->start(&pci));
+    uid=88;
+    IOUserClient *ws=nullptr;
+    CHECK(!s->newUserClient(task,nullptr,0,&ws));
+    a={};
+    CHECK(ws->externalMethod(0,&a,nullptr,nullptr,nullptr)==kIOReturnBadArgument);
+    CHECK(s->newUserClient(task,nullptr,1,&c)==kIOReturnNotPrivileged);
+    // An import from WindowServer is refused before the chip is started.
+    tvk_import_req take={HEADER(IMPORT,tvk_import_req),0x100000,4096};
+    tvk_buffer_reply taken={};
+    uint64_t code[1]={};
+    auto started=up;
+    a={};a.scalarOutput=code;a.scalarOutputCount=1;
+    a.structureInput=&take;a.structureInputSize=sizeof(take);
+    a.structureOutput=&taken;a.structureOutputSize=sizeof(taken);
+    CHECK(!ws->externalMethod(0,&a,nullptr,nullptr,nullptr) && code[0]==TVK_E_PERM && up==started);
+    CHECK(!ws->clientClose());
+    ws->release();
+    uid=0;
+    CHECK(s->newUserClient(task,nullptr,1,&c)==kIOReturnNotPrivileged);
+    s->stop(&pci);s->release();
+    CHECK(!opens && !tasks && !allocated);
+    desktopArg=sysArg=importArg=0; directArg=1;
+    s=new TVKGPU;
+    CHECK(s->start(&pci));
+    uid=88;
+    CHECK(s->newUserClient(task,nullptr,0,&c)==kIOReturnNotPrivileged);
+    uid=0;
+    CHECK(!s->newUserClient(task,nullptr,1,&c));
+    CHECK(!c->clientClose());
+    c->release();
+    s->stop(&pci);s->release();
+    CHECK(!opens && !tasks && !allocated);
+    // tvkconsole=1 alone must not admit WindowServer either, only people.
+    desktopArg=directArg=0; consoleArg=consoleOK=1;
+    s=new TVKGPU;
+    CHECK(s->start(&pci));
+    uid=88;
+    CHECK(s->newUserClient(task,nullptr,0,&c)==kIOReturnNotPrivileged);
+    uid=501;
+    CHECK(!s->newUserClient(task,nullptr,0,&c));
+    CHECK(!c->clientClose());
+    c->release();
+    uid=0;
+    s->stop(&pci);s->release();
+    CHECK(!opens && !tasks && !allocated);
+    desktopArg=directArg=mbArg=consoleArg=consoleOK=0;
     // Apple's display code may hold the exclusive claim. Start without it, never close it.
     denyOpen=1;
     s=new TVKGPU;

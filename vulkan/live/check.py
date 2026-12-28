@@ -162,6 +162,7 @@ int main(int argc,char **argv) {
 #include <stdio.h>
 static unsigned long long resident(void) { return 123; }
 static int present_quad;
+static const char *present_name="copy";
 """ + app[app.index('static struct {'):app.index('static unsigned long long resident')] +
         app[app.index('static void report('):app.index('static void fail(',app.index('static void report('))] +
         """
@@ -169,6 +170,10 @@ int main(void) {
     double start=0,a=.125,b=.375,c=.875,endTime=1.875;
     uint64_t ns[5];
 """ + layer[layer.index('ns[0] = (b-a)'):layer.index('return VK_SUCCESS;',layer.index('ns[0] = (b-a)'))] +
+        # Pace and commit are timed where the surface is handed over.
+        """
+    double ready=b, *ended=&endTime;
+""" + layer[layer.index('ns[3] = (c-ready)'):layer.index('return VK_SUCCESS;',layer.index('ns[3] = (c-ready)'))] +
         """
     double e=2, d=0;
     stats.fps_limit=60; stats.resizes=4; stats.throttle=.25;

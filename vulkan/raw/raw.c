@@ -45,6 +45,50 @@ static int connect_gpu(struct test *t)
 }
 
 #ifndef TVK_FAKE_IOKIT
+#include "clocks.h"
+#include <IOSurface/IOSurface.h>
+
+int raw_clocks(void)
+{
+    struct test t={0};
+    struct gpu_status_clocks s={0};
+    struct tvk_hdr h={TVK_MAGIC,TVK_ABI_VERSION,TVK_OP_STATUS,sizeof(h),0};
+    uint64_t rc=UINT64_MAX;
+    int err=connect_gpu(&t);
+    if (!err) {
+        err=tvk_io_call(t.dev,&h,&s,sizeof(s),&rc);
+        tvk_platform_close(t.dev);
+    }
+    if (err || rc || !valid_clocks(&s)) {
+        fprintf(stderr,"Clock STATUS requires TVKGPU 1.3.0 or later and a valid NVAF sample (io %d, status %llu)\n",
+                err,(unsigned long long)rc);
+        return 1;
+    }
+
+    /* NVAF strap choices per nvkm/engine/device/base.c. The strap is outside
+     * the requested register list. Report alternatives instead of guessing. */
+    const uint32_t crystals[]={13500,14318,27000,25000};
+    const char *domains[]={"core_khz","shader_khz","memory_khz"};
+    printf("{");
+    for (unsigned d=0;d<3;d++) {
+        uint32_t rates[4];
+        for (unsigned i=0;i<4;i++) rates[i]=clock_khz(&s,d,crystals[i]);
+        printf("\"%s\":",domains[d]);
+        if (rates[0]==rates[1] && rates[0]==rates[2] && rates[0]==rates[3]) {
+            printf("%u,",rates[0]);
+        } else {
+            printf("null,\"%s_by_crystal_khz\":{",domains[d]);
+            for (unsigned i=0;i<4;i++) printf("%s\"%u\":%u",i?",":"",crystals[i],rates[i]);
+            printf("},");
+        }
+    }
+    printf("\"registers\":{");
+    for (unsigned i=0;i<17;i++)
+        printf("%s\"0x%04x\":\"0x%08x\"",i?",":"",s.reg[i],s.value[i]);
+    printf("}}\n");
+    return 0;
+}
+
 static void print_transfer(const struct gpu_transfers *v)
 {
     printf("{\"scanned_bytes\":%llu,\"upload_bytes\":%llu,\"upload_ns\":%llu,"
@@ -469,6 +513,146 @@ int raw_system(const char *dir, int required)
     if (required) return rc ? rc : -ENODEV;
     return rc == -EINVAL || rc == -ENOTSUP ? 0 : rc;
 }
+
+#ifndef TVK_FAKE_IOKIT
+/* The import path by itself, before any Vulkan use (1.3.0, tvkimport=1): wire
+ * ordinary program memory, let the copy engine write it, read it back with the
+ * CPU, look at the pages either side, release, and do the same range again.
+ * 1000 pages is one 1280x800 picture. */
+#define IMPORT_PAGES 1000u
+
+/* A surface of 1024x1000 is exactly IMPORT_PAGES. */
+static IOSurfaceRef import_surface(void)
+{
+    const void *keys[] = { kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement,
+                           kIOSurfaceBytesPerRow, kIOSurfaceAllocSize, kIOSurfacePixelFormat };
+    const int sizes[] = { 1024, IMPORT_PAGES, 4, 4096, IMPORT_PAGES * 4096, 'BGRA' };
+    CFNumberRef values[6];
+    for (unsigned i = 0; i < 6; ++i) values[i] = CFNumberCreate(NULL, kCFNumberSInt32Type, &sizes[i]);
+    CFDictionaryRef props = CFDictionaryCreate(NULL, keys, (const void **)values, 6,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    IOSurfaceRef surface = props ? IOSurfaceCreate(props) : NULL;
+    if (props) CFRelease(props);
+    for (unsigned i = 0; i < 6; ++i) if (values[i]) CFRelease(values[i]);
+    return surface;
+}
+
+static int import_submit(struct test *t, struct tvk_channel *ch, struct tvk_bo *push, struct tvk_bo *src,
+                         struct tvk_bo *dst)
+{
+    const uint32_t commands[] = {
+        tvk_pkhdr(4, 0, 1), 0xbeef5039,
+        tvk_pkhdr(4, 0x180, 3), 2, 1, 1,
+        tvk_pkhdr(4, 0x200, 1), 1,
+        tvk_pkhdr(4, 0x21c, 1), 1,
+        tvk_pkhdr(4, 0x238, 2), 0, 0,
+        tvk_pkhdr(4, 0x30c, 8), (uint32_t)src->offset, (uint32_t)dst->offset,
+        4096, 4096, 4096, IMPORT_PAGES, 0x101, 0,
+        tvk_pkhdr(4, 0x100, 1), 0,
+    };
+    TRY(tvk_bo_wait(t->dev, push, true, false));
+    memcpy(push->map, commands, sizeof(commands));
+    struct tvk_submit_bo refs[] = { {src, false}, {dst, true} };
+    TRY(send_batch(t, ch, push, sizeof(commands), refs, 2, NULL));
+    return tvk_bo_wait(t->dev, dst, false, false);
+}
+
+/* The chip writes the surface and the CPU reads it under the surface lock. There are no
+ * guard pages round a surface, so its first and last words are the check on the range. */
+static int import_into_surface(struct test *t, struct tvk_channel *ch, struct tvk_bo *push,
+                               struct tvk_bo *src, IOSurfaceRef surface)
+{
+    const unsigned words = IMPORT_PAGES * 1024u;
+    uint32_t *data = IOSurfaceGetBaseAddress(surface);
+    CHECK(data && !((uintptr_t)data & 4095) && IOSurfaceGetAllocSize(surface) >= (size_t)words * 4);
+    CHECK(!IOSurfaceLock(surface, 0, NULL));
+    for (unsigned i = 0; i < words; ++i) {
+        data[i] = ~canary(3, i);
+        ((volatile uint32_t *)src->map)[i] = canary(3, i);
+    }
+    CHECK(!IOSurfaceUnlock(surface, 0, NULL));
+    struct tvk_bo dst;
+    TRY(tvk_bo_import_memory(t->dev, data, (uint64_t)words * 4, &dst));
+    CHECK(dst.size == (uint64_t)words * 4 && dst.offset && dst.offset <= UINT32_MAX - words * 4);
+    TRY(import_submit(t, ch, push, src, &dst));
+    CHECK(!IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL));
+    int rc = 0;
+    for (unsigned i = 0; !rc && i < words; ++i) rc = match(t, data[i], canary(3, i));
+    CHECK(!IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL));
+    if (rc) return rc;
+    TRY(close_bo(t, &dst));
+    return 0;
+}
+
+static int import_copy(struct test *t, struct tvk_channel *ch, struct tvk_bo *push, struct tvk_bo *src,
+                       uint32_t *guarded_memory, unsigned round)
+{
+    const unsigned words = IMPORT_PAGES * 1024u;
+    uint32_t *data = guarded_memory + 1024, *after = data + words;
+    for (unsigned i = 0; i < 1024; ++i) guarded_memory[i] = after[i] = canary(round, i);
+    for (unsigned i = 0; i < words; ++i) {
+        data[i] = ~canary(round + 2, i);
+        ((volatile uint32_t *)src->map)[i] = canary(round + 2, i);
+    }
+    struct tvk_bo dst;
+    TRY(tvk_bo_import_memory(t->dev, data, (uint64_t)words * 4, &dst));
+    CHECK(dst.domain == TVK_DOMAIN_SYSTEM && dst.size == (uint64_t)words * 4 &&
+          dst.offset && dst.offset <= UINT32_MAX - words * 4);
+    TRY(import_submit(t, ch, push, src, &dst));
+    for (unsigned i = 0; i < words; ++i) TRY(match(t, data[i], canary(round + 2, i)));
+    for (unsigned i = 0; i < 1024; ++i) {
+        TRY(match(t, guarded_memory[i], canary(round, i)));
+        TRY(match(t, after[i], canary(round, i)));
+    }
+    TRY(close_bo(t, &dst));
+    return 0;
+}
+
+static int import_test(struct test *t, uint32_t *guarded_memory, IOSurfaceRef surface)
+{
+    struct tvk_bo push, src;
+    struct tvk_channel ch;
+    TRY(connect_gpu(t));
+    TRY(idle(t));
+    CHECK(t->status.level == 3);
+    t->stage = 1;
+    TRY(alloc_bo(t, &push, 1, 4096));
+    TRY(tvk_bo_new(t->dev, IMPORT_PAGES * 4096ull, 4096, TVK_DOMAIN_GART, 0, 0, &src));
+    TRY(tvk_bo_map(t->dev, &src));
+    TRY(tvk_channel_new(t->dev, &ch));
+    TRY(tvk_channel_object_new(&ch, 0xbeef5039, TVK_CLASS_M2MF));
+    for (t->stage = 2; t->stage <= 3; ++t->stage)
+        TRY(import_copy(t, &ch, &push, &src, guarded_memory, t->stage - 1));
+    /* Stages 4 and 5: the memory this is for, imported twice like the other. */
+    for (t->stage = 4; t->stage <= 5; ++t->stage)
+        TRY(import_into_surface(t, &ch, &push, &src, surface));
+    t->stage = 5;
+    tvk_channel_free(&ch);
+    CHECK(!ch.id);
+    TRY(close_bo(t, &src));
+    return close_bo(t, &push);
+}
+
+int raw_import(void)
+{
+    struct test t = {0};
+    /* One guard page before the range and one after it. */
+    unsigned char *memory = malloc((IMPORT_PAGES + 3) * 4096ull);
+    IOSurfaceRef surface = import_surface();
+    if (!memory || !surface) return 1;
+    uint32_t *guarded_memory = (uint32_t *)(((uintptr_t)memory + 4095) & ~(uintptr_t)4095);
+    int rc = import_test(&t, guarded_memory, surface);
+    if (t.dev) tvk_platform_close(t.dev);
+    free(memory);
+    CFRelease(surface);
+    printf("{\"test\":\"import\",\"pass\":%s,\"rc\":%d,\"line\":%u,\"stage\":%u,\"checked\":%u,"
+           "\"expected\":%u,\"got\":%u,\"pages\":%u}\n", rc ? "false" : "true", rc, t.line, t.stage,
+           t.checked, t.expected, t.got, IMPORT_PAGES);
+    if (rc == -EACCES)
+        fprintf(stderr, "Import is not offered: needs TVKGPU 1.3.0 or later started with tvksys and tvkimport=1\n");
+    return rc != 0;
+}
+#endif
 
 int raw_run(unsigned first, unsigned last, const char *output_dir, raw_kill_fn kill_client)
 {

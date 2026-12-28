@@ -3,7 +3,7 @@
 // Why a separate core: these rules are what stops one program reading another's memory or the GPU
 // writing into freed pages, so they must be testable on Windows without the Mac (2026-12-24).
 //
-// THE CALLER MUST GUARANTEE (details in README.md):
+// THE CALLER MUST GUARANTEE:
 //  1. One sleeping lock held around every function here. Back-end callbacks run under it and must
 //     not call back into the core. No call from interrupt context.
 //  2. `in` is a kernel-owned copy of the request that user space cannot change, 8-byte aligned,
@@ -41,6 +41,9 @@ struct tvk_ops {
     // valid during the call.
     int (*submit)(void *ctx, uint64_t cookie, uint64_t sequence, const struct tvk_resolved_buffer *buffers,
                   uint32_t buffer_count, const struct tvk_resolved_push *pushes, uint32_t push_count);
+    // Optional, may be null: wire the caller's own pages and map them. Released by `release`.
+    int (*import)(void *ctx, uint32_t client, uint64_t address, uint64_t size, uint64_t *cookie,
+                  uint64_t *gpu_va);
 };
 
 struct tvk_config {

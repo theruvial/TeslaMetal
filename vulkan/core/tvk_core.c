@@ -184,6 +184,63 @@ static void describe(const struct tvk_object *o, uint32_t handle, struct tvk_buf
     r->flags = o->flags;
 }
 
+// A free handle slot and object for one more buffer.
+static int room(const struct tvk_core *core, const struct tvk_client *c, uint32_t *slot, uint32_t *index) {
+    const struct tvk_config *k = &core->config;
+    uint32_t s = 0, i = 0;
+    while (s < TVK_CLIENT_BUFFERS && (c->handles[s].object || c->handles[s].generation >= k->max_generation)) s++;
+    while (i < core->object_count && core->objects[i].used) i++;
+    *slot = s;
+    *index = i;
+    return s != TVK_CLIENT_BUFFERS && i != core->object_count;
+}
+
+// Check what the back end answered and only then hand out a handle.
+static int publish(struct tvk_core *core, struct tvk_client *c, uint32_t slot, uint32_t index, uint64_t size,
+                   uint32_t align, uint32_t domain, uint32_t kind, uint32_t flags, uint64_t cookie,
+                   uint64_t va, struct tvk_buffer_reply *r) {
+    if (!va || (va & (align - 1)) || va >= (1ull << 40) || size > (1ull << 40) - va) { // 40-bit GPU addresses
+        core->ops->release(core->ctx, cookie);
+        return TVK_E_DEVICE;
+    }
+    struct tvk_object *o = &core->objects[index];
+    o->used = o->open = 1;
+    o->generation++;
+    o->client = client_index(core, c);
+    o->size = size;
+    o->gpu_va = va;
+    o->cookie = cookie;
+    o->domain = domain;
+    o->kind = kind;
+    o->flags = flags;
+    c->handles[slot].generation++;
+    c->handles[slot].object = index + 1;
+    c->open_buffers++;
+    if (flags & TVK_BUF_SYSTEM) c->system_used += size;
+    else if (domain == TVK_DOMAIN_VRAM) c->vram_used += size;
+    else c->gart_used += size;
+    describe(o, pack(c->handles[slot].generation, slot, kHandleShift), r);
+    return TVK_OK;
+}
+
+// The address is only ever read as a place in the calling program; the back end wires what is there.
+static int buffer_import(struct tvk_core *core, struct tvk_client *c, uint32_t client,
+                         const struct tvk_import_req *q, struct tvk_buffer_reply *r) {
+    if (!core->ops->import || !core->system_limit) return TVK_E_PERM;
+    const uint64_t page = TVK_PAGE_SIZE - 1, top = 1ull << 47; // user space ends below this
+    if (!q->address || !q->size || (q->address & page) || (q->size & page) ||
+        q->address >= top || q->size > top - q->address) return TVK_E_INVALID;
+    if (q->size > TVK_IMPORT_MAX_BYTES || q->size > core->system_limit ||
+        c->system_used > core->system_limit - q->size || c->open_buffers >= core->config.max_buffers)
+        return TVK_E_QUOTA;
+    uint32_t slot, index;
+    if (!room(core, c, &slot, &index)) return TVK_E_QUOTA;
+    uint64_t cookie = 0, va = 0;
+    if (core->ops->import(core->ctx, client, q->address, q->size, &cookie, &va)) return TVK_E_NOMEM;
+    return publish(core, c, slot, index, q->size, TVK_PAGE_SIZE, TVK_DOMAIN_GART, 0,
+                   TVK_BUF_SYSTEM | TVK_BUF_IMPORT, cookie, va, r);
+}
+
 static int buffer_create(struct tvk_core *core, struct tvk_client *c, uint32_t client,
                          const struct tvk_buffer_create_req *q, struct tvk_buffer_reply *r) {
     const struct tvk_config *k = &core->config;
@@ -205,38 +262,13 @@ static int buffer_create(struct tvk_core *core, struct tvk_client *c, uint32_t c
     if (size > quota || used > quota - size) return TVK_E_QUOTA;
     if (c->open_buffers >= k->max_buffers) return TVK_E_QUOTA;
 
-    uint32_t slot = 0, index = 0;
-    while (slot < TVK_CLIENT_BUFFERS && (c->handles[slot].object || c->handles[slot].generation >= k->max_generation))
-        slot++;
-    while (index < core->object_count && core->objects[index].used) index++;
-    if (slot == TVK_CLIENT_BUFFERS || index == core->object_count) return TVK_E_QUOTA;
+    uint32_t slot, index;
+    if (!room(core, c, &slot, &index)) return TVK_E_QUOTA;
 
     uint64_t cookie = 0, va = 0;
     if (core->ops->alloc(core->ctx, client, size, q->align, q->domain, q->kind, q->flags, &cookie, &va))
         return TVK_E_NOMEM;
-    if (!va || (va & (q->align - 1)) || va >= (1ull << 40) || size > (1ull << 40) - va) { // 40-bit GPU addresses
-        core->ops->release(core->ctx, cookie);
-        return TVK_E_DEVICE;
-    }
-
-    struct tvk_object *o = &core->objects[index];
-    o->used = o->open = 1;
-    o->generation++;
-    o->client = client_index(core, c);
-    o->size = size;
-    o->gpu_va = va;
-    o->cookie = cookie;
-    o->domain = q->domain;
-    o->kind = q->kind;
-    o->flags = q->flags;
-    c->handles[slot].generation++;
-    c->handles[slot].object = index + 1;
-    c->open_buffers++;
-    if (sys) c->system_used += size;
-    else if (vram) c->vram_used += size;
-    else c->gart_used += size;
-    describe(o, pack(c->handles[slot].generation, slot, kHandleShift), r);
-    return TVK_OK;
+    return publish(core, c, slot, index, size, q->align, q->domain, q->kind, q->flags, cookie, va, r);
 }
 
 static int buffer_map(struct tvk_core *core, struct tvk_client *c,
@@ -245,7 +277,9 @@ static int buffer_map(struct tvk_core *core, struct tvk_client *c,
     struct tvk_object *o = find_buffer(core, c, q->handle);
     if (!o) return TVK_E_NOENT;
     // Tiled storage is not CPU-readable as-is; VRAM is visible only if the BAR covers it.
-    if (o->kind || (o->domain == TVK_DOMAIN_VRAM && core->config.bar_size < core->config.vram_size))
+    // An import is the caller's own memory already.
+    if (o->kind || (o->flags & TVK_BUF_IMPORT) ||
+        (o->domain == TVK_DOMAIN_VRAM && core->config.bar_size < core->config.vram_size))
         return TVK_E_PERM;
     if (o->map_state == kMapTaken) return TVK_E_BUSY; // an untaken one may be asked for again
     o->map_state = kMapAllowed;
@@ -370,6 +404,7 @@ static const struct { uint32_t in, out; } kSizes[] = {
     [TVK_OP_CHANNEL_CREATE] = { sizeof(struct tvk_channel_create_req), sizeof(struct tvk_channel_reply) },
     [TVK_OP_CHANNEL_DESTROY] = { sizeof(struct tvk_handle_req), 0 },
     [TVK_OP_SUBMIT] = { sizeof(struct tvk_submit_req), sizeof(struct tvk_submit_reply) },
+    [TVK_OP_IMPORT] = { sizeof(struct tvk_import_req), sizeof(struct tvk_buffer_reply) },
 };
 
 int tvk_request(struct tvk_core *core, uint32_t client, const void *in, size_t in_size,
@@ -378,7 +413,7 @@ int tvk_request(struct tvk_core *core, uint32_t client, const void *in, size_t i
     if (!in || ((uintptr_t)in & 7) || in_size < sizeof(struct tvk_hdr)) return TVK_E_INVALID;
     const struct tvk_hdr *h = in;
     if (h->magic != TVK_MAGIC || h->version != TVK_ABI_VERSION) return TVK_E_VERSION;
-    if (h->op < TVK_OP_GET_INFO || h->op > TVK_OP_SUBMIT) return TVK_E_INVALID;
+    if (h->op < TVK_OP_GET_INFO || (h->op > TVK_OP_SUBMIT && h->op != TVK_OP_IMPORT)) return TVK_E_INVALID;
     if (h->reserved || h->size != in_size || in_size != kSizes[h->op].in || out_size != kSizes[h->op].out)
         return TVK_E_INVALID;
     if (out_size && (!out || ((uintptr_t)out & 7))) return TVK_E_INVALID;
@@ -390,6 +425,8 @@ int tvk_request(struct tvk_core *core, uint32_t client, const void *in, size_t i
         return get_info(core, out);
     case TVK_OP_BUFFER_CREATE:
         return buffer_create(core, c, client, in, out);
+    case TVK_OP_IMPORT:
+        return buffer_import(core, c, client, in, out);
     case TVK_OP_BUFFER_INFO: {
         const struct tvk_handle_req *q = in;
         if (q->reserved) return TVK_E_INVALID;

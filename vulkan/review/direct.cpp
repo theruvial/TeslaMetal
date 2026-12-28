@@ -141,6 +141,46 @@ static int selective(TVKGPU *s) {
     gpu_status_ext stats={};
     static_assert(sizeof(gpu_status)==304,"1.0.0 status wire length");
     CHECK(!request(&status,&stats,sizeof(stats)) && !stats.batches);
+    // A diagnostic client may request clocks while another client draws.
+    // Intercept MMIO calls, independently checking exactly which were read.
+    {
+        auto io=device->io;
+        static unsigned reads,writes,accessed[17];
+        device->io.rd=[](void *,uint32_t reg) {
+            if(reads<17) accessed[reads]=reg;
+            ++reads;
+            return reg^0x57a52908u;
+        };
+        device->io.wr=[](void *,uint32_t,uint32_t) { ++writes; };
+        static_assert(sizeof(gpu_status_ext)==392 && sizeof(gpu_status_clocks)==528,"STATUS ABI");
+        gpu_status_clocks clocks={};
+        CHECK(!request(&status,&clocks,sizeof(gpu_status)));
+        CHECK(!request(&status,&clocks,sizeof(gpu_status_ext)));
+        CHECK(request(&status,&clocks,520)==TVK_E_INVALID);
+        CHECK(request(&status,&clocks,529)==-1);
+        status.reserved=1;
+        CHECK(request(&status,&clocks,528)==TVK_E_INVALID);
+        status.reserved=0;
+        CHECK(!reads && !writes);
+        CHECK(!request(&status,&clocks,528) && reads==17 && !writes);
+        CHECK(clocks.ext.base.boot0==0x0af000a2 && clocks.ext.base.active==stats.base.active);
+        for(unsigned i=0;i<17;i++) {
+            CHECK(clocks.reg[i]==accessed[i]);
+            CHECK(clocks.value[i]==(accessed[i]^0x57a52908u));
+            for(unsigned j=0;j<i;j++) CHECK(accessed[j]!=accessed[i]);
+            switch(accessed[i]) {
+              case 0x4200: case 0x4204: case 0x4220: case 0x4224:
+              case 0x4000: case 0x4004: case 0x471c:
+              case 0xe820: case 0xe824: case 0xe8a0: case 0xe8a4: break;
+              default: {
+                  unsigned offset=accessed[i]-0x4120;
+                  CHECK(!(offset&3) && (offset/4==0 || offset/4==1 || offset/4==2 ||
+                       offset/4==16 || offset/4==17 || offset/4==18));
+              }
+            }
+        }
+        device->io=io;
+    }
     batch.pushes[0].length=4;
     CHECK(!request(&batch,&reply,sizeof(reply)));
     CHECK(!request(&status,&stats,sizeof(stats)) && !stats.batches);
@@ -298,6 +338,160 @@ static int systemTrial(TVKGPU *s, int scenario) {
     }
     return 0;
 }
+// Imports (1.3.0). The caller's pages are only numbers here, so the checks are on
+// the page table bytes, the wiring count and the order of the two teardown steps.
+static int import(tvk_buffer_reply &bo, uint64_t address, uint64_t size) {
+    tvk_import_req q={HEAD(IMPORT,tvk_import_req),address,size};
+    return request(&q,&bo,sizeof(bo));
+}
+static int release(tvk_buffer_reply bo) {
+    tvk_handle_req q={HEAD(BUFFER_CLOSE,tvk_handle_req),bo.handle};
+    return request(&q);
+}
+// 20-23 leave the capability off. 24 refusals and one life. 25 limits. 26-31 end
+// with a submission pending: death, lost fence, stuck TLB, busy GR, sleep, close.
+static int importTrial(TVKGPU *s, int scenario) {
+    CHECK(!s->newUserClient(task,nullptr,0,&client));
+    tvk_buffer_reply bo={};
+    constexpr uint64_t len=4*4096;
+    if(scenario<=23) {
+        CHECK(import(bo,userBase,len)==TVK_E_PERM);
+        CHECK(!userWrapped && !pinned && !dmaLive && !bo.handle);
+        CHECK(!allocate(bo,4096) && bo.gpu_va==(scenario==22?0x4100000u:0x4200000u));
+        CHECK(!client->clientDied());
+        client->release();
+        return 0;
+    }
+    if(scenario==24) {
+        // A connection used by another task is refused before anything is read.
+        task=&boot;
+        CHECK(import(bo,userBase,len)<0);
+        task=&uid;
+        CHECK(import(bo,userBase+1,len)==TVK_E_INVALID);
+        CHECK(import(bo,userBase,len+1)==TVK_E_INVALID);
+        CHECK(import(bo,userBase,0)==TVK_E_INVALID);
+        CHECK(import(bo,0,len)==TVK_E_INVALID);
+        CHECK(import(bo,1ull<<47,len)==TVK_E_INVALID);
+        CHECK(import(bo,(1ull<<47)-4096,8192)==TVK_E_INVALID);
+        CHECK(import(bo,~0ull-4095,8192)==TVK_E_INVALID);
+        CHECK(import(bo,userBase,(8u<<20)+4096)==TVK_E_QUOTA);
+        CHECK(!userWrapped && !pinned);
+        // A hole before the range, one inside it, and a read-only mapping.
+        CHECK(import(bo,userBase-4096,len)==TVK_E_NOMEM && !pinned);
+        CHECK(import(bo,userBase+userSize-4096,len)==TVK_E_NOMEM && !pinned);
+        userReadOnly=1;
+        CHECK(import(bo,userBase,len)==TVK_E_NOMEM && !pinned);
+        userReadOnly=0;
+        dmaBadOffset=8192;
+        const int bad[]={1,2,3,4,5,6,7,8,9,10,11,12,13,15};
+        for(int mode:bad) {
+            dmaMode=mode;
+            CHECK(import(bo,userBase,len)==TVK_E_NOMEM && !pinned && !dmaLive);
+            CHECK(!leaf64(0x10000000) && !leaf64(0x10002000));
+        }
+        // The 1.3.1 page rule allows ordinary RAM the old rule refused:
+        // the last page below the legacy hole (mode 14) and the first page
+        // above stolen memory (mode 16). Both imports must succeed and be
+        // released again; on the old rule both were refused.
+        dmaMode=14;
+        CHECK(!import(bo,userBase,len) && pinned==1 && dmaLive==1);
+        CHECK(leaf64(bo.gpu_va+8192)==0x9f021ull);
+        CHECK(!release(bo) && !pinned && !dmaLive);
+        dmaMode=16;
+        CHECK(!import(bo,userBase,len) && pinned==1 && dmaLive==1);
+        CHECK(leaf64(bo.gpu_va+8192)==0xbf000021ull);
+        CHECK(!release(bo) && !pinned && !dmaLive);
+        dmaMode=0;
+        registryCase=1;
+        CHECK(import(bo,userBase,len)==TVK_E_NOMEM && !pinned);
+        registryCase=0;
+        pciCommand=2;
+        CHECK(import(bo,userBase,len)==TVK_E_NOMEM && !pinned);
+        pciCommand=6;
+    }
+    if(scenario==25) {
+        tvk_buffer_reply small[9]={};
+        for(int i=0;i<8;i++) CHECK(!import(small[i],userBase+i*4096,4096) && pinned==i+1);
+        CHECK(import(small[8],userBase,4096)==TVK_E_NOMEM && pinned==8);
+        CHECK(!release(small[3]) && pinned==7);
+        CHECK(!import(small[8],userBase,4096) && pinned==8);
+        CHECK(!client->clientDied() && !pinned && !dmaLive);
+        client->release();
+        CHECK(!s->newUserClient(task,nullptr,0,&client));
+        tvk_buffer_reply big[4]={},one={};
+        for(int i=0;i<4;i++) CHECK(!import(big[i],userBase+(uint64_t(i)<<23),8u<<20) && pinned==i+1);
+        CHECK(import(one,userBase,4096)==TVK_E_NOMEM && pinned==4);
+        CHECK(!client->clientClose() && !pinned && !dmaLive);
+        client->release();
+        return 0;
+    }
+    watched=0x10000000;
+    pages=4;
+    beforeComplete=observeDetach;
+    CHECK(!import(bo,userBase+8192,len) && pinned==1 && dmaLive==1);
+    CHECK(bo.gpu_va==watched && bo.size==len && bo.domain==TVK_DOMAIN_GART);
+    CHECK(bo.flags==(TVK_BUF_SYSTEM|TVK_BUF_IMPORT|TVK_BUF_SCATTER));
+    for(unsigned i=0;i<4;i++) CHECK(leaf64(bo.gpu_va+i*4096)==userPhys+(8192+i*4096)*2+0x21);
+    CHECK(!leaf64(bo.gpu_va-4096) && !leaf64(bo.gpu_va+len));
+    uint64_t map[2]={};
+    CHECK(mapping(bo,map)==TVK_E_PERM);
+    tvk_channel_create_req channel={HEAD(CHANNEL_CREATE,tvk_channel_create_req)};
+    tvk_channel_reply reply={};
+    CHECK(!request(&channel,&reply,sizeof(reply)));
+    tvk_buffer_reply push={};
+    CHECK(!allocate(push,4096));
+    static tvk_submit_req batch={HEAD(SUBMIT,tvk_submit_req)};
+    tvk_submit_reply submitted={};
+    batch.channel=reply.channel;
+    batch.buffer_count=2;
+    batch.buffers[0]={bo.handle,3};
+    batch.buffers[1]={push.handle,1};
+    batch.push_count=1;
+    batch.pushes[0]={0,0,0,4};
+    // Never fetch commands from caller memory.
+    CHECK(request(&batch,&submitted,sizeof(submitted)) && !device->pending);
+    batch.pushes[0].buffer_index=1;
+    CHECK(!request(&batch,&submitted,sizeof(submitted)) && device->pending && pinned==1 && !detached);
+    if(scenario==32) {
+        // The bus keeps the pages: they stay wired, and nothing more may be wired.
+        detachFails=true;
+        release(bo);
+        CHECK(pinned==1 && dmaLive==1);
+        detachFails=false;
+        beforeComplete=nullptr;
+        tvk_buffer_reply more={};
+        CHECK(import(more,userBase,4096)==TVK_E_NOMEM && pinned==1 && dmaLive==1);
+        return 0;
+    }
+    if(scenario==24) {
+        // Release waits for the submission, and the same range can be wired again.
+        CHECK(!release(bo) && !pinned && !dmaLive && detached==1 && !detachedEarly);
+        beforeComplete=nullptr;
+        CHECK(!import(bo,userBase+8192,len) && pinned==1 && bo.gpu_va==watched);
+        tvk_buffer_reply twice={};
+        CHECK(!import(twice,userBase+8192,len) && pinned==2 && twice.gpu_va==watched+len);
+        CHECK(!client->clientDied() && !pinned && !dmaLive);
+        client->release();
+        return 0;
+    }
+    lostFence=scenario==27;
+    stuck=scenario==28;
+    busyAfter=scenario==29;
+    if(scenario==30) {
+        sleepAction(s,nullptr,kIOMessageSystemWillSleep,s,nullptr,0);
+        CHECK(!pinned && !dmaLive && detached==1 && !detachedEarly && unmapped());
+    }
+    if(scenario==31) CHECK(!release(bo) && !pinned);
+    CHECK(!client->clientDied());
+    client->release();
+    if(lostFence||stuck||busyAfter) {
+        // Still wired, so the chip can never write a page that has been reused.
+        CHECK(device->s.lost && pinned==1 && dmaLive==1 && !detached && s->refs>1);
+    } else {
+        CHECK(!device->s.lost && !pinned && !dmaLive && detached==1 && !detachedEarly && unmapped());
+    }
+    return 0;
+}
 extern "C" __declspec(dllexport) int trial(int scenario) {
     boot=3; mbArg=scenario==3?16:32; consoleArg=scenario==1; directArg=scenario!=0;
     if(scenario>=4) {
@@ -305,6 +499,13 @@ extern "C" __declspec(dllexport) int trial(int scenario) {
         if(scenario==7)pciCommand=2;
         if(scenario==8)dmaMode=1;
         if(scenario>=17)registryCase=scenario-16;
+    }
+    if(scenario>=20) {
+        sysArg=scenario==22?0:64;
+        importArg=scenario==20?0:scenario==21?2:1;
+        consoleArg=scenario==23;
+        pciCommand=6;
+        registryCase=0;
     }
     regs[0]=0x0af000a2;
     regs[0x100e10/4]=GPU_PHYS>>12;
@@ -322,6 +523,7 @@ extern "C" __declspec(dllexport) int trial(int scenario) {
     auto competitor=new TVKGPU;
     CHECK(!competitor->start(pci));
     competitor->release();
+    if(scenario>=20)return importTrial(s,scenario);
     if(scenario>=4)return systemTrial(s,scenario);
     uid=501;
     consoleOK=1;

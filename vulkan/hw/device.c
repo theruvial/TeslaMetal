@@ -62,6 +62,13 @@ static int channel_cb(void *p, uint32_t client, uint64_t ref,
     return start(p, client) || gpu_channel_create(p, client, ref, obj, n, cookie);
 }
 
+static int import_cb(void *p, uint32_t client, uint64_t address, uint64_t size,
+                     uint64_t *cookie, uint64_t *va) {
+    struct gpu *g = p;
+    if (!g->wire_user) return -1; /* before the chip is brought up for nothing */
+    return start(g, client) || gpu_import(g, client, address, size, cookie, va);
+}
+
 /* Only validated, resolved batches can trigger writes to the aperture. */
 static int submit_cb(void *ctx, uint64_t channel, uint64_t seq,
                      const struct tvk_resolved_buffer *buffers, uint32_t count,
@@ -78,7 +85,7 @@ int gpu_init(struct gpu *g, const struct gpu_io *io, uint32_t level) {
 int gpu_init_limit(struct gpu *g, const struct gpu_io *io, uint32_t level, uint32_t limit) {
     if (limit != GPU_END && limit != GPU_MAX_END) return TVK_E_INVALID;
     static const struct tvk_ops ops = {
-        alloc_cb, gpu_release, channel_cb, gpu_channel_stop, submit_cb
+        alloc_cb, gpu_release, channel_cb, gpu_channel_stop, submit_cb, import_cb
     };
     const uint64_t pool = limit - GPU_USER;
     const struct tvk_config cfg = {
@@ -109,6 +116,12 @@ void gpu_enable_system(struct gpu *g, uint32_t mb,
     struct tvk_config *k = &g->core.config;
     k->vram_size = k->gart_size = k->bar_size = k->max_buffer_size =
         k->vram_quota = k->gart_quota = g->limit - GPU_USER - GPU_FULL_PT;
+}
+
+/* Needs the system page table, so only after gpu_enable_system. */
+void gpu_enable_import(struct gpu *g, struct gpu_system *(*wire)(void *,uint64_t,uint32_t)) {
+    if (g->s.up || !g->core.system_limit || !wire) return;
+    g->wire_user = wire;
 }
 
 int gpu_open(struct gpu *g, uint32_t *client) {
@@ -162,8 +175,9 @@ int gpu_request(struct gpu *g, uint32_t client, const void *in, size_t n,
         if (g->s.active) return TVK_E_BUSY;
         return start(g, client) || stop(g) ? TVK_E_DEVICE : TVK_OK;
     }
-    if (!q->op || q->op > TVK_OP_SUBMIT) return TVK_E_INVALID;
+    if (!q->op || (q->op > TVK_OP_SUBMIT && q->op != TVK_OP_IMPORT)) return TVK_E_INVALID;
     if (g->shutdown || g->s.lost) return TVK_E_DEVICE;
+    if (q->op == TVK_OP_IMPORT && !g->wire_user) return TVK_E_PERM; /* tvkimport absent */
     if (q->op != TVK_OP_GET_INFO) {
         if (g->s.level < 3) return TVK_E_PERM;
         /* Only the core may return BUSY for WAIT. It first validates the
@@ -174,11 +188,12 @@ int gpu_request(struct gpu *g, uint32_t client, const void *in, size_t n,
         switch (q->op) {
         case TVK_OP_BUFFER_CREATE: case TVK_OP_BUFFER_CLOSE:
         case TVK_OP_CHANNEL_CREATE: case TVK_OP_CHANNEL_DESTROY: case TVK_OP_SUBMIT:
+        case TVK_OP_IMPORT:
             if (g->pending && gpu_sync(g)) return TVK_E_DEVICE;
         }
     }
     int rc = tvk_request(&g->core, client, in, n, out, m);
-    if (!rc && (q->op == TVK_OP_BUFFER_CREATE || q->op == TVK_OP_BUFFER_INFO)) {
+    if (!rc && (q->op == TVK_OP_BUFFER_CREATE || q->op == TVK_OP_BUFFER_INFO || q->op == TVK_OP_IMPORT)) {
         struct tvk_buffer_reply *r = out;
         if (r->flags & TVK_BUF_SYSTEM)
             for (struct gpu_system *s = g->system; s; s = s->next)

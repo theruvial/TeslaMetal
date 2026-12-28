@@ -6,28 +6,36 @@ An experimental graphics driver that runs Vulkan, and a small part of Metal, on 
 
 > **This is experimental and made for one machine.** It has only ever run on a MacBook7,1 (2010) with macOS 12.7.6. It includes a kernel extension that programs the GPU directly, so a bug can freeze or crash the Mac. Don't use it on a computer that holds anything you'd miss.
 
+The kernel extension checks requests and memory pages. It does **not** check the GPU commands inside a program's work. Any program allowed to use the driver could reach memory it shouldn't. Only run programs you trust.
+
 ## What works
 
-- Vulkan in a window and full screen, for our own test programs
-- Metal drawing for programs you start with our library: buffers, textures, samplers, depth, stencil, blending, indexed and instanced drawing, and copies. 190 of 190 drawing checks passed on the chip on 2026-12-27.
+- Vulkan in a window and full screen for our test programs. The GPU can draw straight into a window surface. The window resized without errors.
+- Metal drawing for programs you start with our library. It supports buffers, textures, samplers, depth, stencil, blending, indexed and instanced drawing, and copies. It can now fill a buffer and wait before showing the next frame. The wait is capped at one second.
+- The driver now knows both screen layouts seen at startup. With the lid closed, 1.3.1 failed to start the chip. **1.3.3** starts it.
+- The test tool can read the chip's clocks. The memory import check passed 10 times out of 10.
 
-A spinning cube on the MacBook7,1, without a frame limit:
+We measured the spinning cube on the same MacBook7,1 with 1.3.3 on 2026-12-28, without a frame limit.
 
 | Test | Frames per second |
 |---|---|
-| Vulkan, 640x480 | 122 |
-| Metal, 640x480 | 121 |
-| Vulkan, 1280x800 full screen | 54 |
+| Vulkan, 1280x800 full screen, direct | 77 to 89 |
+| Vulkan, 1280x800 full screen, copied with the GPU | 66 to 68 |
+| Vulkan, 640x480, direct | 151 |
+| Metal, 640x480, shortly after startup | About 120 to 135 |
 
-These count the frames handed to macOS. The screen may show fewer.
+The four-minute direct run at 1280x800 handed 21,347 frames to macOS with no errors. That's about 89 fps. The screen may show fewer.
 
-## What doesn't work
+## Limits and untested work
 
-- The macOS desktop doesn't use it, and neither do normal apps. Getting there is the goal.
-- Metal compute, and most of the larger Metal interface. Color targets are RGBA8 and BGRA8 only.
-- Sleep is untested. Keep the Mac awake while the driver is loaded.
-- Programs have to run as root.
-- Other chips. The memory addresses are the ones measured on this Mac model.
+- The macOS desktop doesn't use the driver. WindowServer's sandbox blocks it from opening the driver. Normal apps don't use it automatically.
+- Metal falls back to copying with `TVK_PRESENT=direct`. Metal compute and most of the larger Metal interface are missing. Color targets are RGBA8 and BGRA8 only.
+- The seven basic Metal tests passed on 1.3.3. All 190 Metal drawing checks passed on 1.2.0. We haven't repeated those 190 checks on 1.3.3.
+- Sleep and other machines are untested. Keep the Mac awake. The memory addresses come from this one machine.
+- Treat the new memory and display code as experimental. An offline review of 1.3.3 (by an AI assistant, not on the Mac) left these open:
+  - With direct presentation, a program that passes its own Vulkan memory callbacks can crash when its window closes or resizes. Two of the seven swapchain images get their memory late, and a failed frame can bring a picture back too early.
+  - After a rare failure to release memory, the driver stops handing out system memory but still reports it as available.
+  - The test-machine swap script can leave the installed files half replaced if it's interrupted.
 
 ## How it fits together
 
@@ -52,34 +60,49 @@ bash build-on-mac.sh metal
 
 # 3. The kernel extension and its test tool, into vulkan/build/. This loads nothing.
 bash build-on-mac.sh kext
+
+# 4. Optional Vulkan demos. The script prints the new run directory.
+bash build-on-mac.sh live
 ```
 
 ## Running
 
-The kernel extension isn't signed with an Apple developer certificate, so macOS only loads it with System Integrity Protection relaxed and your approval in Security & Privacy. That makes the Mac less secure. **Keep another way to start the Mac**, such as a boot entry with `tvkoff=1`, which turns the driver off.
+The kernel extension has no Apple developer signature. Loading it requires weaker System Integrity Protection settings. macOS may also ask for approval in Security & Privacy. **Keep a recovery boot entry with `tvkoff=1`.**
 
-`vulkan/install/manage.sh` upgrades an installed 1.1.0 to 1.2.0. There is no installer for a first install yet.
+Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.3 for a first install or upgrade 1.2.0. Check the loaded version after a restart.
 
-The driver does nothing to the chip unless boot arguments ask for it:
+The driver leaves the chip alone unless you set a level. By default only root can open it. The demos check for root too.
 
 | Boot argument | Meaning |
 |---|---|
 | `tvkgpu=1` | Only read the chip's state |
 | `tvkgpu=2` | Also start and stop the chip |
-| `tvkgpu=3` | Everything, including running programs on it |
+| `tvkgpu=3` | Also run programs on the chip |
 | `tvkmb=32` | Use 32 MiB of video memory instead of 16 |
-| `tvksys=64` | Allow up to 64 MiB of normal memory for copies |
+| `tvksys=64` | Allow up to 64 MiB of system memory at level 3 if the memory check passes |
+| `tvkimport=1` | Let root give the GPU access to pages of the calling program. Needs level 3 and working `tvksys` |
+| `tvkdirect=1` | Let root map eligible buffers in the upper 16 MiB directly with `TVK_DIRECT=1`. Needs level 3 and `tvkmb=32` |
+| `tvkconsole=1` | Let local console users open ordinary clients and submit unchecked commands at level 3. Disables import and direct video memory mapping for everyone |
+| `tvkdesktop=1` | Let WindowServer (UID 88) open ordinary clients only. It can't import memory. This doesn't lift its sandbox |
 | `tvkoff=1` | Keep the driver off, whatever else is set |
 
-Run the low-level checks before anything else, and stop at the first failure:
+For the full tests use `tvkgpu=3 tvkmb=32 tvksys=64 tvkimport=1`. Leave the other switches off. Run these checks from the repo root. Stop at the first failure. Use a new output directory each time.
 
 ```bash
-cd vulkan
-sudo bash raw/run.sh 7 out --require-system
-cd ..
+sudo bash vulkan/raw/run.sh 7 out --require-system
+sudo vulkan/build/tvk-raw --import
+sudo vulkan/build/tvk-raw --clocks
 ```
 
-Then the Metal cube:
+The clock report gives several possible rates when the reference clock is unknown. The driver rejects imported pages outside the allowed RAM ranges. It logs up to 32 page refusals per boot.
+
+For the Vulkan cube, change to the run directory printed by the live build. `TVK_PRESENT=direct` uses memory import. It works without `tvkdirect`. The cube checks the pixels first and can fall back to copying. Use `TVK_PRESENT=quad` to try the GPU copy path.
+
+```bash
+sudo env TVK_PRESENT=direct ./build/tvk-live --size 640x480 --fps 0 --seconds 30
+```
+
+For the Metal cube, run from the repo root.
 
 ```bash
 sudo env DYLD_INSERT_LIBRARIES="$PWD/build/libTVKMetalInsert.dylib" TVK_PRESENT=quad TVK_SURFACE=reuse \

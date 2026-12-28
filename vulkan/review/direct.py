@@ -20,11 +20,11 @@ with tempfile.TemporaryDirectory(dir=root / "review") as temp:
             "-Wall", "-Werror", "-I", root / "core", "-I", root / "include", "-I", root / "kext",
             "-c", root / src, "-o", obj)
     run("lld-link", "/dll", "/noentry", "/nodefaultlib", "/out:trial.dll", *objects)
-    for scenario in range(20):
+    for scenario in range(33):
         dll = ctypes.CDLL(str(Path(temp) / "trial.dll"))
         try:
             line = dll.trial(scenario)
             assert not line, (scenario, f"direct.cpp:{line}")
         finally:
             _ctypes.FreeLibrary(dll._handle)
-print("Passed selective transfers, opt-in checks, stale direct aliases, subsequent allocation and page-table isolation, DMA rejection, client death, failed fence and TLB retention.")
+print("Passed selective transfers, opt-in checks, stale direct aliases, subsequent allocation and page-table isolation, DMA rejection, client death, failed fence and TLB retention, and for imports: opt-in, refusals, limits, wiring and teardown order.")

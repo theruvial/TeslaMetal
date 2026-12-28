@@ -1,6 +1,6 @@
 // The requests a user program may send to our kernel extension, and the replies.
 //
-// Why: the kext must treat every byte from user space as hostile (PLAN.md milestone 6c, 2026-12-24).
+// Why: the kext must treat every byte from user space as hostile (2026-12-24).
 // So each request has one fixed size, explicit padding that must be zero, no pointers, and the same
 // layout on every 64-bit compiler. Little-endian x86-64 only. Include from C or C++.
 #ifndef TVK_ABI_H
@@ -52,7 +52,15 @@ enum { TVK_DOMAIN_VRAM = 2, TVK_DOMAIN_GART = 4 };
 struct tvk_system_reply { uint64_t bytes; };
 TVK_SIZE(tvk_system_reply, 8);
 enum { TVK_BUF_GPU_READONLY = 1, TVK_BUF_SYSTEM = 2,
-       TVK_BUF_SCATTER = 4 }; // reply only, interior pages cross a DMA gap
+       TVK_BUF_SCATTER = 4,  // reply only, interior pages cross a DMA gap
+       TVK_BUF_IMPORT = 8 }; // reply only, the caller's own pages wired by TVK_OP_IMPORT
+// 1.3 extension (2026-12-27): let the chip write memory the caller already has, such as an
+// IOSurface. `address` is a virtual address in the calling program, never a physical one.
+// Refused unless the machine was started with tvkimport=1. BUFFER_CLOSE releases it.
+#define TVK_OP_IMPORT 13u
+#define TVK_IMPORT_MAX_BYTES (8u << 20)   // one import: 2048 pages
+#define TVK_IMPORT_MAX_BUFFERS 8u         // imports wired at once, over all programs
+#define TVK_IMPORT_MAX_TOTAL (32u << 20)  // pages wired at once: 8192
 enum { TVK_ACCESS_READ = 1, TVK_ACCESS_WRITE = 2 }; // submit and map access
 enum { TVK_WAIT_WRITE = 1, TVK_WAIT_NOWAIT = 2 };   // wait flags
 // Engine classes tesla-vulkan creates on MCP89 (M2MF, 2D, compute, NVAF 3D).
@@ -93,6 +101,10 @@ TVK_AT(tvk_buffer_create_req, size, 16); TVK_AT(tvk_buffer_create_req, align, 24
 TVK_AT(tvk_buffer_create_req, domain, 28); TVK_AT(tvk_buffer_create_req, kind, 32);
 TVK_AT(tvk_buffer_create_req, tile_mode, 36); TVK_AT(tvk_buffer_create_req, flags, 40);
 TVK_AT(tvk_buffer_create_req, reserved, 44);
+
+// Both page aligned. The reply is a tvk_buffer_reply.
+struct tvk_import_req { struct tvk_hdr hdr; uint64_t address, size; };
+TVK_SIZE(tvk_import_req, 32); TVK_AT(tvk_import_req, address, 16); TVK_AT(tvk_import_req, size, 24);
 
 // Reply to both BUFFER_CREATE and BUFFER_INFO.
 struct tvk_buffer_reply {
