@@ -1,4 +1,4 @@
-/* NVAF 0xaf, UNITS 0xf7030003, shared memory. See chip-test/generate.py. */
+/* NVAF 0xaf, UNITS 0xf7030003, shared memory. */
 /* nvkm/engine/gr/ctxnv50.c SHA256 c991ac7edb54f342d59915a72b8bd6e0cb0ea623e08ea39e21c22c7198ec74d1 */
 /*
  * Copyright 2009 Marcin Kościelnicki

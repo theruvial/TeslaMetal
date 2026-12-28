@@ -28,7 +28,7 @@ assert missing_symbols([
  '(undefined) external _required',
  '(undefined) weak external _required'
 ]) == (['_required'],['_tvk_Missing'])
-for script in [Path('build-on-mac.sh'),*Path('.').glob('*/build.sh'),Path('raw/run.sh'),Path('install/manage.sh')]:
+for script in [Path('build-on-mac.sh'),*Path('.').glob('*/build.sh'),Path('raw/run.sh'),Path('install/manage.sh'),Path('install/swap-kext.sh')]:
     assert b'\r' not in script.read_bytes(),script
     bash=Path('C:/Program Files/Git/bin/bash.exe')
     if bash.exists():
@@ -46,9 +46,11 @@ run('driver/test_sync.py')
 run('vulkan-tests/tests.py')
 run('build-tools/build.py','--cross')
 run('build-tools/legacy.py')
+run('review/live.py')
 run('live/check.py')
 run('features/check.py')
 run('driver/test_wsi.py')
 run('install/check.py')
 run('review/direct.py')
+run('review/clocks.py')
 print('Offline checks passed. SDK and hardware runs are separate.')

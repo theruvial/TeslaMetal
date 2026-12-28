@@ -1,0 +1,87 @@
+#!/bin/bash
+# Test Mac only. SIP bit 0x200 disables user approval for third-party
+# kernel extensions system-wide. Untrusted code could run in the kernel.
+# Replace the on-disk bundle and auxiliary collection. Never reboot here.
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+if [[ $# == 0 ]]; then
+    echo 'Dry run only. Replace TVKGPU with 1.3.3 and rebuild the auxiliary collection.'
+    echo 'Requires a dedicated test Mac with kext approval disabled. Read install/README.md.'
+    exit 0
+fi
+if [[ $# != 1 || $1 != --apply || $EUID != 0 ]]; then
+    echo "usage: sudo bash $0 --apply" >&2
+    exit 2
+fi
+cd "$(dirname "$0")/.."
+[[ $(uname) == Darwin && $(sysctl -n hw.model) == MacBook7,1 && $(sw_vers -productVersion) == 12.7.6 ]]
+# Match only the test machine's recorded NVRAM value, including bit 0x200.
+[[ $(nvram csr-active-config | cut -f2) == '%03%0a%00%00' ]] || {
+    echo 'Unexpected SIP configuration. Stopping.' >&2
+    exit 1
+}
+src="$PWD/build/TVKGPU.kext"
+dst=/Library/Extensions/TVKGPU.kext
+kc=/Library/KernelCollections/AuxiliaryKernelExtensions.kc
+system=/System/Library/KernelCollections
+[[ ! -L /Library/Extensions && ! -L /Library/KernelCollections && -f $kc && ! -L $kc ]]
+check_bundle() {
+    local unsafe
+    [[ -d $1 && ! -L $1 ]]
+    unsafe=$(find "$1" ! -type d ! -type f -print)
+    [[ -z $unsafe ]]
+    [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Contents/Info.plist") == org.thea.TVKGPU ]]
+}
+version() { /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$1/Contents/Info.plist"; }
+check_bundle "$dst"
+old=$(version "$dst")
+case "$old" in
+    1.2.0|1.3.0|1.3.1|1.3.2) ;;
+    *) echo 'Unexpected installed version.' >&2; exit 1 ;;
+esac
+check_bundle "$src"
+[[ $(version "$src") == 1.3.3 ]]
+codesign --verify --strict "$src"
+
+backup=$(mktemp -d "/Library/TVKGPU-backup-$old.XXXXXXXX")
+echo "Backup destination $backup"
+cp -p "$kc" "$backup/AuxiliaryKernelExtensions.kc"
+cmp "$kc" "$backup/AuxiliaryKernelExtensions.kc"
+mkdir "$backup/stage"
+new="$backup/stage/TVKGPU.kext"
+ditto "$src" "$new"
+check_bundle "$new"
+[[ $(version "$new") == 1.3.3 ]]
+chown -R root:wheel "$new"
+chmod -R go-w "$new"
+codesign --verify --strict "$new"
+
+replacing_collection=0
+restore() {
+    trap - EXIT HUP INT TERM
+    echo "Swap failed. Check the files and backup at $backup before restarting." >&2
+    if [[ -d $backup/TVKGPU.kext ]]; then
+        if [[ -e $dst ]]; then mv "$dst" "$backup/failed.kext"; fi
+        mv "$backup/TVKGPU.kext" "$dst"
+    fi
+    if [[ $replacing_collection == 1 && ! -e $backup/new.kc ]]; then
+        cp -p "$backup/AuxiliaryKernelExtensions.kc" "$kc"
+        cmp "$backup/AuxiliaryKernelExtensions.kc" "$kc"
+    fi
+}
+trap restore EXIT
+trap 'exit 1' HUP INT TERM
+mv "$dst" "$backup/"
+mv "$new" "$dst"
+kmutil create -n aux -a x86_64 -V release -B "$system/BootKernelExtensions.kc" \
+    -S "$system/SystemKernelExtensions.kc" -A "$backup/new.kc" -r /Library/Extensions -b org.thea.TVKGPU
+kmutil inspect -A "$backup/new.kc" | awk '
+    { for (i=1; i<=NF; i++) if ($i=="org.thea.TVKGPU") { count++; version=$(i+1) } }
+    END { exit !(count==1 && version=="1.3.3") }'
+chown root:wheel "$backup/new.kc"
+chmod 744 "$backup/new.kc"
+replacing_collection=1
+mv "$backup/new.kc" "$kc"
+sync
+trap - EXIT HUP INT TERM
+echo "1.3.3 installed on disk. Backup at $backup. Restart manually and verify the loaded version."

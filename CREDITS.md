@@ -10,8 +10,10 @@ TeslaMetal stands on other people's work. Each part keeps its own licence, and t
 | Metal shader translator | `translator/` | [metal2vulkan](https://github.com/steelbrain/metal2vulkan) 0.2.0, commit `2b35d6f6d76014799c52ef7714cfcccf3eca9bf5`, plus our profile for this chip and the `tvk-m2v` C interface | GPL-2.0-or-later OR LGPL-3.0-or-later (`translator/LICENSE`), our changes included |
 | Everything else | `metal/`, `tests/`, `check/`, `vulkan/core/`, `vulkan/backend/`, `vulkan/live/` and so on | TeslaMetal | MIT (`LICENSE`) |
 
+The clock decoder in `vulkan/raw/clocks.h` is adapted from Linux 6.12 nouveau's `nvkm/subdev/clk/gt215.c` by Ben Skeggs and Roy Spliet. The file includes the Red Hat copyright and MIT notice.
+
 The translator is built into its own library, `libtvk_m2v.dylib`, and the MIT Metal layer calls it through a small C interface. We use it under the LGPL-3.0-or-later option. If you pass on binaries, follow that licence too: include its text and the translator's source, and let people replace the library.
 
-`check/sdk/` holds small stand-in headers written for syntax checks on a PC. They are not Apple's SDK.
+`check/sdk/` and `vulkan/build-tools/standins/` hold small stand-in headers written for syntax checks on a PC. They are not Apple's SDK.
 
 Not affiliated with NVIDIA or Apple. Their names are used only to say what the hardware and interfaces are.

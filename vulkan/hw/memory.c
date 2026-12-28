@@ -98,7 +98,7 @@ int gpu_tlb(struct gpu *g)
 }
 
 /* The kernel ABI permits the intersection of Mesa's tvk_tiled_kinds
- * and nv50_mmu_kind. Tiled memory is GPU-only, untested on Misty. */
+ * and nv50_mmu_kind. Tiled memory is GPU-only, untested on the MacBook7,1. */
 static int valid_storage(uint32_t domain, uint32_t kind)
 {
     if (domain == TVK_DOMAIN_GART)
@@ -132,29 +132,77 @@ static uint32_t find_run(const struct gpu *g, uint32_t count, uint32_t align, ui
     return page_count(g);
 }
 
+/* Refusals were silent: a failed import said nothing about which page or
+ * which rule. Name both through the kext's hook, but cap the lines one
+ * boot may emit, so a broken or hostile caller cannot flood the log. */
+#define REFUSAL_LOG_MAX 32
+static int deny(struct gpu *g, const char *rule, uint64_t address)
+{
+    if (g->log_refusal && g->refusals_logged < REFUSAL_LOG_MAX) {
+        g->refusals_logged++;
+        g->log_refusal(g->io.ctx, rule, address);
+    }
+    return -1;
+}
+
+/* Why a page may not be wired, or 0 when it may. Stolen memory and the
+ * framing checks bind every system page. A program's own pages must also
+ * be ordinary RAM: outside the legacy hole below 1 MiB, outside the device
+ * hole from 3 GiB to 4 GiB, and below 16 GiB. Pages below 0xa0000 and
+ * between stolen memory and the device hole are ordinary RAM: allowed. */
+static const char *page_rule(uint64_t a, int user)
+{
+    if (!a) return "null page";
+    if (a % PG) return "unaligned page";
+    if (a >= (1ull << 40)) return "page at or above 2^40";
+    if (a >= GPU_PHYS && a < GPU_PHYS + 0x10000000u) return "stolen memory";
+    if (!user) return 0;
+    if (a >= 0xa0000 && a < 0x100000) return "legacy hole below 1 MiB";
+    if (a >= 0xc0000000 && a < (1ull << 32)) return "device hole below 4 GiB";
+    if (a >= (16ull << 30)) return "page at or above 16 GiB";
+    return 0;
+}
+
 /* Keep a sorted list independent of core handles. Even a failed create
  * can leave live translations, so transfer ownership before publishing. */
 static int system_alloc(struct gpu *g, uint64_t size, uint32_t align, uint32_t flags,
-                        uint64_t *cookie, uint64_t *va)
+                        uint64_t address, uint64_t *cookie, uint64_t *va)
 {
-    if (!g->wire || size > g->core.system_limit || (g->pending && gpu_drain(g)))
-        return -1;
+    const int user = address != 0; /* the caller's own pages rather than new ones */
+    if (!(user ? g->wire_user != 0 : g->wire != 0))
+        return deny(g, user ? "import is not enabled" : "system memory is not enabled", address);
+    if (size > g->core.system_limit)
+        return deny(g, "request exceeds the system memory limit", address);
+    if (g->pending && gpu_drain(g))
+        return deny(g, "pending work would not drain", address);
+    if (user) {
+        /* Counted here, over the list of what is really still wired, not over handles. */
+        uint64_t count = 0, bytes = 0;
+        for (const struct gpu_system *e = g->system; e; e = e->next)
+            if (e->imported) { ++count; bytes += e->size; }
+        if (size > TVK_IMPORT_MAX_BYTES || count >= TVK_IMPORT_MAX_BUFFERS ||
+            bytes + size > TVK_IMPORT_MAX_TOTAL)
+            return deny(g, "import limit", address);
+    }
     struct gpu_system **slot = &g->system;
     uint32_t base = GPU_SYS;
     while (*slot && base + size > (*slot)->va) {
         base = ((*slot)->va + (*slot)->size + align - 1) & ~(align - 1);
         slot = &(*slot)->next;
     }
-    if (base + size > GPU_SYS + g->core.system_limit) return -1;
-    struct gpu_system *s = g->wire(g->io.ctx, (uint32_t)size);
-    if (!s) return -1;
+    if (base + size > GPU_SYS + g->core.system_limit)
+        return deny(g, "system address space exhausted", address);
+    struct gpu_system *s = user ? g->wire_user(g->io.ctx, address, (uint32_t)size)
+                                : g->wire(g->io.ctx, (uint32_t)size);
+    if (!s) return deny(g, "wiring failed", address);
     s->scatter = 0;
+    s->imported = user;
     for (uint32_t i = 0; i < size / PG; ++i) {
         uint64_t a = s->dma[i];
-        if (!a || a % PG || a >= (1ull << 40) ||
-            (a >= GPU_PHYS && a < GPU_PHYS + 0x10000000u)) {
+        const char *rule = page_rule(a, user);
+        if (rule) {
             g->unwire(s);
-            return -1;
+            return deny(g, rule, a);
         }
         if (i >= 2 && i + 1 < size / PG && a != s->dma[i-1] + PG) s->scatter = 1;
     }
@@ -168,7 +216,7 @@ static int system_alloc(struct gpu *g, uint64_t size, uint32_t align, uint32_t f
         st(g, p + 4, (uint32_t)(s->dma[i] >> 32));
         st(g, p, (uint32_t)s->dma[i] | 0x21u | ((flags & TVK_BUF_GPU_READONLY) ? 8u : 0));
     }
-    if (gpu_tlb(g)) return -1;
+    if (gpu_tlb(g)) return deny(g, "TLB invalidate failed", address);
     *cookie = *va = base;
     return 0;
 }
@@ -207,7 +255,7 @@ int gpu_alloc(void *ctx, uint32_t client, uint64_t size, uint32_t align,
         !valid_storage(domain, kind) || (flags & ~(uint32_t)(TVK_BUF_GPU_READONLY | TVK_BUF_SYSTEM)))
         return -1;
     if (flags & TVK_BUF_SYSTEM)
-        return domain == TVK_DOMAIN_GART ? system_alloc(g, size, align, flags, cookie, va) : -1;
+        return domain == TVK_DOMAIN_GART ? system_alloc(g, size, align, flags, 0, cookie, va) : -1;
     if (size > g->limit - GPU_USER) return -1;
     uint32_t count = (uint32_t)size / PG;
     uint32_t first = page_count(g);
@@ -230,6 +278,18 @@ int gpu_alloc(void *ctx, uint32_t client, uint64_t size, uint32_t align,
         return -1; /* Retain the run if the GPU may have observed its PTEs. */
     *cookie = *va = addr;
     return 0;
+}
+
+/* Same page tables and the same release path as a system buffer. */
+int gpu_import(void *ctx, uint32_t client, uint64_t address, uint64_t size,
+               uint64_t *cookie, uint64_t *va)
+{
+    struct gpu *g = ctx;
+    *cookie = *va = 0;
+    if (g->s.lost || !g->s.up || !client || client != g->s.active || !address || address % PG ||
+        !size || size % PG || size > TVK_IMPORT_MAX_BYTES)
+        return -1;
+    return system_alloc(g, size, PG, TVK_BUF_SYSTEM, address, cookie, va);
 }
 
 void gpu_release(void *ctx, uint64_t cookie)

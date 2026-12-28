@@ -67,7 +67,7 @@ static void report(const char *error,int code,int line)
         1000*stats.present,stats.samples,1000*stats.present_total,1000*stats.prepare,
         1000*stats.pace,1000*stats.commit,stats.detail_samples,1000*stats.elapsed,
         stats.elapsed ? stats.frames/stats.elapsed : 0,
-        stats.fps_limit,1000*stats.throttle,stats.resizes,present_quad?"quad":"copy",
+        stats.fps_limit,1000*stats.throttle,stats.resizes,present_name,
         stats.initial,stats.final?stats.final:resident());
     if (error) printf("{\"operation\":\"%s\",\"code\":%d,\"line\":%d}",error,code,line);
     else printf("null");
@@ -118,7 +118,7 @@ static void resources(void)
 
 struct target {
     VkSwapchainKHR swap;
-    VkImage images[3], rt[2];
+    VkImage images[8], rt[2]; /* TVK_PRESENT=direct makes seven */
     uint32_t count;
     VkDeviceMemory mem[2];
     VkImageView views[2];
@@ -175,10 +175,12 @@ static int resize(void)
         .clipped=VK_TRUE},NULL,&t.swap);
     if (r==VK_ERROR_OUT_OF_DATE_KHR) { t.swap=VK_NULL_HANDLE; return 0; }
     if (r!=VK_SUCCESS) fail("vkCreateSwapchainKHR",r,__LINE__);
-    n=3;
+    n=8; /* direct present makes seven, the others two or three */
     VK(GetSwapchainImagesKHR,dev,t.swap,&n,t.images);
-    REQUIRE(n>=caps.minImageCount && n<=3,"swapchain image count");
+    REQUIRE(n>=caps.minImageCount && n<=8,"swapchain image count");
     t.count=n;
+    /* The driver may still have fallen back to copying when it made the images. */
+    if (!strcmp(present_name,"direct") && n!=7) present_name="quad (direct refused)";
     for (uint32_t i=0;i<n;i++) {
         REQUIRE(t.images[i],"missing swapchain image");
         for (uint32_t j=0;j<i;j++) REQUIRE(t.images[i]!=t.images[j],"duplicate swapchain image");

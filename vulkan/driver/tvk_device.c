@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "tvk_private.h"
+#include "tvk_present.h"
 
 #include <sys/mman.h>
 
@@ -1172,6 +1173,29 @@ tvk_AllocateMemory(VkDevice device,
       /* si ya estaba abierto aquí (exportado por este dispositivo), su memoria ya cuenta */
       tvk_bo_ref(dev, mem->bo.handle);
       close(imp->fd);   /* la especificación: al importar bien, el fd pasa a ser nuestro */
+      *pMem = tvk_device_memory_to_handle(mem);
+      return VK_SUCCESS;
+   }
+#endif
+
+#ifdef __APPLE__
+   /* Our own TVK_PRESENT=direct only (1.3.0): wire the caller's pages instead of
+    * allocating. The extension is not advertised, so nobody else gets here. */
+   const VkImportMemoryHostPointerInfoEXT *host =
+      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
+   if (host && host->handleType) {
+      const uint64_t bytes = pAllocateInfo->allocationSize;
+      int ret = -EINVAL;
+      if (tvk_direct_wanted() && domain == TVK_DOMAIN_SYSTEM && !mem->kind)
+         ret = tvk_bo_import_memory(dev->fd, host->pHostPointer, bytes, &mem->bo);
+      if (ret) {
+         vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
+         return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE, "import of %" PRIu64 " bytes: %s",
+                          bytes, strerror(-ret));
+      }
+      mem->heap = pdev->types[pAllocateInfo->memoryTypeIndex].heapIndex;
+      mem->contada = bytes;
+      p_atomic_add(&pdev->heap_used[mem->heap], bytes);
       *pMem = tvk_device_memory_to_handle(mem);
       return VK_SUCCESS;
    }

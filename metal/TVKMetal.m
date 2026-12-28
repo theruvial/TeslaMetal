@@ -24,7 +24,7 @@
  X(CreateBuffer) X(GetBufferMemoryRequirements) X(AllocateMemory) X(BindBufferMemory) X(MapMemory) \
  X(GetBufferDeviceAddress) X(UnmapMemory) X(FreeMemory) X(DestroyBuffer) X(CreateImage) X(DestroyImage) \
  X(GetImageMemoryRequirements) X(BindImageMemory) X(CreateImageView) X(DestroyImageView) \
- X(CreateSampler) X(DestroySampler) X(CmdCopyBuffer) X(CmdCopyImageToBuffer) X(CmdCopyBufferToImage) X(CmdCopyImage) \
+ X(CreateSampler) X(DestroySampler) X(CmdCopyBuffer) X(CmdFillBuffer) X(CmdCopyImageToBuffer) X(CmdCopyBufferToImage) X(CmdCopyImage) \
  X(CreateShaderModule) X(DestroyShaderModule) X(CreateGraphicsPipelines) X(CreatePipelineLayout) \
  X(DestroyPipeline) X(DestroyPipelineLayout) X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) \
  X(CreateDescriptorPool) X(DestroyDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
@@ -727,6 +727,14 @@ SLOTS(Fragment,fragment)
     [cmd->keep addObject:a];[cmd->keep addObject:b];barrier(cmd->cb);
     vkCmdCopyBuffer(cmd->cb,a->buf,b->buf,1,&(VkBufferCopy){o,d,n});
 }
+// macOS Metal wants a multiple of four for both, as the chip's fill does.
+- (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value{
+    TVBuffer *b=(TVBuffer *)buffer;
+    VALIDATE([b isKindOfClass:[TVBuffer class]]&&range.length&&range.location<b->size&&
+             range.length<=b->size-range.location&&!(range.location&3)&&!(range.length&3));
+    [cmd->keep addObject:b];barrier(cmd->cb);
+    vkCmdFillBuffer(cmd->cb,b->buf,range.location,range.length,value*0x01010101u);
+}
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)o
      sourceSize:(MTLSize)n toTexture:(id<MTLTexture>)dst destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)d{
     TVTexture *a=(TVTexture *)src,*b=(TVTexture *)dst;
@@ -750,11 +758,13 @@ SLOTS(Fragment,fragment)
 }
 @end
 
+#include <unistd.h>
 #include "Present.inc"
 
 @interface TVLayer:CALayer<TVKDrawableLayer>{
 @public void *presenter; TVBuffer *staging; TVLinear *picture;
     TVTexture *ring[3]; __weak TVTexture *lent[3];
+    double presented; // when this layer last showed a frame
 }
 - (TVTexture *)drawableImage:(MTLTextureDescriptor *)d;
 @property(nonatomic,strong) id<MTLDevice> device;
@@ -762,7 +772,7 @@ SLOTS(Fragment,fragment)
 @property(nonatomic) CGSize drawableSize;
 @end
 @interface TVDrawable:TVObject<CAMetalDrawable>{
-@public TVLayer *surface; TVTexture *image; BOOL shown;
+@public TVLayer *surface; TVTexture *image; BOOL shown; CFTimeInterval hold;
 }
 - (BOOL)publish;
 - (BOOL)publishSurface;
@@ -809,11 +819,19 @@ CALayer<TVKDrawableLayer> *TVKMetalCreateLayer(id<MTLDevice> d){
 // Ours, not a CAMetalLayer: the public drawable protocol promises that class.
 - (CAMetalLayer *)layer{return (CAMetalLayer *)surface;}
 - (void)present{[self publish];}
+- (void)presentAfterMinimumDuration:(CFTimeInterval)duration{
+    hold=duration;[self publish];
+}
 - (BOOL)publish{
     if(shown||![NSThread isMainThread]){problem(@"present once on the main thread");return NO;}
     shown=YES;
     static BOOL registered;
     if(!registered){registered=YES;atexit(reportTiming);}
+    // The frame before this one stays for at least `hold`. Never wait more than
+    // a second, whatever was asked.
+    double wait=hold>0&&surface->presented?surface->presented+hold-CACurrentMediaTime():0;
+    if(wait>0)usleep((useconds_t)((wait<1?wait:1)*1e6));
+    surface->presented=CACurrentMediaTime();
     timing.cgimage=cgimagePath();
     if(!timing.cgimage)return [self publishSurface];
     size_t w=image->w,h=image->h;
@@ -968,6 +986,10 @@ static BOOL attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAttachmen
 - (void)presentDrawable:(id<MTLDrawable>)d{
     if(committed||![(id)d isKindOfClass:[TVDrawable class]])[self fail:@"invalid drawable"];
     else [presents addObject:d];
+}
+- (void)presentDrawable:(id<MTLDrawable>)d afterMinimumDuration:(CFTimeInterval)duration{
+    if([(id)d isKindOfClass:[TVDrawable class]])((TVDrawable *)d)->hold=duration;
+    [self presentDrawable:d];
 }
 - (void)addCompletedHandler:(MTLCommandBufferHandler)block{
     if(block&&!committed)[handlers addObject:[block copy]];else [self fail:@"late completion handler"];

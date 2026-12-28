@@ -25,6 +25,7 @@ struct gpu_system {
  struct gpu_system *next;
  uint64_t *dma;
  uint32_t va, size, scatter;
+ uint32_t imported; /* the caller's own pages, wired, not ours */
 };
 struct gpu_io {
  void *ctx;
@@ -50,7 +51,10 @@ struct gpu {
  uint32_t prefer_direct;
  struct gpu_system *system;
  struct gpu_system *(*wire)(void *,uint32_t);
- void (*unwire)(struct gpu_system *);
+ void (*unwire)(struct gpu_system *); /* both kinds */
+ struct gpu_system *(*wire_user)(void *,uint64_t,uint32_t); /* null unless tvkimport=1 */
+ void (*log_refusal)(void *,const char *,uint64_t); /* refusal rule and page, may be null */
+ uint32_t refusals_logged; /* refusal lines emitted; hw/memory.c caps the total */
  void (*prepare_submit)(void *,const struct tvk_resolved_buffer *,uint32_t);
  uint64_t ref,pending,deadline;
  uint32_t fence,first,shutdown;
@@ -65,6 +69,8 @@ static inline uint64_t now_ns(struct gpu*g){return g->io.now(g->io.ctx);}
 int gpu_init(struct gpu*,const struct gpu_io*,uint32_t level);
 int gpu_init_limit(struct gpu*,const struct gpu_io*,uint32_t level,uint32_t limit);
 void gpu_enable_system(struct gpu *,uint32_t,struct gpu_system *(*)(void *,uint32_t),void (*)(struct gpu_system *));
+void gpu_enable_import(struct gpu *,struct gpu_system *(*)(void *,uint64_t,uint32_t));
+int gpu_import(void*,uint32_t,uint64_t,uint64_t,uint64_t*,uint64_t*);
 int gpu_open(struct gpu*,uint32_t*);
 int gpu_close(struct gpu*,uint32_t);
 int gpu_request(struct gpu*,uint32_t,const void*,size_t,void*,size_t);

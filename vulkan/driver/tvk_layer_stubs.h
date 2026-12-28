@@ -22,6 +22,7 @@
 + (void)commit;
 @end
 int IOSurfaceIsInUse(IOSurfaceRef);
+extern CFStringRef kIOSurfaceBytesPerRow, kIOSurfaceAllocSize;
 typedef struct CVLink *CVDisplayLinkRef;
 typedef struct CVStamp CVTimeStamp;
 typedef unsigned long long CVOptionFlags;

@@ -1,4 +1,4 @@
-// Adapted from TVKSteps/run.h. See NOTICE for nouveau MIT attribution.
+// Adapted from the earlier display checks. See NOTICE for nouveau MIT attribution.
 // Private helper namespace to avoid collisions with IOKit.
 namespace scanout {
 enum : uint32_t { Physical = GPU_PHYS, Arena = GPU_BASE, Stolen = 0x10000000,
@@ -30,15 +30,16 @@ static inline unsigned surface(uint32_t size, uint32_t storage, uint32_t offset,
         return Display;
     return start < arenaEnd && end > Arena ? Overlap : OK;
 }
+// Armed state sits at the address, the queued value one word below it.
+static const uint32_t armed[] = {0x610a88, 0x610a94, 0x610b1c, 0x610b24, 0x610acc, 0x610a3c,
+                                     0x610a28, 0x610c54, 0x610910, 0x610a0c, 0x61095c, 0x610c6c,
+                                     0x610c60, 0x610a5c, 0x610870, 0x610804, 0x610810, 0x61081c};
 static inline unsigned display(gpu *d, bool observed) {
     // Support only the captured core plane. Reject extra heads, formats and secondary users.
     uint32_t instance = RD(0x610010);
     if (instance != 1 && instance != 9)
         return Display;
     // Refuse a queued flip even when the currently armed surface is safe.
-    static const uint32_t armed[] = {0x610a88, 0x610a94, 0x610b1c, 0x610b24, 0x610acc, 0x610a3c,
-                                     0x610a28, 0x610c54, 0x610910, 0x610a0c, 0x61095c, 0x610c6c,
-                                     0x610c60, 0x610a5c, 0x610870, 0x610804, 0x610810, 0x61081c};
     for (unsigned h = 0; h <= 0x540; h += 0x540) {
         for (unsigned j = 0; j < sizeof armed / sizeof armed[0]; j++) {
             uint32_t a = armed[j] + h;
@@ -55,8 +56,9 @@ static inline unsigned display(gpu *d, bool observed) {
     if (RD(0x61105c) || RD(0x610f7c) || RD(0x610a3c) != 0x636f7265 || RD(0x610acc) != 0xcf00)
         return Display;
     uint32_t size = RD(0x610b1c), storage = RD(0x610b24), first = RD(0x610a88), second = RD(0x610a94);
-    // Allow only the Monterey scanout measured on this exact machine.
-    if (size != 0x03200500 || storage != 0x8003 || first != 0x100 || second)
+    // Allow only the two Monterey scanouts measured on this exact machine: 0x8003 after a
+    // start with the lid open, 0x8000 with it closed (2026-12-28). Both end at 0x650000.
+    if (size != 0x03200500 || (storage != 0x8003 && storage != 0x8000) || first != 0x100 || second)
         return Display;
     unsigned known = 0, unknown = 0;
     // engine/disp/nv50.c:628, core/ramht.c:81-94, engine/dma/usernv50.c:44-57.

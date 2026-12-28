@@ -1,4 +1,4 @@
-"""Exercise a disposable copy of manage.sh. Never use real bundles or macOS tools."""
+"""Exercise disposable copies of the installation scripts. Never use real bundles or macOS tools."""
 from pathlib import Path
 import os
 import subprocess
@@ -45,12 +45,49 @@ mv() {
 script = script.replace('dst=$PWD/',prefix+'\ndst=$PWD/')
 assert prefix in script
 
-def simulate(action="upgrade", loaded="1.1.0", installed="1.1.0", candidate="1.2.0",
+swap = (here / "swap-kext.sh").read_text().replace("/System/Library/", "$PWD/system/")
+for key, value in bindings.items():
+    swap = swap.replace(key, value)
+swap = swap.replace("$EUID != 0", "1 != 1")
+assert "/Library/" not in swap and "/usr/libexec/" not in swap and "$EUID" not in swap
+swap_stubs = prefix + r"""
+nvram() { printf 'csr-active-config\t%s\n' "$(cat csr)"; }
+kmutil() {
+    echo "$*" >> calls
+    case "$1" in
+        create)
+            while [[ $# -gt 1 && $1 != -A ]]; do shift; done
+            [[ $1 == -A ]] || return 1
+            echo new > "$2" ;;
+        inspect) cat listing ;;
+        *) return 1 ;;
+    esac
+}
+sync() { [[ ! -f fail_sync ]]; }
+"""
+swap = swap.replace('export PATH=', swap_stubs+'\nexport PATH=')
+assert swap_stubs in swap
+
+def simulate(action="upgrade", loaded="1.2.0", installed="1.2.0", candidate="1.3.3",
              bundle="org.thea.TVKGPU", fault=None, apply=True, success=False):
     with tempfile.TemporaryDirectory(dir=here) as d:
         base = Path(d)
         (base/"install").mkdir()
         (base/"install/manage.sh").write_bytes(script.encode())
+        (base/"install/swap-kext.sh").write_bytes(swap.encode())
+        kc = base/"library/KernelCollections/AuxiliaryKernelExtensions.kc"
+        if action=="swap":
+            kc.parent.mkdir(parents=True)
+            kc.write_bytes(b"old")
+            (base/"csr").write_text("unexpected" if fault=="sip" else "%03%0a%00%00")
+            row = "org.thea.TVKGPU 1.3.3"
+            if fault=="inspect":
+                row += "0"
+            if fault=="duplicate":
+                row += "\n" + row
+            (base/"listing").write_bytes((row+"\n").encode())
+            if fault=="sync":
+                (base/"fail_sync").touch()
         dst = base/"library/Extensions/TVKGPU.kext"
         src = base/"build/TVKGPU.kext"
         dst.parent.mkdir(parents=True)
@@ -65,9 +102,10 @@ def simulate(action="upgrade", loaded="1.1.0", installed="1.1.0", candidate="1.2
             (src/"badsig").touch()
         line=f"191 0 0x0 0xd000 0xd000 org.thea.TVKGPU ({loaded}) UUID <16>\n" if loaded else ""
         if fault=="conflict":
-            line+="org.thea.TVKProbe (1.1.0)\n"
+            line+="org.thea.TVKProbe (1.2.0)\n"
         (base/"loaded").write_bytes(line.encode())
-        result=subprocess.run([bash,"--noprofile","--norc","install/manage.sh",action,
+        command = ["install/swap-kext.sh"] if action=="swap" else ["install/manage.sh",action]
+        result=subprocess.run([bash,"--noprofile","--norc",*command,
                                *(["--apply"] if apply else [])],cwd=base,capture_output=True,
                               env=dict(os.environ,TEMP=d,TMP=d))
         assert (result.returncode==0)==success,(action,loaded,fault,result)
@@ -75,15 +113,34 @@ def simulate(action="upgrade", loaded="1.1.0", installed="1.1.0", candidate="1.2
         def version(path):
             return (path/"Contents/MacOS/TVKGPU").read_text() if path.exists() else None
         archives=list((base/"library").glob("TVKGPU-*/TVKGPU.kext"))
+        if action=="swap":
+            if apply and success:
+                assert version(dst)==candidate and kc.read_bytes()==b"new\n"
+                archive, = archives
+                assert version(archive)==installed
+                assert (archive.parent/kc.name).read_bytes()==b"old"
+                assert [c.split()[0] for c in calls]==["create","inspect"]
+                assert calls[0].split("-b ")[1:]==["org.thea.TVKGPU"]
+            else:
+                assert version(dst)==installed and kc.read_bytes()==b"old"
+                if fault in ("inspect","duplicate","sync"):
+                    assert len(calls)==2
+                else:
+                    assert not calls
+            return
         if not apply:
             assert not calls and not archives and version(dst)==installed
         elif success:
-            assert version(dst)==candidate
-            assert len(archives)==1 and version(archives[0])==installed
-            assert installed in archives[0].parent.name
-            assert archives[0].parent.name in result.stdout.decode()
+            assert version(dst)==(None if action=="remove" else candidate)
+            if installed:
+                assert len(archives)==1 and version(archives[0])==installed
+                assert archives[0].parent.name in result.stdout.decode()
+                if action=="upgrade":
+                    assert installed in archives[0].parent.name
+            else:
+                assert not archives
             assert calls[0]=="showloaded"
-            if loaded:
+            if loaded or action=="remove":
                 assert calls==["showloaded"]
             else:
                 assert len(calls)==2 and calls[1].startswith("load -p ")
@@ -93,15 +150,27 @@ def simulate(action="upgrade", loaded="1.1.0", installed="1.1.0", candidate="1.2
 simulate(apply=False,success=True)
 simulate(success=True)
 simulate(loaded=None,success=True)
+simulate(action="remove",loaded=None,success=True)
 simulate(action="remove")
+simulate(action="install",loaded=None,installed=None,success=True)
+simulate(action="install",loaded=None,installed=None,candidate="1.2.0")
+simulate(action="install",loaded=None,installed=None,candidate="1.3.1")
 simulate(action="install",loaded=None)
 simulate(installed=None)
-simulate(installed="1.2.0")
-simulate(candidate="1.1.0")
-simulate(loaded="1.2.0")
+simulate(installed="1.3.3")
+simulate(candidate="1.2.0")
+simulate(loaded="1.3.3")
 simulate(loaded="1.0.0",installed="1.0.0")
 simulate(loaded="1.0.0")
 simulate(bundle="org.example.TVKGPU")
 for problem in ["conflict","signature","rename"]:
     simulate(fault=problem)
 print("Passed upgrade dry run, backups, loaded deferral, rollback and refusal paths")
+simulate("swap",apply=False,success=True)
+simulate("swap",success=True)
+simulate("swap",installed="1.3.1",success=True)
+simulate("swap",candidate="1.3.1")
+simulate("swap",installed="1.3.3")
+for problem in ["sip","signature","rename","inspect","duplicate","sync"]:
+    simulate("swap",fault=problem)
+print("Passed swap preview, version and SIP checks, collection inspection and rollback")

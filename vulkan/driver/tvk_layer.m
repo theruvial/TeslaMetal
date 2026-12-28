@@ -25,6 +25,10 @@
 #define TVK_LAYER_REF
 #endif
 
+/* The window server held two of three often enough that half of the full screen
+ * frames needed a fresh surface (506 of 1086, 2026-12-27). Four, never more. */
+#define RING 4
+
 @interface TVKGPUTick : NSObject {
 @public unsigned count;
 }
@@ -38,10 +42,11 @@
     TVK_LAYER_REF CALayer *layer;
     TVKGPUTick *tick;
     CVDisplayLinkRef link;
-    IOSurfaceRef ring[3];
+    IOSurfaceRef ring[RING];
     unsigned lastTick, cursor;
     unsigned published;
     VkExtent2D extent;
+    id shown; /* what the layer was last given, so that close can take it back */
 }
 @end
 @implementation TVKGPUPresenter
@@ -51,7 +56,7 @@
         CVDisplayLinkStop(link);
         CVDisplayLinkRelease(link);
     }
-    for (int i=0; i<3; ++i) if (ring[i]) CFRelease(ring[i]);
+    for (int i=0; i<RING; ++i) if (ring[i]) CFRelease(ring[i]);
 }
 @end
 
@@ -85,9 +90,8 @@ void *tvk_layer_open(const void *object, int is_view)
 void tvk_layer_close(void *handle)
 {
     TVKGPUPresenter *p = (__bridge_transfer TVKGPUPresenter *)handle;
-    for (int i=0; i<3; ++i)
-        if (p->ring[i] && p->layer.contents == (__bridge id)p->ring[i])
-            p->layer.contents = nil;
+    if (p->shown && p->layer.contents == p->shown)
+        p->layer.contents = nil;
 }
 
 VkResult tvk_layer_size(void *handle, VkExtent2D *size)
@@ -116,13 +120,14 @@ static IOSurfaceRef new_surface(VkExtent2D size)
 
 /* Measured on the machine without a window (big/surface_bench.c, 2026-12-27),
  * 1280x800: a fresh surface costs 3.9 ms of page faults on top of a 2.2 ms copy;
- * a reused one costs 1.4 ms. TVK_SURFACE=reuse writes a published surface again
- * once the system says it is not in use. Off by default: a commit the window
- * server has not counted yet would show as a torn frame. */
+ * a reused one costs 1.4 ms. A published surface is therefore written again once
+ * the system says it is not in use. Thea watched the Metal cube this way
+ * (2026-12-27, no tearing seen; full screen not yet watched). TVK_SURFACE=fresh
+ * replaces each published surface instead, as before. */
 static int reuse_surfaces(void)
 {
     const char *s = getenv("TVK_SURFACE");
-    return s && !strcmp(s,"reuse");
+    return !s || strcmp(s,"fresh");
 }
 
 /* TVK_COPY_TIMING=1: where the row copy goes, printed when the program ends. */
@@ -143,13 +148,41 @@ static int prepare(TVKGPUPresenter *p, VkExtent2D size)
     if (p->extent.width == size.width && p->extent.height == size.height) return 1;
     p->extent = (VkExtent2D){0};
     p->published = 0;
-    for (int i=0; i<3; ++i) {
+    for (int i=0; i<RING; ++i) {
         if (p->ring[i]) CFRelease(p->ring[i]);
         p->ring[i] = new_surface(size);
         if (!p->ring[i]) return 0;
     }
     p->extent = size;
     return 1;
+}
+
+/* Hand a finished, unlocked surface to the layer, at most one per display tick.
+ * `ready` is when the picture was complete; ns[3] and ns[4] are pace and commit. */
+static VkResult show(TVKGPUPresenter *p, IOSurfaceRef surface, int immediate, double ready,
+                     double *ended, uint64_t ns[5])
+{
+    /* Consume at most one slot per display interval. A tick during
+     * render or copy is already usable. Never accumulate tick credits. */
+    while (!immediate && __atomic_load_n(&p->tick->count,__ATOMIC_ACQUIRE) == p->lastTick) {
+        if (CACurrentMediaTime()-ready > 1) return VK_ERROR_SURFACE_LOST_KHR;
+        usleep(250);
+    }
+    double c = CACurrentMediaTime();
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (p->view && (WIDTH(p->layer.bounds) != WIDTH(p->view.bounds) ||
+                    HEIGHT(p->layer.bounds) != HEIGHT(p->view.bounds)))
+        p->layer.frame = p->view.bounds;
+    p->layer.contents = (__bridge id)surface;
+    p->shown = (__bridge id)surface;
+    [CATransaction commit];
+    [CATransaction flush];
+    p->lastTick = __atomic_load_n(&p->tick->count,__ATOMIC_ACQUIRE);
+    *ended = CACurrentMediaTime();
+    ns[3] = (c-ready)*1e9;
+    ns[4] = (*ended-c)*1e9;
+    return VK_SUCCESS;
 }
 
 /* The Metal layer shares this: its picture may differ in size from the layer,
@@ -161,16 +194,27 @@ VkResult tvk_layer_publish(void *handle, VkExtent2D size, const unsigned char *m
         TVKGPUPresenter *p = (__bridge TVKGPUPresenter *)handle;
         double start = CACurrentMediaTime();
         if (!prepare(p,size)) return VK_ERROR_OUT_OF_HOST_MEMORY;
-        /* A delayed CA commit may not be counted by IOSurfaceIsInUse yet.
-         * Rotate three retained frames, replacing each published allocation
-         * instead of ever writing it again. CA owns any longer lifetime. */
-        unsigned i = p->cursor++ % 3;
+        /* A delayed CA commit may not be counted by IOSurfaceIsInUse yet, so
+         * only the two published longest ago are ever considered. CA owns any
+         * longer lifetime. */
+        unsigned i = p->cursor++ % RING;
         static int timing = -1;
         if (timing < 0) {
             timing = getenv("TVK_COPY_TIMING") != NULL;
             if (timing) atexit(report_split);
         }
-        int again = (p->published & (1u << i)) && reuse_surfaces() && !IOSurfaceIsInUse(p->ring[i]);
+        int again = 0;
+        if ((p->published & (1u << i)) && reuse_surfaces()) {
+            unsigned next = p->cursor % RING;
+            if (!IOSurfaceIsInUse(p->ring[i])) again = 1;
+            else if ((p->published & (1u << next)) && !IOSurfaceIsInUse(p->ring[next])) {
+                /* Swap places so that the order of age stays the order of the ring. */
+                IOSurfaceRef held = p->ring[i];
+                p->ring[i] = p->ring[next];
+                p->ring[next] = held;
+                again = 1;
+            }
+        }
         if (timing) { split.frames++; again ? split.reused++ : split.fresh++; }
         if ((p->published & (1u << i)) && !again) {
             IOSurfaceRef next = new_surface(size);
@@ -206,28 +250,90 @@ VkResult tvk_layer_publish(void *handle, VkExtent2D size, const unsigned char *m
             split.copy += rows - touched;
             split.unlock += b - rows;
         }
-        /* Consume at most one slot per display interval. A tick during
-         * render or copy is already usable. Never accumulate tick credits. */
-        while (!immediate && __atomic_load_n(&p->tick->count,__ATOMIC_ACQUIRE) == p->lastTick) {
-            if (CACurrentMediaTime()-b > 1) return VK_ERROR_SURFACE_LOST_KHR;
-            usleep(250);
-        }
-        double c = CACurrentMediaTime();
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        if (p->view && (WIDTH(p->layer.bounds) != WIDTH(p->view.bounds) ||
-                        HEIGHT(p->layer.bounds) != HEIGHT(p->view.bounds)))
-            p->layer.frame = p->view.bounds;
-        p->layer.contents = (__bridge id)surface;
-        [CATransaction commit];
-        [CATransaction flush];
-        p->lastTick = __atomic_load_n(&p->tick->count,__ATOMIC_ACQUIRE);
-        double endTime = CACurrentMediaTime();
+        double endTime;
+        VkResult r = show(p,surface,immediate,b,&endTime,ns);
+        if (r) return r;
         ns[0] = (b-a)*1e9;
         ns[1] = ((endTime-b)+(a-start))*1e9;
         ns[2] = (a-start)*1e9;
-        ns[3] = (c-b)*1e9;
-        ns[4] = (endTime-c)*1e9;
+        return VK_SUCCESS;
+    }
+}
+
+static void report_timing(const uint64_t ns[5])
+{
+    /* Preserve the two-word wire format for the earlier app. */
+    const char *fd = getenv("TVK_TIMING_V2_FD");
+    int detailed = fd != NULL;
+    if (!fd) fd = getenv("TVK_TIMING_FD");
+    if (fd) {
+        char *end;
+        long n = strtol(fd,&end,10);
+        if (!*end && n>=3 && n<=INT32_MAX) (void)write((int)n,ns,(detailed ? 5 : 2)*sizeof(*ns));
+    }
+}
+
+static VkResult same_size(void *handle, VkExtent2D size)
+{
+    VkExtent2D current;
+    VkResult r = tvk_layer_size(handle,&current);
+    if (r) return r;
+    return current.width != size.width || current.height != size.height ? VK_ERROR_OUT_OF_DATE_KHR : VK_SUCCESS;
+}
+
+void *tvk_surface_new(VkExtent2D size, size_t pitch, size_t bytes, void **base)
+{
+    @autoreleasepool {
+        NSDictionary *props = @{
+            (__bridge id)kIOSurfaceWidth: @(size.width),
+            (__bridge id)kIOSurfaceHeight: @(size.height),
+            (__bridge id)kIOSurfaceBytesPerElement: @4,
+            (__bridge id)kIOSurfaceBytesPerRow: @((uint32_t)pitch),
+            (__bridge id)kIOSurfaceAllocSize: @((uint32_t)bytes),
+            (__bridge id)kIOSurfacePixelFormat: @((uint32_t)'BGRA')
+        };
+        IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        if (!surface) return NULL;
+        void *at = IOSurfaceGetBaseAddress(surface);
+        if (IOSurfaceGetBytesPerRow(surface) != pitch || IOSurfaceGetAllocSize(surface) < bytes ||
+            !at || ((uintptr_t)at & 4095)) {
+            CFRelease(surface);
+            return NULL;
+        }
+        *base = at;
+        return surface;
+    }
+}
+
+int tvk_surface_in_use(void *surface)
+{
+    return IOSurfaceIsInUse((IOSurfaceRef)surface) != 0;
+}
+
+void tvk_surface_free(void *surface)
+{
+    if (surface) CFRelease((IOSurfaceRef)surface);
+}
+
+/* The chip has already written the picture. Locking and unlocking without
+ * touching it moves the surface's seed, which tells readers that it changed. */
+VkResult tvk_layer_present_surface(void *handle, VkExtent2D size, void *surface, int immediate)
+{
+    @autoreleasepool {
+        VkResult r = same_size(handle,size);
+        if (r) return r;
+        TVKGPUPresenter *p = (__bridge TVKGPUPresenter *)handle;
+        double start = CACurrentMediaTime();
+        if (IOSurfaceLock((IOSurfaceRef)surface,0,NULL) || IOSurfaceUnlock((IOSurfaceRef)surface,0,NULL))
+            return VK_ERROR_SURFACE_LOST_KHR;
+        double ready = CACurrentMediaTime(), ended;
+        uint64_t ns[5];
+        r = show(p,(IOSurfaceRef)surface,immediate,ready,&ended,ns);
+        if (r) return r;
+        ns[0] = 0; /* no copy */
+        ns[2] = (ready-start)*1e9;
+        ns[1] = ((ended-ready)+(ready-start))*1e9;
+        report_timing(ns);
         return VK_SUCCESS;
     }
 }
@@ -235,23 +341,12 @@ VkResult tvk_layer_publish(void *handle, VkExtent2D size, const unsigned char *m
 VkResult tvk_layer_present(void *handle, VkExtent2D size, const unsigned char *map, size_t pitch, int immediate,int bgra)
 {
     @autoreleasepool {
-        VkExtent2D current;
-        VkResult r = tvk_layer_size(handle,&current);
+        VkResult r = same_size(handle,size);
         if (r) return r;
-        if (current.width != size.width || current.height != size.height)
-            return VK_ERROR_OUT_OF_DATE_KHR;
         uint64_t ns[5];
         r = tvk_layer_publish(handle,size,map,pitch,immediate,bgra,ns);
         if (r) return r;
-        /* Preserve the two-word wire format for the earlier app. */
-        const char *fd = getenv("TVK_TIMING_V2_FD");
-        int detailed = fd != NULL;
-        if (!fd) fd = getenv("TVK_TIMING_FD");
-        if (fd) {
-            char *end;
-            long n = strtol(fd,&end,10);
-            if (!*end && n>=3 && n<=INT32_MAX) (void)write((int)n,ns,detailed ? sizeof ns : 2*sizeof(*ns));
-        }
+        report_timing(ns);
         return VK_SUCCESS;
     }
 }

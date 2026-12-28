@@ -69,7 +69,7 @@ def vulkan(obj):
     # regex over X-macros. String merging can fold a suffix into another name.
     names = {n.decode() for n in re.findall(rb'vk([A-Z]\w+)\0',obj.read_bytes())}
     require({'CreateInstance','CreateDevice','CreateGraphicsPipelines','CmdDraw',
-             'CmdDrawIndexed','QueueSubmit','GetDeviceProcAddr'},names,'expected calls absent')
+             'CmdDrawIndexed','CmdFillBuffer','QueueSubmit','GetDeviceProcAddr'},names,'expected calls absent')
     defined = symbols(driver, sorted(p.name for p in driver.glob('*.o')))
     require({'_vk_icdGetInstanceProcAddr'},defined,'ICD loader missing')
     implementations = {s.split('_',2)[2] for s in defined if s.startswith('_tvk_')}
@@ -114,6 +114,8 @@ def selectors(tmp):
     require(public | {'newLibraryWithData:error:', 'newLibraryWithSource:options:error:',
                       'drawPrimitives:vertexStart:vertexCount:instanceCount:',
                       'drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:',
+                      'fillBuffer:range:value:', 'presentAfterMinimumDuration:',
+                      'presentDrawable:afterMinimumDuration:',
                       'methodSignatureForSelector:', 'forwardInvocation:'},
             methods,'missing Objective-C implementation')
     print(len(public),'probe and demo selectors present as method bodies')
@@ -133,6 +135,7 @@ def main():
             exports[src.stem] = symbols(tmp,[obj])
             print(src.relative_to(root),'compiled,',len(imports[src.stem]),'imports',flush=True)
         require({'TVKMetal','Insert','tests','demo','surface'},set(imports),'missing source')
+        selectors(tmp)
         null_resettable()
         vulkan(tmp/'TVKMetal.o')
         rust = symbols(root,[library])

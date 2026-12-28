@@ -27,6 +27,15 @@ void CFDataGetBytes(CFDataRef, CFIndex, uint8_t *);
 CFTypeID CFStringGetTypeID(void);
 CFIndex CFStringGetLength(CFStringRef);
 CFIndex CFDictionaryGetCount(CFDictionaryRef);
+typedef const struct __CFNumber *CFNumberRef;
+typedef long CFNumberType;
+enum { kCFNumberSInt32Type = 3 };
+typedef struct { CFIndex version; } CFDictionaryKeyCallBacks, CFDictionaryValueCallBacks;
+extern const CFDictionaryKeyCallBacks kCFTypeDictionaryKeyCallBacks;
+extern const CFDictionaryValueCallBacks kCFTypeDictionaryValueCallBacks;
+CFNumberRef CFNumberCreate(CFAllocatorRef, CFNumberType, const void *);
+CFDictionaryRef CFDictionaryCreate(CFAllocatorRef, const void **, const void **, CFIndex,
+    const CFDictionaryKeyCallBacks *, const CFDictionaryValueCallBacks *);
 /* The real CFSTR() expands to a call to this exported function. */
 const CFStringRef __CFStringMakeConstantString(const char *);
 #define CFSTR(cStr) __CFStringMakeConstantString("" cStr "")

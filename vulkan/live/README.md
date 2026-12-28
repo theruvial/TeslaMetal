@@ -1,24 +1,24 @@
 # Spinning cube
 
-Start **after** all off-screen checks pass, from Terminal in the logged-in
-desktop session. Use a trusted extracted tree, including the build directory.
-The app loads the local ICD relative to this directory. Running an arbitrary
-ICD as root gives it full control of the machine. TVKGPU 1.0.0 only accepts
-root in the opening task. The app checks effective UID and window visibility.
-SSH also worked on Misty while the desktop user was logged in. Headless
-operation is unverified. No Metal device is required.
+Build with `bash build-on-mac.sh live` from the repo root. After the
+[low-level checks](../../README.md#running) pass, open Terminal in a logged-in
+desktop session and change to the printed run directory. Use a trusted build.
+The app checks for root and loads the local driver from `./build`.
+Headless operation is unverified. No Metal device is required.
 
 ```bash
 sudo build/tvk-live --seconds 10 --size 640x480 --capture cube.rgba
 ```
 
 Defaults are ten seconds at 640x480 and 60 fps without a capture.
-Use the matching 1.2.0 library, including when running on an older kext.
-The ICD now offers immediate presentation alongside FIFO. The cube selects
-immediate and schedules frames on a monotonic clock. This avoids the old
-display-link wait, which may have limited throughput on Misty. The cause of
-the measured 30 fps ceiling has not been verified. `--fps 0` removes the
-app limit. Core Animation may still throttle or coalesce frames. The reported
+Use the matching 1.3.3 library and kernel extension. The cube requests
+immediate presentation and schedules frames on a monotonic clock.
+`TVK_PRESENT=direct` requests imported window surfaces. This needs
+`tvkimport=1` and working system memory. The cube checks the GPU copy
+and import paths before using them. If import fails, it can still copy.
+The reported mode shows the probe result. Individual frames may still
+use a copy if the window server holds the direct surfaces.
+`--fps 0` removes the app limit. Core Animation may still throttle or coalesce frames. The reported
 fps counts successful presents. Panel refresh is a separate measurement.
 
 ```bash
@@ -46,11 +46,11 @@ header. The path must be new. At 640x480 expect 1,228,800 bytes. This verifies
 neither pixels nor panel output. Start small and try resizing down first.
 Closing ends the run. A requested capture without a presented frame fails.
 
-The two swap images are linear. A tiled color attachment and D32 depth target
+The swap images are linear. Direct mode offers seven slots, including a copy fallback. A tiled color attachment and D32 depth target
 keep linear pitch and depth out of the same framebuffer. Each submission copies
 the rendered color into the acquired image. The optional readback copies the
 same source to a temporary host-visible buffer. Resize discards all old images
-first. Large sizes can exhaust the 15 MiB shared pool and exit with an error.
+first. Large sizes can exhaust available memory and exit with an error.
 Tiled color, depth and indexed rendering are experimental on this GPU. A fault
 may require reboot. Stop on the first failure and preserve diagnostics.
 
@@ -87,15 +87,13 @@ The submitted work took 130.86 ms per frame, copy 3.91 ms and present
 30.48 ms excluding copy. The earlier split cannot distinguish display wait
 from allocation and commit costs. The original FIFO path always waited for a
 fresh tick after copying. The current FIFO path accepts any tick since the previous
-flush, never accumulating multiple credits. It still allocates a fresh
-surface for every published frame, preventing writes during delayed
-compositor use. User-space SSSE3 shuffles four pixels at a time on Core 2,
+flush, never accumulating multiple credits. The copy path reuses surfaces once the system reports them free.
+Set `TVK_SURFACE=fresh` to allocate a new one for each copy.
+User-space SSSE3 shuffles four pixels at a time on Core 2,
 with scalar handling for short rows and tails. The static vertex buffer is
 unmapped after initialization. The index buffer stays mapped because the
 Tesla submit path reads its contents into the command ring each frame.
-The camera uniform remains mapped for per-frame updates. These changes
-can be tried with the installed 1.0.0 via the live build alone. Their impact
-on Misty still needs measurement.
+The camera uniform remains mapped for per-frame updates.
 
 RSS values are process resident bytes
 before the loop and before teardown, zero on measurement failure. They include

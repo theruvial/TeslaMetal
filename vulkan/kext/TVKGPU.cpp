@@ -25,7 +25,7 @@
 extern "C" {
 extern kern_return_t _start(kmod_info_t *, void *);
 extern kern_return_t _stop(kmod_info_t *, void *);
-KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.2.0", _start, _stop);
+KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.3", _start, _stop);
 __private_extern__ kmod_start_func_t *_realmain = nullptr;
 __private_extern__ kmod_stop_func_t *_antimain = nullptr;
 __private_extern__ int _kext_apple_cc = __APPLE_CC__;
@@ -107,15 +107,29 @@ static void clearMem(void *c, uint32_t a, uint32_t n) {
 }
 // One descriptor backs both the cached user alias and the live DMA mapping.
 // No pageable option. setMemoryDescriptor prepares the command until detach.
+// For an import the descriptor covers the caller's own pages; `prepared` says
+// they are wired and must be completed only after the command has let go.
 struct Wired : gpu_system {
-    IOBufferMemoryDescriptor *buffer;
+    IOMemoryDescriptor *buffer;
     IODMACommand *command;
-    bool attached;
+    bool attached, prepared;
 };
+// Set when a buffer had to be kept because the bus would not let go of it. The
+// core no longer counts that buffer, so nothing more is wired until a reboot.
+static bool wiredLost;
+// Refusals are caused by callers: 32 lines a boot, then silence.
+static uint32_t wireLines;
+#define WIRELOG(...) do { if (wireLines < 32) { ++wireLines; IOLog(__VA_ARGS__); } } while (0)
 static void unwire(gpu_system *entry) {
     auto w = static_cast<Wired *>(entry);
     if (w->attached && w->command->clearMemoryDescriptor() != kIOReturnSuccess) {
+        wiredLost = true;
         IOLog("TVKGPU: DMA detach failed, retaining buffer until reboot\n");
+        return;
+    }
+    if (w->prepared && w->buffer->complete(kIODirectionInOut) != kIOReturnSuccess) {
+        wiredLost = true;
+        IOLog("TVKGPU: unwiring failed, retaining buffer until reboot\n");
         return;
     }
     if (w->command) w->command->release();
@@ -148,11 +162,17 @@ class TVKGPU : public IOService, public Apertures {
     gpu *g = nullptr;
     Shadow *shadows = nullptr;
     bool opened = false, online = false, observed = false, armed = false, pinned = false;
-    bool allowConsole = false, allowDirect = false, exposed = false;
+    bool allowConsole = false, allowDirect = false, allowDesktop = false, exposed = false;
+    // Set only while a privileged import request of this very task is handled.
+    task_t importTask = nullptr;
     bool identity();
     bool alone();
     static int safe(void *);
     static gpu_system *wire(void *, uint32_t);
+    static gpu_system *wireUser(void *, uint64_t, uint32_t);
+    static void logRefusal(void *, const char *, uint64_t);
+    Wired *newWired(uint32_t);
+    bool pin(Wired *, uint32_t);
     static void tick(OSObject *, IOTimerEventSource *);
     static IOReturn interest(void *, void *, UInt32, IOService *, void *, vm_size_t);
     void halt();
@@ -183,10 +203,15 @@ class TVKGPUClient : public IOUserClient {
     uint32_t id = 0;
     bool direct = false;
     void closeOnce();
-    static bool privileged(task_t task, bool console) {
+    static bool privileged(task_t task, bool console, bool desktop) {
         if (!task || task != current_task()) return false;
-        if (!kauth_cred_getuid(kauth_cred_get()))
+        int uid = kauth_cred_getuid(kauth_cred_get());
+        if (!uid)
             return clientHasPrivilege(task, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+        // tvkdesktop=1 only: WindowServer (uid 88) needs no console right.
+        // Callers pass desktop=true solely for type 0 clients, never import.
+        // Its own switch decides alone: tvkconsole does not let it in.
+        if (uid == 88) return desktop;
         return console && clientHasPrivilege(task, kIOClientPrivilegeLocalUser) == kIOReturnSuccess;
     }
     int request(const tvk_hdr *, size_t, void *, size_t);
@@ -219,29 +244,23 @@ static bool mapperAbsent() {
     return ok;
 }
 
-gpu_system *TVKGPU::wire(void *ctx, uint32_t bytes) {
-    auto s = static_cast<TVKGPU *>(static_cast<Apertures *>(ctx));
-    if (!s->identity() || !mapperAbsent()) return nullptr;
-    uint16_t cmd = s->pci->configRead16(kIOPCIConfigCommand);
+// Null unless the chip and the machine can do DMA to plain physical pages now.
+Wired *TVKGPU::newWired(uint32_t bytes) {
+    if (wiredLost || !identity() || !mapperAbsent()) return nullptr;
+    uint16_t cmd = pci->configRead16(kIOPCIConfigCommand);
     if (cmd == 0xffff || (cmd & 6) != 6) return nullptr;
     auto w = static_cast<Wired *>(IOMalloc(sizeof(Wired) + bytes / TVK_PAGE_SIZE * sizeof(uint64_t)));
     if (!w) return nullptr;
     bzero(w, sizeof(*w));
     w->size = bytes;
     w->dma = reinterpret_cast<uint64_t *>(w + 1);
-    w->buffer = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
-        kIODirectionInOut | kIOMemoryKernelUserShared, bytes, TVK_PAGE_SIZE);
-    if (!w->buffer || w->buffer->getLength() != bytes || !w->buffer->getBytesNoCopy()) {
-        unwire(w);
-        return nullptr;
-    }
-    bzero(w->buffer->getBytesNoCopy(), bytes);
+    return w;
+}
+
+bool TVKGPU::pin(Wired *w, uint32_t bytes) {
     w->command = IODMACommand::withSpecification(IODMACommand::OutputHost64, 64,
                                                 TVK_PAGE_SIZE, IODMACommand::kMapped);
-    if (!w->command || w->command->setMemoryDescriptor(w->buffer) != kIOReturnSuccess) {
-        unwire(w);
-        return nullptr;
-    }
+    if (!w->command || w->command->setMemoryDescriptor(w->buffer) != kIOReturnSuccess) return false;
     w->attached = true;
     // The chip needs an identity path. Compare the mapped bus view to the
     // raw wired page at every offset. A successful probe alone is insufficient.
@@ -251,18 +270,77 @@ gpu_system *TVKGPU::wire(void *ctx, uint32_t bytes) {
         UInt64 cursor = off;
         UInt32 count = 1;
         IODMACommand::Segment64 seg = {};
-        if (!phys || phys % TVK_PAGE_SIZE || length < TVK_PAGE_SIZE ||
-            phys >= (1ull << 40) || (phys >= GPU_PHYS && phys < GPU_PHYS + scanout::Stolen) ||
-            w->command->gen64IOVMSegments(&cursor, &seg, &count) != kIOReturnSuccess ||
-            count != 1 || cursor != off + TVK_PAGE_SIZE || seg.fLength != TVK_PAGE_SIZE ||
-            seg.fIOVMAddr != phys) {
-            IOLog("TVKGPU: refusing unverifiable or translated DMA page\n");
-            unwire(w);
-            return nullptr;
+        const char *why = nullptr;
+        if (!phys) why = "no physical page";
+        else if (phys % TVK_PAGE_SIZE) why = "unaligned DMA page";
+        else if (length < TVK_PAGE_SIZE) why = "short DMA segment";
+        else if (phys >= (1ull << 40)) why = "DMA page at or above 2^40";
+        else if (phys >= GPU_PHYS && phys < GPU_PHYS + scanout::Stolen)
+            why = "DMA page in stolen memory";
+        else if (w->command->gen64IOVMSegments(&cursor, &seg, &count) != kIOReturnSuccess)
+            why = "DMA segment query failed";
+        else if (count != 1) why = "split DMA segment";
+        else if (cursor != off + TVK_PAGE_SIZE) why = "DMA segment cursor mismatch";
+        else if (seg.fLength != TVK_PAGE_SIZE) why = "DMA segment length mismatch";
+        else if (seg.fIOVMAddr != phys) why = "translated DMA page";
+        if (why) {
+            WIRELOG("TVKGPU: refusing DMA page 0x%llx at offset %llu: %s\n",
+                  phys, (uint64_t)off, why);
+            return false;
         }
         w->dma[off / TVK_PAGE_SIZE] = phys;
     }
+    return true;
+}
+
+gpu_system *TVKGPU::wire(void *ctx, uint32_t bytes) {
+    auto s = static_cast<TVKGPU *>(static_cast<Apertures *>(ctx));
+    auto w = s->newWired(bytes);
+    if (!w) return nullptr;
+    auto buffer = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+        kIODirectionInOut | kIOMemoryKernelUserShared, bytes, TVK_PAGE_SIZE);
+    w->buffer = buffer;
+    if (!buffer || buffer->getLength() != bytes || !buffer->getBytesNoCopy()) {
+        unwire(w);
+        return nullptr;
+    }
+    bzero(buffer->getBytesNoCopy(), bytes);
+    if (!s->pin(w, bytes)) {
+        unwire(w);
+        return nullptr;
+    }
     return w;
+}
+
+// The caller's own memory, by its own virtual address, never a physical one and
+// never another task's. prepare() wires every page for writing: it fails on a hole
+// or a read-only mapping, and the pages cannot be reused until complete().
+gpu_system *TVKGPU::wireUser(void *ctx, uint64_t address, uint32_t bytes) {
+    auto s = static_cast<TVKGPU *>(static_cast<Apertures *>(ctx));
+    task_t task = s->importTask;
+    if (!task || task != current_task()) return nullptr;
+    auto w = s->newWired(bytes);
+    if (!w) {
+        WIRELOG("TVKGPU: cannot wire import of %u bytes: identity or DMA path unavailable\n", bytes);
+        return nullptr;
+    }
+    w->buffer = IOMemoryDescriptor::withAddressRange(address, bytes, kIODirectionInOut, task);
+    if (!w->buffer || w->buffer->getLength() != bytes ||
+        w->buffer->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+        WIRELOG("TVKGPU: cannot wire import at 0x%llx: descriptor failed\n", address);
+        unwire(w);
+        return nullptr;
+    }
+    w->prepared = true;
+    if (!s->pin(w, bytes)) {
+        unwire(w);
+        return nullptr;
+    }
+    return w;
+}
+
+void TVKGPU::logRefusal(void *, const char *rule, uint64_t address) {
+    IOLog("TVKGPU: refusing page 0x%llx: %s\n", address, rule);
 }
 
 bool TVKGPU::identity() {
@@ -272,7 +350,7 @@ bool TVKGPU::identity() {
     return cmd != 0xffff && (cmd & 2) && barRange->getLength() >= 0x1000000;
 }
 bool TVKGPU::alone() {
-    // Only the two firmware display nubs are peers in the baseline capture.
+    // Only the two firmware display nubs are peers in the original capture.
     auto it = pci->getChildIterator(gIOServicePlane);
     if (!it) return false;
     bool ok = true;
@@ -294,6 +372,19 @@ static int refuse(const char *why, uint32_t detail) {
     IOLog("TVKGPU: chip not touched, %s (%u)\n", why, detail);
     return -1;
 }
+// A start with the lid closed was refused as "display state (1)" (2026-12-28) with no way
+// to tell which value differed. Reads only what the rule already reads, once per boot.
+static void showDisplay(gpu *d) {
+    static bool shown;
+    if (shown) return;
+    shown = true;
+    IOLog("TVKGPU: display inst %x 61105c %x 610f7c %x size %x storage %x\n", rd(d,0x610010),
+          rd(d,0x61105c), rd(d,0x610f7c), rd(d,0x610b1c), rd(d,0x610b24));
+    for (unsigned h = 0; h <= 0x540; h += 0x540)
+        for (uint32_t a : scanout::armed)
+            if (rd(d,a+h) || rd(d,a+h-4))
+                IOLog("TVKGPU: display %x armed %x queued %x\n", a+h, rd(d,a+h), rd(d,a+h-4));
+}
 int TVKGPU::safe(void *ctx) {
     TVKGPU *s = static_cast<TVKGPU *>(static_cast<Apertures *>(ctx));
     gpu *d = s->g;
@@ -312,7 +403,10 @@ int TVKGPU::safe(void *ctx) {
     if (!s->arena) s->arena = physical(GPU_BASE, bytes, !wide);
     if (!s->front || !s->arena || bus == ~0u) return refuse("memory mapping or bus status", bus);
     unsigned cause = scanout::display(d, s->observed);
-    if (cause && cause != scanout::UnknownBase) return refuse("display state", cause);
+    if (cause && cause != scanout::UnknownBase) {
+        showDisplay(d);
+        return refuse("display state", cause);
+    }
     uint64_t initial = scanout::sample(d);
     uint64_t frame = picture(d);
     IOSleep(200);
@@ -461,7 +555,7 @@ IOReturn TVKGPU::addMap(uint32_t client, uint32_t type, task_t task, uint64_t *o
     bool write = m.access & TVK_ACCESS_WRITE;
     if (m.cookie >= GPU_SYS) {
         for (auto e = g->system; e; e = e->next) {
-            if (e->va != m.cookie || e->size != m.size) continue;
+            if (e->va != m.cookie || e->size != m.size || e->imported) continue;
             // The core map reference keeps Wired alive through unmap.
             auto b = static_cast<Wired *>(e)->buffer;
             s->direct = true;
@@ -600,7 +694,7 @@ bool TVKGPU::start(IOService *provider) {
     pci = OSDynamicCast(IOPCIDevice, provider);
     lock = IOLockAlloc();
     // The exclusive claim is a bonus. Apple's display code may already hold it, and
-    // TVKSteps ran on Misty without one (2026-12-24). alone() is the real peer check.
+    // The earlier chip tests ran without one (2026-12-24). alone() is the real peer check.
     bool sole = lock && pci && alone();
     if (sole) opened = pci->open(this);
     if (sole) barRange = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
@@ -617,15 +711,23 @@ bool TVKGPU::start(IOService *provider) {
         allowConsole = arg("tvkconsole") == 1;
         allowDirect = !allowConsole && level == 3 && arenaEnd == GPU_MAX_END &&
                       arg("tvkdirect") == 1;
+        allowDesktop = arg("tvkdesktop") == 1;
+        if (allowDesktop) IOLog("TVKGPU: tvkdesktop=1, WindowServer (uid 88) may open type 0 clients\n");
         if (allowConsole) IOLog("TVKGPU: console applications can submit unrestricted GPU commands\n");
         bool ok = !gpu_init_limit(g, &io, level, arenaEnd);
         if (ok) g->prepare_submit = prepare;
+        if (ok) g->log_refusal = logRefusal;
         int sys = arg("tvksys");
         if (ok && sys && level == 3) {
             auto probe = sys > 0 && sys <= 256 ? wire(io.ctx, TVK_PAGE_SIZE) : nullptr;
             if (probe) {
                 unwire(probe);
                 gpu_enable_system(g, sys, wire, unwire);
+                // Root only: with console programs allowed there is no import at all.
+                if (arg("tvkimport") == 1 && !allowConsole) {
+                    gpu_enable_import(g, wireUser);
+                    IOLog("TVKGPU: import of caller memory enabled\n");
+                }
             } else IOLog("TVKGPU: tvksys=%d refused, arena only\n", sys);
         }
         IOLockUnlock(lock);
@@ -684,7 +786,7 @@ void TVKGPU::free() {
 
 IOReturn TVKGPU::newUserClient(task_t task, void *security, UInt32 type, IOUserClient **out) {
     if (!out || type > 1 || (type && !allowDirect) ||
-        !TVKGPUClient::privileged(task, allowConsole && !type)) return kIOReturnNotPrivileged;
+        !TVKGPUClient::privileged(task, allowConsole && !type, allowDesktop && !type)) return kIOReturnNotPrivileged;
     TVKGPUClient *c = new TVKGPUClient;
     if (!c) return kIOReturnNoMemory;
     if (!c->initWithTask(task, security, type)) {
@@ -743,16 +845,43 @@ int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
         if (q->op == TVK_OP_WAIT) dev->finish(false);
         if (q->op == TVK_OP_SUBMIT || q->op == TVK_OP_BUFFER_CREATE ||
             q->op == TVK_OP_BUFFER_CLOSE || q->op == TVK_OP_CHANNEL_CREATE ||
-            q->op == TVK_OP_CHANNEL_DESTROY) dev->finish(true);
+            q->op == TVK_OP_CHANNEL_DESTROY || q->op == TVK_OP_IMPORT) dev->finish(true);
     }
-    if (q->op == TVK_OP_STATUS && m == sizeof(gpu_status_ext)) {
+    if (q->op == TVK_OP_STATUS && (m == sizeof(gpu_status_ext) || m == sizeof(gpu_status_clocks))) {
         auto &snapshot = dev->metrics;
         int rc = gpu_request(g, id, q, n, &snapshot.base, sizeof(snapshot.base));
-        if (!rc) bcopy(&snapshot, out, sizeof(snapshot));
-        return rc;
+        if (rc) return rc;
+        if (m == sizeof(gpu_status_clocks)) {
+            if (g->shutdown || g->s.lost || !dev->identity()) return TVK_E_DEVICE;
+            // gt215.c read_pll: normal and bypass sources use indices
+            // 0..2 and 16..18. Both reference PLLs take the NVAF 471c path.
+            static const uint32_t offsets[] = {
+                0x4200,0x4204,0x4220,0x4224,0x4000,0x4004,0x471c,
+                0xe820,0xe824,0xe8a0,0xe8a4,
+                0x4120,0x4124,0x4128,0x4160,0x4164,0x4168
+            };
+            auto clocks = static_cast<gpu_status_clocks *>(out);
+            static_assert(sizeof(offsets) == sizeof(clocks->reg), "clock snapshot ABI");
+            for (unsigned i = 0; i < sizeof(offsets)/sizeof(*offsets); ++i) {
+                clocks->reg[i] = offsets[i];
+                clocks->value[i] = rd(g, offsets[i]);
+            }
+        }
+        bcopy(&snapshot, out, sizeof(snapshot));
+        return TVK_OK;
     }
     g->prefer_direct = direct;
+    if (q->op == TVK_OP_IMPORT) {
+        // Refuse here, before the chip is started and claimed for nothing.
+        if (!privileged(owner, false, false)) {
+            bzero(out, m);
+            dev->keepLost();
+            return TVK_E_PERM;
+        }
+        dev->importTask = owner;
+    }
     int rc = gpu_request(g, id, q, n, out, m);
+    dev->importTask = nullptr;
     g->prefer_direct = 0;
     if (!rc && q->op == TVK_OP_SUBMIT && dev->timer->setTimeoutMS(1)) {
         dev->finish(true);
@@ -779,7 +908,7 @@ int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
 
 IOReturn TVKGPUClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
                                    IOExternalMethodDispatch *, OSObject *, void *) {
-    if (!dev || !privileged(owner, dev->allowConsole && !direct)) return kIOReturnNotPrivileged;
+    if (!dev || !privileged(owner, dev->allowConsole && !direct, dev->allowDesktop && !direct)) return kIOReturnNotPrivileged;
     if (!a || selector > 2 || a->asyncWakePort || a->structureOutputDescriptor ||
         (a->scalarOutputCount && !a->scalarOutput)) return kIOReturnBadArgument;
     auto desc = a->structureInputDescriptor;
@@ -797,7 +926,7 @@ IOReturn TVKGPUClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
         IOLockUnlock(dev->lock);
         return result;
     }
-    if (a->scalarInputCount || a->scalarOutputCount != 1 || m > sizeof(gpu_status_ext) ||
+    if (a->scalarInputCount || a->scalarOutputCount != 1 || m > sizeof(gpu_status_clocks) ||
         (m && !a->structureOutput)) return kIOReturnBadArgument;
     if (desc) {
         if (n || desc->getLength() != sizeof(tvk_submit_req))
@@ -816,7 +945,7 @@ IOReturn TVKGPUClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
         copied = desc->readBytes(0, q, n) == n;
         if (desc->complete(kIODirectionOut) != kIOReturnSuccess) copied = false;
     }
-    alignas(8) uint8_t reply[sizeof(gpu_status_ext)] = {};
+    alignas(8) uint8_t reply[sizeof(gpu_status_clocks)] = {};
     if (!copied || (q->op == TVK_OP_SUBMIT) != bool(desc)) result = kIOReturnBadArgument;
     else {
         IOLockLock(dev->lock);

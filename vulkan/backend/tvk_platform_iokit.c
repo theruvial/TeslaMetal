@@ -251,6 +251,21 @@ tvk_bo_import(tvk_dev_t dev, int dmabuf, struct tvk_bo *bo)
    return -ENOTSUP;
 }
 
+int
+tvk_bo_import_memory(tvk_dev_t dev, const void *address, uint64_t size, struct tvk_bo *bo)
+{
+   *bo = (struct tvk_bo){0};
+   struct tvk_import_req q = {
+      .hdr = HEADER(IMPORT, tvk_import_req),
+      .address = (uintptr_t)address, .size = size,
+   };
+   struct tvk_buffer_reply r;
+   int ret = request(dev, &q.hdr, &r, sizeof(r));
+   if (!ret)
+      describe(dev, bo, &r);
+   return ret;
+}
+
 void
 tvk_bo_unmap(struct tvk_bo *bo)
 {

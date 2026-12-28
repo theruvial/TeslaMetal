@@ -31,9 +31,9 @@ enum {
     THREAD_ABORTSAFE,THREAD_AWAKENED,kIODirectionOut,kIODirectionInOut,
     kIOMapUnique=1,kIOMapInhibitCache=2,kIOMapAnywhere=4,kIOMapReadOnly=8,kIOMemoryKernelUserShared=32
 };
-static int directArg,consoleArg,consoleOK,directFlags;
+static int directArg,consoleArg,consoleOK,directFlags,desktopArg;
 static int mbArg,mutateTail,wideReads,wideWrites;
-static int sysArg,pciCommand=6;
+static int sysArg,importArg,pciCommand=6;
 static int boot,off,denyOpen,uid,unmaps,failMapping,opens,tasks,allocated;
 static task_t kernel_task=&boot,task=&uid;
 static unsigned pos;
@@ -47,9 +47,11 @@ static void *IOMalloc(size_t n){
 static void IOFree(void*,size_t){--allocated;}
 void *operator new(size_t n){return IOMalloc(n);}
 void operator delete(void *p) noexcept {IOFree(p,0);}
+// "tvkdirect" and "tvkdesktop" share k[3]=='d'; k[4] separates them.
 static bool PE_parse_boot_argn(const char *k,int *v,unsigned){
-    *v=k[3]=='g'?boot:k[3]=='o'?off:k[3]=='m'?mbArg:k[3]=='d'?directArg:k[3]=='c'?consoleArg:
-       k[3]=='s'&&k[4]=='y'?sysArg:0;
+    *v=k[3]=='g'?boot:k[3]=='o'?off:k[3]=='m'?mbArg:k[3]=='d'&&k[4]=='i'?directArg:
+       k[3]=='d'&&k[4]=='e'?desktopArg:k[3]=='c'?consoleArg:
+       k[3]=='s'&&k[4]=='y'?sysArg:k[3]=='i'&&k[4]=='m'?importArg:0;
     return true;
 }
 static task_t current_task(){return task;}
@@ -142,12 +144,66 @@ enum {kIOMemoryMapperNone=128};
 static int dmaMode,dmaLive,dmaChecks,bufferFlags;
 static size_t dmaBadOffset;
 static void (*beforeDetach)();
+static bool detachFails;
 static uint64_t nextAddress=0x105000000ull;
-struct IOBufferMemoryDescriptor:OSObject {
+// Wiring is counted so a test can see that nothing is released, or left wired, by
+// mistake. A user range is numbers only: the kext must never touch its bytes.
+static uint64_t userBase=0x700000000000ull,userSize=64ull<<20,userPhys=0x140000000ull;
+static int userReadOnly,pinned,userWrapped;
+static void (*beforeComplete)();
+struct IOMemoryDescriptor:OSObject {
+    size_t size=0;
+    uint64_t base=0;
+    bool attached=false,prepared=false,mapped=true,writable=true;
+    static IOMemoryDescriptor *withAddressRange(uint64_t a,uint64_t n,unsigned options,task_t t);
+    virtual int prepare(int direction) {
+        if(direction!=kIODirectionInOut||prepared)__builtin_trap();
+        if(!mapped||!writable)return kIOReturnNoResources;
+        prepared=true; ++pinned;
+        return 0;
+    }
+    virtual int complete(int direction) {
+        if(direction!=kIODirectionInOut||!prepared||attached)__builtin_trap();
+        if(beforeComplete)beforeComplete();
+        prepared=false; --pinned;
+        return 0;
+    }
+    void free() override {if(attached||prepared)__builtin_trap();}
+    size_t getLength(){return size;}
+    uint64_t address(size_t offset) {
+        if(offset==dmaBadOffset)switch(dmaMode){
+            case 2:return 0;
+            case 3:return 0x10000000000ull;
+            case 4:return 0x123004;
+            case 5:return 0xaf000000;
+            case 6:return 0xbefff000;
+            case 7:return 0xfffffff000ull;
+            case 13:return 0xc0000000;
+            case 14:return 0x9f000;
+            case 15:return 0xa0000;
+            case 16:return 0xbf000000;
+        }
+        return base+offset*2;
+    }
+    uint64_t getPhysicalSegment(IOByteCount off,IOByteCount *length,unsigned flags){
+        if(off>=size||off%4096||flags!=kIOMemoryMapperNone)__builtin_trap();
+        *length=off==dmaBadOffset && dmaMode==8 ? 2048:4096;
+        return address(off);
+    }
+    virtual IOMemoryMap *createMappingInTask(task_t,int,int){__builtin_trap();}
+};
+IOMemoryDescriptor *IOMemoryDescriptor::withAddressRange(uint64_t a,uint64_t n,unsigned options,task_t t) {
+    if(options!=kIODirectionInOut||t!=task||!n||n%4096||a%4096)__builtin_trap();
+    auto d=new IOMemoryDescriptor;
+    d->size=n;
+    d->mapped=a>=userBase&&n<=userSize&&a-userBase<=userSize-n;
+    d->writable=!userReadOnly;
+    d->base=userPhys+(a-userBase)*2;
+    ++userWrapped;
+    return d;
+}
+struct IOBufferMemoryDescriptor:IOMemoryDescriptor {
     void *page;
-    size_t size;
-    uint64_t base;
-    bool attached=false;
     static IOBufferMemoryDescriptor *inTaskWithOptions(task_t t,int,size_t n,int align){
         if(t!=kernel_task || !n || n>1048576 || n%4096 || align!=4096)return nullptr;
         auto b=new IOBufferMemoryDescriptor;
@@ -163,37 +219,20 @@ struct IOBufferMemoryDescriptor:OSObject {
         IOFree(page,size);
     }
     void *getBytesNoCopy(){return page;}
-    size_t getLength(){return size;}
-    IOMemoryMap *createMappingInTask(task_t t,int,int flags){
+    IOMemoryMap *createMappingInTask(task_t t,int,int flags) override {
         bufferFlags=flags;
         return failMapping||t!=task?nullptr:new IOMemoryMap(page,size);
-    }
-    uint64_t address(size_t offset) {
-        if(offset==dmaBadOffset)switch(dmaMode){
-            case 2:return 0;
-            case 3:return 0x10000000000ull;
-            case 4:return 0x123004;
-            case 5:return 0xaf000000;
-            case 6:return 0xbefff000;
-            case 7:return 0xfffffff000ull;
-        }
-        return base+offset*2;
-    }
-    uint64_t getPhysicalSegment(IOByteCount off,IOByteCount *length,unsigned flags){
-        if(off>=size||off%4096||flags!=kIOMemoryMapperNone)__builtin_trap();
-        *length=off==dmaBadOffset && dmaMode==8 ? 2048:4096;
-        return address(off);
     }
 };
 struct IODMACommand:OSObject {
     enum {OutputHost64=4,kMapped=8};
     struct Segment64 {UInt64 fIOVMAddr,fLength;};
-    IOBufferMemoryDescriptor *buffer=nullptr;
+    IOMemoryDescriptor *buffer=nullptr;
     static IODMACommand *withSpecification(int format,unsigned bits,UInt64 limit,int flags) {
         if(format!=OutputHost64||bits!=64||limit!=4096||flags!=kMapped)__builtin_trap();
         return new IODMACommand;
     }
-    IOReturn setMemoryDescriptor(IOBufferMemoryDescriptor *b) {
+    IOReturn setMemoryDescriptor(IOMemoryDescriptor *b) {
         if(buffer||b->attached)__builtin_trap();
         buffer=b;
         b->attached=true;
@@ -216,6 +255,7 @@ struct IODMACommand:OSObject {
     IOReturn clearMemoryDescriptor() {
         if(!buffer)__builtin_trap();
         if(beforeDetach)beforeDetach();
+        if(detachFails)return kIOReturnNoResources;
         buffer->attached=false;
         buffer->release();
         buffer=nullptr;
