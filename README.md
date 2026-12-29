@@ -18,10 +18,11 @@ The kernel extension checks requests and memory pages. It does **not** check the
 
 ## Which version this is
 
-This is kext **1.3.5** with its Vulkan driver, and the newer Metal layer and translator (2026-12-28).
+This is kext **1.3.6** with its Vulkan driver, and the newer Metal layer and translator (2026-12-28).
 
 - **1.3.4** passed the chip, memory, import, Metal and live window tests on the test Mac. Two test windows were resized and closed by hand with no crash and no chip errors.
 - On **1.3.5**, the Metal layer passed 21 of 21 checks on the test Mac. The raw, import and live window tests haven't been run again since 1.3.4.
+- **1.3.6** lets the kext start next to one more object from the unpublished add-on. It loads and runs on the test Mac, but the 21 Metal checks haven't been run on it.
 - This published copy itself hasn't been built or run on the Mac. It passed the checks that run on a PC.
 - The Vulkan cube now keeps drawing while you drag its window's corner. That fix has only passed checks on a PC. **It hasn't run on the Mac.**
 
@@ -77,7 +78,7 @@ bash build-on-mac.sh live
 
 The kernel extension has no Apple developer signature. Loading it requires weaker System Integrity Protection settings. macOS may also ask for approval in Security & Privacy. **Keep a recovery boot entry with `tvkoff=1`.**
 
-Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.5 for a first install or upgrade 1.3.3. Check the loaded version after a restart.
+Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.6 for a first install or upgrade 1.3.5. Check the loaded version after a restart.
 
 The driver leaves the chip alone unless you set a level. By default only root can open it. The demos check for root too.
 

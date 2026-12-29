@@ -25,7 +25,7 @@
 extern "C" {
 extern kern_return_t _start(kmod_info_t *, void *);
 extern kern_return_t _stop(kmod_info_t *, void *);
-KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.5", _start, _stop);
+KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.6", _start, _stop);
 __private_extern__ kmod_start_func_t *_realmain = nullptr;
 __private_extern__ kmod_stop_func_t *_antimain = nullptr;
 __private_extern__ int _kext_apple_cc = __APPLE_CC__;
@@ -359,13 +359,15 @@ bool TVKGPU::identity() {
 }
 bool TVKGPU::alone() {
     // The two firmware display nubs, and TVKAccel, which announces the GPU to macOS
-    // without touching it (experimental, not in this repo). Anything else could be
-    // a second driver on the chip.
+    // without touching it (experimental, not in this repo), with its TVKDeviceControl,
+    // which only answers questions (refusing that one stopped every chip start on
+    // 2026-12-28). Anything else could be a second driver on the chip.
     auto it = pci->getChildIterator(gIOServicePlane);
     if (!it) return false;
     bool ok = true;
     while (auto peer = it->getNextObject()) {
-        if (peer != this && !peer->metaCast("IONDRVDevice") && !peer->metaCast("TVKAccel")) { ok = false; break; }
+        if (peer != this && !peer->metaCast("IONDRVDevice") && !peer->metaCast("TVKAccel") &&
+            !peer->metaCast("TVKDeviceControl")) { ok = false; break; }
     }
     ok = ok && it->isValid();
     it->release();
