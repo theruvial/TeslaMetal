@@ -9,6 +9,12 @@
  *  - c15 = AUX (lo usa el compilador: tamaños de buffers, dirección para las barreras de memoria)
  * SPDX-License-Identifier: MIT
  */
+#include "util/os_time.h"
+#include <stdarg.h>
+#include <stdio.h>
+#ifdef __APPLE__
+#include <syslog.h>
+#endif
 #include "tvk_private.h"
 
 #include <string.h>
@@ -1503,6 +1509,24 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo,
    /* variables globales del shader (shader_temp): el codegen solo baja las locales (function_temp); en cálculo
     * llegaban como store_deref y abortaba */
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+   /* Fold constants and drop dead branches before textures are expanded: every read whose texture
+    * or sampler index still looks dynamic becomes one read per descriptor (15 x 16 for our Metal
+    * layer). One of WindowServer's shaders reached 227,688 instructions that way (2026-12-28).
+    * Compute keeps the old order: it compiles unoptimized when it uses global memory. */
+   if (nir->info.stage != MESA_SHADER_COMPUTE) {
+      bool progress;
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      do {
+         progress = false;
+         NIR_PASS(progress, nir, nir_opt_copy_prop);
+         NIR_PASS(progress, nir, nir_opt_remove_phis);
+         NIR_PASS(progress, nir, nir_opt_cse);
+         NIR_PASS(progress, nir, nir_opt_algebraic);
+         NIR_PASS(progress, nir, nir_opt_constant_folding);
+         NIR_PASS(progress, nir, nir_opt_dce);
+         NIR_PASS(progress, nir, nir_opt_dead_cf);
+      } while (progress);
+   }
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_descriptors_instr,
             nir_metadata_control_flow, (void *)map);
    NIR_PASS(_, nir, nir_shader_instructions_pass, tvk_lower_tex_instr,
@@ -1970,7 +1994,7 @@ tvk_alloc_code(struct tvk_device *dev, struct tvk_shader *sh)
    uint32_t size = align(sh->code_size, 0x40);
 
    simple_mtx_lock(&dev->code_lock);
-   if (dev->code_used[seg] + size > (1u << TVK_CODE_SEG_LOG2)) {
+   if (dev->code_used[seg] + size > TVK_CODE_SEG_SIZE(seg)) {
       simple_mtx_unlock(&dev->code_lock);
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "sin sitio para el código de shaders");
    }
@@ -1992,11 +2016,50 @@ tvk_write_code(struct tvk_device *dev, struct tvk_shader *sh)
       simple_mtx_unlock(&dev->code_lock);
       return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
    }
-   char *dst = (char *)dev->code.map + ((size_t)seg << TVK_CODE_SEG_LOG2) + sh->code_base;
+   char *dst = (char *)dev->code.map + TVK_CODE_SEG_BASE(seg) + sh->code_base;
    memcpy(dst, sh->code, sh->code_size);
    __sync_synchronize();
    simple_mtx_unlock(&dev->code_lock);
    return VK_SUCCESS;
+}
+
+/* A slow or failed compile, where a program without a terminal can still show it. */
+static void
+tvk_report(const char *format, ...)
+{
+   va_list args;
+   va_start(args, format);
+#ifdef __APPLE__
+   char line[256];
+   vsnprintf(line, sizeof(line), format, args);
+   syslog(LOG_NOTICE, "%s", line);
+#else
+   vfprintf(stderr, format, args);
+   fputc('\n', stderr);
+#endif
+   va_end(args);
+}
+
+/* Size of a shader at each stage of our own lowering, to see which step makes it grow. Counts only. */
+struct tvk_size { unsigned blocks, instrs, tex, loops; };
+extern void (*tvk_codegen_log)(const char *format, ...);
+
+static struct tvk_size
+tvk_measure(nir_shader *nir)
+{
+   struct tvk_size n = { 0 };
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         n.blocks++;
+         if (block->cf_node.parent->type == nir_cf_node_loop && !nir_cf_node_prev(&block->cf_node))
+            n.loops++;
+         nir_foreach_instr(instr, block) {
+            n.instrs++;
+            n.tex += instr->type == nir_instr_type_tex;
+         }
+      }
+   }
+   return n;
 }
 
 static VkResult
@@ -2038,6 +2101,7 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
    map.sh = sh;
    /* con nullDescriptor se acota siempre: un descriptor nulo tiene tamaño 0 y su ranura no lleva a ninguna memoria */
    const bool nulos = dev->vk.enabled_features.nullDescriptor;
+   const struct tvk_size first = tvk_measure(nir);
    tvk_lower_nir(nir, &map, nulos || (info->robustness &&
                  info->robustness->storage_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT),
                  nulos || (info->robustness &&
@@ -2063,8 +2127,11 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
    pi.bin.nir = nir;
    pi.bin.smemSize = stage == MESA_SHADER_COMPUTE ? nir->info.shared_size + TVK_SHARED_BASE : 0;
    /* con memoria global (direcciones de buffer) alguna pasada del nivel 1 del codegen estropea los accesos (datos en
-    * el registro de dirección, escrituras perdidas): sin optimizar van bien. TVK_OPT: para depurar el codegen */
-   pi.optLevel = getenv("TVK_OPT") ? atoi(getenv("TVK_OPT")) : global && !getenv("TVK_GOPT") ? 0 : 3;
+    * el registro de dirección, escrituras perdidas): sin optimizar van bien. TVK_OPT: para depurar el codegen.
+    * Only compute has those accesses: drawing shaders read global memory through a texture
+    * (tvk_lower_global_instr), so they keep the optimizer. Without it one of WindowServer's
+    * shaders took 38 s and then failed to compile (2026-12-28). */
+   pi.optLevel = getenv("TVK_OPT") ? atoi(getenv("TVK_OPT")) : global && stage == MESA_SHADER_COMPUTE && !getenv("TVK_GOPT") ? 0 : 3;
    pi.dbgFlags = (getenv("TVK_DEBUG_SHADER") ? NV50_IR_DEBUG_BASIC : 0);
    pi.io.auxCBSlot = 15;
    pi.io.bufInfoBase = TVK_CB_AUX_BUF_INFO(0);
@@ -2092,8 +2159,23 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
          memcpy(xfb, nir->xfb_info, xfb_size);
    }
 
+   unsigned instrs = 0;
+   nir_foreach_function_impl(impl, nir)
+      nir_foreach_block(block, impl)
+         instrs += exec_list_length(&block->instr_list);
+   const struct tvk_size last = tvk_measure(nir);
+   tvk_codegen_log = tvk_report;
+   const int64_t before = os_time_get_nano();
    int ret = nv50_ir_generate_code(&pi, &po);
+   const int64_t took = (os_time_get_nano() - before) / 1000000;
    ralloc_free(nir);
+   if (ret || took > 200)
+      tvk_report("tvk: %s shader, %u instructions, optimizer %d: %lld ms, result %d, %u bytes, %u registers, %u spill",
+                 mesa_shader_stage_name(stage), instrs, pi.optLevel, (long long)took, ret,
+                 ret ? 0 : po.bin.codeSize, po.bin.maxGPR + 1, po.bin.tlsSpace);
+   if (ret || took > 200)
+      tvk_report("tvk: size before lowering %u blocks %u instructions %u textures %u loops, after %u %u %u %u",
+                 first.blocks, first.instrs, first.tex, first.loops, last.blocks, last.instrs, last.tex, last.loops);
    if (!ret)
       tvk_xfb_state(&sh->gfx, xfb, &po);
    free(xfb);

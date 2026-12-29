@@ -30,13 +30,17 @@ clang "${arch[@]}" -O2 -fobjc-arc -fblocks -Wall -Wextra -Wno-unused-function "$
     -DTVKGPUPresenter=TVKMetalPresenter -DTVKGPUTick=TVKMetalTick -DTVK_LAYER_REF=__weak \
     -c vulkan/driver/tvk_layer.m -o build/metal-presenter.o
 clang "${common[@]}" "${inc[@]}" -dynamiclib metal/TVKMetal.m build/metal-presenter.o build/libtvk_m2v.dylib \
-    -Wl,-exported_symbol,_TVKMetalCreateDevice -Wl,-exported_symbol,_TVKMetalCreateLayer \
+    -Wl,-exported_symbol,_TVKMetalCreateDevice -Wl,-exported_symbol,_TVKMetalCreateLayer -Wl,-exported_symbol,_TVKMetalSetPublicDevice \
     -install_name @rpath/libTVKMetal.dylib -framework Foundation -framework Metal \
     -framework QuartzCore -framework CoreGraphics -framework AppKit -framework IOSurface \
     -framework CoreVideo -o build/libTVKMetal.dylib
 clang "${common[@]}" "${inc[@]}" -dynamiclib metal/Insert.m build/libTVKMetal.dylib \
     -install_name @rpath/libTVKMetalInsert.dylib -framework Foundation -framework Metal \
     -o build/libTVKMetalInsert.dylib
+# Included in TVKMetal.m and tests.m. Catch incomplete source bundles before the probes.
+for part in Heap HeapAllocation Events EventCommands Queue Pass Blend Texture Stencil PipelineCache tests/compositor tests/round2; do
+    test -r "metal/$part.inc" || { echo "missing metal/$part.inc" >&2; exit 1; }
+done
 bash metal/tests/build.sh
 clang "${arch[@]}" -O2 -Wall -Wextra "${inc[@]}" metal/tests/translate.c build/libtvk_m2v.dylib \
     -Wl,-rpath,@loader_path -o build/tvk-metal-translate

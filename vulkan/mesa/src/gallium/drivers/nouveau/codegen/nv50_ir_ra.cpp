@@ -1334,17 +1334,20 @@ GCRA::checkInterference(const RIG_Node *node, Graph::EdgeIterator& ei)
          const LValue *vD = D->get()->asLValue();
          const LValue *vd = d->get()->asLValue();
 
-         if (!vD->livei.overlaps(vd->livei)) {
-            INFO_DBG(prog->dbgFlags, REG_ALLOC, "(%%%i) X (%%%i): no overlap\n",
-                     vD->id, vd->id);
-            continue;
-         }
-
          uint8_t mask = vD->compound ? vD->compMask : ~0;
          if (vd->compound) {
             mask &= vd->compMask;
          }
          mask &= intfMask;
+         /* TVK: a zero mask occupies nothing, so skip the slow overlap walk. */
+         if (!mask)
+            continue;
+
+         if (!vD->livei.overlaps(vd->livei)) {
+            INFO_DBG(prog->dbgFlags, REG_ALLOC, "(%%%i) X (%%%i): no overlap\n",
+                     vD->id, vd->id);
+            continue;
+         }
 
          INFO_DBG(prog->dbgFlags, REG_ALLOC,
                   "(%%%i)%02x X (%%%i)%02x & %02x: $r%i.%02x\n",

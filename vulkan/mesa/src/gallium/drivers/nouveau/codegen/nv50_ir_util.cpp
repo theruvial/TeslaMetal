@@ -22,6 +22,8 @@
 
 #include "nv50_ir_util.h"
 
+extern "C" { void (*tvk_codegen_log)(const char *format, ...) = NULL; }
+
 namespace nv50_ir {
 
 void DLList::clear()

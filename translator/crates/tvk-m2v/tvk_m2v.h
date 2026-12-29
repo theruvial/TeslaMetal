@@ -40,7 +40,13 @@ typedef struct {
     uint32_t stages, offset, size;
 } TVKRange;
 enum { TVK_ADDRESS=1, TVK_TEXTURE, TVK_SAMPLER, TVK_OFFSET, TVK_LEVELS, TVK_LEVEL_BASE,
-       TVK_DISPATCH, TVK_ZERO, TVK_SIZE, TVK_BOUNDS };
+       TVK_DISPATCH, TVK_ZERO, TVK_SIZE, TVK_BOUNDS,
+       TVK_ZEROS, /* address of 64 zero bytes, multiple of 16 */
+       TVK_TABLE, /* address of this stage's table: minimum bytes, multiple of 16 */
+       TVK_CONSTANTS, /* address of the stage's constant data, multiple of 16 */
+       TVK_BUILTIN_SAMPLER /* heap index of tvk_m2v_samplers()[index], never 0 */ };
+/* Set in TVKPush.offset when the value goes into the stage's table instead of the push block. */
+#define TVK_IN_TABLE 0x80000000u
 typedef struct {
     uint32_t stages, offset, size, kind, index, alignment, minimum; /* minimum=0 if dynamic */
 } TVKPush;
@@ -70,6 +76,29 @@ TVKPipe *tvk_m2v_render(const TVKLib *v, size_t vi, const TVKLib *f, size_t fi,
                         const TVKRender *, char *error);
 TVKPipe *tvk_m2v_compute(const TVKLib *, size_t index, char *error);
 const TVKOutput *tvk_m2v_output(const TVKPipe *);
+/* One [[function_constant]] value. name decides when it is not NULL, else index.
+ * type is an MTLDataType, bytes is copied during the call. */
+typedef struct {
+    const char *name;
+    const void *bytes;
+    uint32_t index, type, size;
+} TVKConstant;
+/* tvk_m2v_render with values for the function constants of each stage. */
+TVKPipe *tvk_m2v_render_constants(const TVKLib *v, size_t vi, const TVKConstant *vc, size_t nvc,
+                                  const TVKLib *f, size_t fi, const TVKConstant *fc, size_t nfc,
+                                  const TVKRender *, char *error);
+/* A sampler written inside a shader, in Vulkan's values. compare is UINT32_MAX without one. */
+typedef struct {
+    uint32_t mag, min, mip, u, v, w, border, compare;
+    float low, high;
+} TVKSamplerDesc;
+const TVKSamplerDesc *tvk_m2v_samplers(const TVKPipe *, size_t *count);
+/* Constant data of a stage (TVKPush.stages), borrowed until free. NULL without any. */
+const void *tvk_m2v_constant_data(const TVKPipe *, uint32_t stage, size_t *bytes);
+/* Optional array of eight MTLPixelFormats replaces color. Zero leaves a hole. */
+TVKPipe *tvk_m2v_render_targets(const TVKLib *v, size_t vi, const TVKConstant *vc, size_t nvc,
+                                const TVKLib *f, size_t fi, const TVKConstant *fc, size_t nfc,
+                                const TVKRender *, const uint32_t formats[8], char *error);
 void tvk_m2v_free(TVKPipe *);
 #ifdef __cplusplus
 }

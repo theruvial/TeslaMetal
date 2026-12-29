@@ -1,4 +1,4 @@
-"""Regenerate AIR as the translator fixture harness does, then check the pixel oracle."""
+"""Verify AIR fixtures, CPU oracles and desktop Objective-C syntax offline."""
 import os
 from pathlib import Path
 import subprocess
@@ -21,3 +21,18 @@ with tempfile.TemporaryDirectory(dir=here) as folder:
                    cwd=tmp,env=env,check=True)
     subprocess.run([exe],cwd=tmp,env=env,check=True)
     print('CPU cube matches indexed triangle rasterization. Corruption rejected for all probes.')
+    desktop = tmp/'desktop.exe'
+    subprocess.run([tools/'clang.exe', '-std=c11', '-Wall', '-Werror', '-O2',
+                    '-I'+str(here.parents[1]/'vulkan/mesa/include'), here/'desktop_test.c', '-o', desktop], cwd=tmp, env=env, check=True)
+    subprocess.run([desktop], cwd=tmp, env=env, check=True)
+    print('Sampler IDs, LOD, cache headers, viewport, layout and padded transfer passed.')
+
+    root = here.parents[1]
+    sdk = root/'check/sdk'
+    flags = ('-target x86_64-apple-macos12 -ffreestanding -fobjc-arc -fblocks -DTVK_CHECK '
+             '-Wall -Werror -Wno-unused-function -fsyntax-only').split()
+    includes = [sdk, root/'vulkan/build-tools/standins', root/'vulkan/mesa/include',
+                root/'translator/crates/tvk-m2v', root/'metal', root/'vulkan/driver', root/'vulkan/big']
+    subprocess.run([tools/'clang.exe', *flags, *('-I'+str(p) for p in includes),
+                    root/'metal/TVKMetal.m', here/'tests.m'], cwd=tmp, env=env, check=True)
+    print('Objective-C syntax passed with local stand-ins only.')

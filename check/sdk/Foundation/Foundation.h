@@ -62,10 +62,13 @@ typedef struct { NSUInteger location,length; } NSRange;
 - (BOOL)containsObject:(T)o;
 @property(readonly) T firstObject,lastObject;
 @property(readonly) NSUInteger count;
+- (NSArray *)arrayByAddingObject:(id)o;
+- (instancetype)initWithArray:(NSArray *)a copyItems:(BOOL)c;
 @end
 @interface NSMutableArray<T> : NSArray<T>
 + (instancetype)arrayWithCapacity:(NSUInteger)n;
 - (void)addObject:(T)o;
+- (void)removeObjectAtIndex:(NSUInteger)i;
 - (void)removeAllObjects;
 - (void)setObject:(T)obj atIndexedSubscript:(NSUInteger)i;
 @end
@@ -85,6 +88,7 @@ typedef struct { NSUInteger location,length; } NSRange;
 + (instancetype)numberWithUnsignedInteger:(NSUInteger)x;
 + (instancetype)numberWithBool:(BOOL)x;
 + (instancetype)numberWithDouble:(double)x;
+@property(readonly) unsigned int unsignedIntValue;
 @end
 @interface NSString : NSObject
 + (instancetype)stringWithUTF8String:(const char *)s;
@@ -116,6 +120,8 @@ enum { NSDataReadingMappedIfSafe = 1 };
 @interface NSMutableData : NSData
 + (instancetype)dataWithLength:(NSUInteger)n;
 @property(readonly) void *mutableBytes;
+- (void)appendBytes:(const void *)p length:(NSUInteger)n;
++ (instancetype)data;
 @end
 @interface NSError : NSObject
 + (instancetype)errorWithDomain:(NSString *)domain code:(NSInteger)n userInfo:(NSDictionary *)info;
@@ -126,7 +132,15 @@ enum { NSDataReadingMappedIfSafe = 1 };
 + (instancetype)dateWithTimeIntervalSinceNow:(double)t;
 @property(readonly,class) NSDate *distantPast;
 @end
+@interface NSCondition : NSObject
+- (void)lock;
+- (void)unlock;
+- (BOOL)waitUntilDate:(NSDate *)d;
+- (void)wait;
+- (void)broadcast;
+@end
 @interface NSThread : NSObject
+@property(readonly,class) NSThread *currentThread;
 @property(readonly,class) BOOL isMainThread;
 @end
 @interface NSProcessInfo : NSObject

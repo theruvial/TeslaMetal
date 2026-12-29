@@ -58,7 +58,11 @@ extern const struct vk_sync_type tvk_macos_sync_type;
 #define TVK_CLASS_CP    0x50c0       /* el driver OpenGL usa NV50_COMPUTE en MCP89; NVA3_COMPUTE solo en a3/a5/a8 */
 
 /* Segmentos de código (como nv50): VP, FP y GP de 512 KiB cada uno; el cálculo usa el de FP */
-#define TVK_CODE_SEG_LOG2 19
+/* VP and GP keep Mesa's 512 KiB. FP gets 2 MiB: nothing is freed yet, and on
+ * 2026-12-28 WindowServer's first eight fragment shaders needed 570,984 bytes. */
+#define TVK_CODE_SEG_SIZE(s) ((s) == TVK_CODE_SEG_FP ? 2u << 20 : 1u << 19)
+#define TVK_CODE_SEG_BASE(s) ((s) == TVK_CODE_SEG_VP ? 0u : (s) == TVK_CODE_SEG_FP ? 1u << 19 : (1u << 19) + (2u << 20))
+#define TVK_CODE_TOTAL       (TVK_CODE_SEG_BASE(TVK_CODE_SEG_GP) + TVK_CODE_SEG_SIZE(TVK_CODE_SEG_GP))
 #define TVK_CODE_SEG_VP   0
 #define TVK_CODE_SEG_FP   1
 #define TVK_CODE_SEG_GP   2

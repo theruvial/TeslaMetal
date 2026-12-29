@@ -3556,6 +3556,9 @@ nvir_nir_shader_compiler_options(int chipset, uint8_t shader_type)
    op.lower_unpack_unorm_4x8 = true;
    op.lower_unpack_snorm_4x8 = true;
    op.lower_pack_split = false;
+   /* TeslaMetal: the converter has no op for these; macOS shaders with half types use them. 2026-12-28 */
+   op.lower_pack_32_2x16_split = (chipset < NVISA_GF100_CHIPSET);
+   op.lower_unpack_32_2x16_split = (chipset < NVISA_GF100_CHIPSET);
    op.lower_extract_byte = (chipset < NVISA_GM107_CHIPSET);
    op.lower_extract_word = (chipset < NVISA_GM107_CHIPSET);
    op.lower_insert_byte = true;

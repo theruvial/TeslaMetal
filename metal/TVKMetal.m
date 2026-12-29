@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
-// One trusted process, one synchronous GPU queue. A command owns every resource
+// One trusted process, one bounded GPU queue. A command owns every resource
 // referenced by recorded Vulkan commands until the fence has passed.
 #import "TVKMetal.h"
+#import <IOSurface/IOSurface.h>
+#include "Desktop.h"
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <objc/runtime.h>
@@ -20,26 +22,36 @@
 #define INSTANCE(X) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceMemoryProperties) X(GetPhysicalDeviceProperties) X(CreateDevice) X(GetDeviceProcAddr) \
  X(GetPhysicalDeviceFormatProperties)
 #define DEVICE(X) X(GetDeviceQueue) X(CreateCommandPool) X(DestroyCommandPool) X(AllocateCommandBuffers) \
- X(BeginCommandBuffer) X(EndCommandBuffer) X(QueueSubmit) X(QueueWaitIdle) X(CmdPipelineBarrier) \
+ X(BeginCommandBuffer) X(EndCommandBuffer) X(QueueSubmit) X(CreateFence) X(DestroyFence) X(WaitForFences) X(GetFenceStatus) X(CmdPipelineBarrier) \
  X(CreateBuffer) X(GetBufferMemoryRequirements) X(AllocateMemory) X(BindBufferMemory) X(MapMemory) \
  X(GetBufferDeviceAddress) X(UnmapMemory) X(FreeMemory) X(DestroyBuffer) X(CreateImage) X(DestroyImage) \
  X(GetImageMemoryRequirements) X(BindImageMemory) X(CreateImageView) X(DestroyImageView) \
  X(CreateSampler) X(DestroySampler) X(CmdCopyBuffer) X(CmdFillBuffer) X(CmdCopyImageToBuffer) X(CmdCopyBufferToImage) X(CmdCopyImage) \
- X(CreateShaderModule) X(DestroyShaderModule) X(CreateGraphicsPipelines) X(CreatePipelineLayout) \
+ X(CreateShaderModule) X(DestroyShaderModule) X(CreateGraphicsPipelines) X(CreatePipelineCache) X(DestroyPipelineCache) X(GetPipelineCacheData) X(MergePipelineCaches) X(CreatePipelineLayout) \
  X(DestroyPipeline) X(DestroyPipelineLayout) X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) \
  X(CreateDescriptorPool) X(DestroyDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
  X(CmdBlitImage) X(GetImageSubresourceLayout) \
  X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdBeginRendering) X(CmdEndRendering) X(CmdBindPipeline) \
  X(CmdBindVertexBuffers) X(CmdBindIndexBuffer) X(CmdDraw) X(CmdDrawIndexed) X(CmdSetViewport) \
  X(CmdSetScissor) X(CmdSetCullMode) X(CmdSetFrontFace) X(CmdSetDepthTestEnable) X(CmdSetDepthWriteEnable) \
+ X(CmdSetStencilOp) X(CmdSetStencilTestEnable) X(CmdSetStencilReference) X(CmdSetStencilCompareMask) X(CmdSetStencilWriteMask) \
  X(CmdSetDepthCompareOp) X(CmdSetPrimitiveTopology) X(CmdSetPrimitiveRestartEnable) X(CmdSetBlendConstants)
 #define DECL(x) static PFN_vk##x vk##x;
 DECL(CreateInstance) INSTANCE(DECL) DEVICE(DECL)
 static VkPhysicalDeviceMemoryProperties memory;
 static VkDevice gpu;
 static VkPhysicalDevice physical;
+static VkPhysicalDeviceLimits limits;
 static VkQueue queue;
+static VkPipelineCacheHeaderVersionOne cacheDevice;
+static VkPipelineCache shaderCache; // one compile for shaders that several pipelines share
 static id<MTLDevice> device;
+#include "Flight.h"
+static NSCondition *gate;
+static TVFlights flights;
+static uint64_t nextCaller,admitting;
+static dispatch_queue_t submissions,completions;
+static NSThread *callbackThread;
 static NSError *problem(NSString *s) {
     NSLog(@"TVKMetal %@",s);
     return [NSError errorWithDomain:@"org.thea.TVKMetal" code:1 userInfo:@{NSLocalizedDescriptionKey:s}];
@@ -70,19 +82,26 @@ static BOOL start(void) {
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(pd,&props);
     vkGetPhysicalDeviceMemoryProperties(pd,&memory);
-    physical=pd;
+    physical=pd;limits=props.limits;
+    cacheDevice.vendorID=props.vendorID;cacheDevice.deviceID=props.deviceID;
+    memcpy(cacheDevice.pipelineCacheUUID,props.pipelineCacheUUID,VK_UUID_SIZE);
     INIT(props.vendorID==0x10de && props.deviceID==0x08a0 && props.apiVersion>=VK_API_VERSION_1_3)
-    VkPhysicalDeviceVulkan13Features f13={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,.dynamicRendering=1};
-    VkPhysicalDeviceVulkan12Features f12={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,.pNext=&f13,.bufferDeviceAddress=1};
+    VkPhysicalDeviceVulkan13Features f13={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,.dynamicRendering=1,.pipelineCreationCacheControl=1};
+    VkPhysicalDeviceVulkan12Features f12={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,.pNext=&f13,.bufferDeviceAddress=1,.samplerMirrorClampToEdge=1};
     VkPhysicalDeviceVulkan11Features f11={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,.pNext=&f12,.shaderDrawParameters=1};
     INIT(!vkCreateDevice(pd,&(VkDeviceCreateInfo){.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,.pNext=&f11,
-      .pEnabledFeatures=&(VkPhysicalDeviceFeatures){.shaderInt64=1,.shaderSampledImageArrayDynamicIndexing=1},
+      .pEnabledFeatures=&(VkPhysicalDeviceFeatures){.independentBlend=1,.samplerAnisotropy=1,.fillModeNonSolid=1,.shaderInt64=1,.shaderSampledImageArrayDynamicIndexing=1},
       .queueCreateInfoCount=1,.pQueueCreateInfos=&(VkDeviceQueueCreateInfo){.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
       .queueCount=1,.pQueuePriorities=&(float){1}}},NULL,&gpu))
 #define LOAD_DEVICE(x) INIT((vk##x=(PFN_vk##x)vkGetDeviceProcAddr(gpu,"vk" #x)))
     DEVICE(LOAD_DEVICE)
     vkGetDeviceQueue(gpu,0,0,&queue);
-    return queue!=NULL;
+    if(vkCreatePipelineCache(gpu,&(VkPipelineCacheCreateInfo){.sType=VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO},NULL,&shaderCache))
+        shaderCache=VK_NULL_HANDLE; // slower, still correct
+    gate=[NSCondition new];
+    submissions=dispatch_queue_create("org.thea.TVKMetal.submit",DISPATCH_QUEUE_SERIAL);
+    completions=dispatch_queue_create("org.thea.TVKMetal.complete",DISPATCH_QUEUE_SERIAL);
+    return queue&&gate&&submissions&&completions;
 }
 
 // Only forward with a public method encoding, including inherited protocols.
@@ -96,13 +115,26 @@ static const char *encoding(Protocol *proto, SEL s) {
     free(parents);
     return t;
 }
-@interface TVObject:NSObject
+// The device programs hold when another object stands in front of ours, such as a
+// system plug-in. Not retained: it lives as long as the process.
+static __unsafe_unretained id<MTLDevice> face;
+void TVKMetalSetPublicDevice(id<MTLDevice> d){face=d;}
+@interface TVObject:NSObject{NSMutableArray *_debugGroups;}
 @property(copy) NSString *label;
 - (void)unsupported:(NSString *)name;
 @end
 @implementation TVObject
-- (id<MTLDevice>)device{return device;}
+- (id<MTLDevice>)device{return face?:device;}
 - (void)unsupported:(NSString *)name{problem(name);}
+- (void)pushDebugGroup:(NSString *)s{
+    if(!s)return;
+    if(!_debugGroups)_debugGroups=[NSMutableArray array];
+    [_debugGroups addObject:[s copy]];
+}
+- (void)popDebugGroup{
+    if(_debugGroups.count)[_debugGroups removeObjectAtIndex:_debugGroups.count-1];
+    else problem(@"debug group underflow");
+}
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)s {
     NSMethodSignature *sig=[super methodSignatureForSelector:s];
     if(sig)return sig;
@@ -132,14 +164,15 @@ static BOOL allocate(VkMemoryRequirements r,VkDeviceMemory *m,BOOL mapped,BOOL a
     return type<memory.memoryTypeCount&&!vkAllocateMemory(gpu,&(VkMemoryAllocateInfo){.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .pNext=address?&flags:NULL,.memoryTypeIndex=type,.allocationSize=r.size},NULL,m);
 }
-@interface TVBuffer:TVObject<MTLBuffer>{
+#include "Heap.inc"
+@interface TVBuffer:TVResource<MTLBuffer>{
 @public VkBuffer buf; VkDeviceMemory mem; void *map; NSUInteger size; VkDeviceAddress addr;
 }
 @end
 @implementation TVBuffer
 - (NSUInteger)length{return size;}
-- (void *)contents{return map;}
-- (MTLStorageMode)storageMode{return MTLStorageModeShared;}
+- (void *)contents{return self.storageMode==MTLStorageModePrivate?NULL:map;}
+- (MTLStorageMode)storageMode{return budget?budget->mode:MTLStorageModeShared;}
 - (MTLCPUCacheMode)cpuCacheMode{return MTLCPUCacheModeDefaultCache;}
 - (void)dealloc{
     if(map)vkUnmapMemory(gpu,mem);
@@ -149,15 +182,16 @@ static BOOL allocate(VkMemoryRequirements r,VkDeviceMemory *m,BOOL mapped,BOOL a
 @end
 // A readback buffer only receives copies. That is the one use for which the
 // driver offers cached system memory: the CPU reads the arena uncached.
+static const VkBufferUsageFlags TVBufferUsage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_VERTEX_BUFFER_BIT|
+       VK_BUFFER_USAGE_INDEX_BUFFER_BIT|VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT|VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|
+       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 static TVBuffer *allocateBuffer(NSUInteger n,const void *data,BOOL readback) {
     if(!n||n>32*1024*1024)return refuse(NULL,@"buffer length");
     TVBuffer *b=[TVBuffer new];
     b->size=n;
     if(vkCreateBuffer(gpu,&(VkBufferCreateInfo){.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=n,
        .usage=readback?VK_BUFFER_USAGE_TRANSFER_DST_BIT:
-       VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_VERTEX_BUFFER_BIT|
-       VK_BUFFER_USAGE_INDEX_BUFFER_BIT|VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT|VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|
-       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT},NULL,&b->buf))return refuse(NULL,@"vkCreateBuffer");
+       TVBufferUsage},NULL,&b->buf))return refuse(NULL,@"vkCreateBuffer");
     VkMemoryRequirements r;
     vkGetBufferMemoryRequirements(gpu,b->buf,&r);
     if(!allocate(r,&b->mem,YES,!readback,readback?VK_MEMORY_PROPERTY_HOST_CACHED_BIT:0)||vkBindBufferMemory(gpu,b->buf,b->mem,0)||
@@ -168,16 +202,29 @@ static TVBuffer *allocateBuffer(NSUInteger n,const void *data,BOOL readback) {
 }
 static TVBuffer *buffer(NSUInteger n,const void *data){return allocateBuffer(n,data,NO);}
 
+#include "Events.inc"
+@interface TVQueue:TVObject<MTLCommandQueue>{
+@public TVQuota quota; NSMutableArray *pending; BOOL draining;
+}
+@end
 @interface TVCommand:TVObject<MTLCommandBuffer>{
 @public VkCommandPool pool; VkCommandBuffer cb; VkDescriptorPool descriptors;
     VkDescriptorPool full[255]; unsigned nfull;
-    NSMutableArray *keep,*handlers,*scheduled,*presents;
-    BOOL encodingNow,committed;
+    NSMutableArray *keep,*handlers,*scheduled,*presents,*surfaces,*writes;
+    BOOL encodingNow,committed,queued,borrowed;
+    NSMutableArray *inlineData;
+    TVBuffer *table; NSUInteger tableUsed; // room for shader fields that do not fit the push block
+    CFTimeInterval submitting,started,stopped;
     NSError *failure;
     MTLCommandBufferStatus state;
-    id<MTLCommandQueue> owner;
+    TVQueue *owner;
+    VkFence fence;
+    uint64_t ticket;
+    BOOL finished,scheduledDone; NSMutableArray *parts;
 }
 - (instancetype)initWithUsage:(VkCommandBufferUsageFlags)usage;
+- (void)commitRecording;
+- (void)admitRecording;
 - (BOOL)close;
 - (BOOL)run;
 - (void)fail:(NSString *)why;
@@ -192,32 +239,98 @@ static void barrier(VkCommandBuffer c) {
     vkCmdPipelineBarrier(c,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,
         1,&(VkMemoryBarrier){.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=access,.dstAccessMask=access},0,NULL,0,NULL);
 }
+// A single image is sampled, rendered and copied. Require all roles before
+// exposing an sRGB format, including hardware linear filtering and blending.
+static VkFormat sampledFormat(VkFormat f){
+    VkFormatProperties props={0};
+    vkGetPhysicalDeviceFormatProperties(physical,f,&props);
+    VkFormatFeatureFlags need=VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT|VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT|
+        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT|VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT|
+        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT|VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    // The chip draws to these but cannot blend them (see tvk_format.c).
+    if(f==VK_FORMAT_R16_UNORM||f==VK_FORMAT_R16G16_UNORM||f==VK_FORMAT_R16G16B16A16_UNORM)
+        need&=~VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+    return (props.optimalTilingFeatures&need)==need?f:VK_FORMAT_UNDEFINED;
+}
 static VkFormat format(MTLPixelFormat f) {
     switch(f){
     case MTLPixelFormatRGBA8Unorm:return VK_FORMAT_R8G8B8A8_UNORM;
     case MTLPixelFormatBGRA8Unorm:return VK_FORMAT_B8G8R8A8_UNORM;
+    case MTLPixelFormatBGRA8Unorm_sRGB:return sampledFormat(VK_FORMAT_B8G8R8A8_SRGB);
+    case MTLPixelFormatRGBA8Unorm_sRGB:return sampledFormat(VK_FORMAT_R8G8B8A8_SRGB);
+    case MTLPixelFormatA8Unorm: // read through a view that moves red to alpha
+    case MTLPixelFormatR8Unorm:return sampledFormat(VK_FORMAT_R8_UNORM);
+    case MTLPixelFormatRG8Unorm:return sampledFormat(VK_FORMAT_R8G8_UNORM);
+    case MTLPixelFormatR16Unorm:return sampledFormat(VK_FORMAT_R16_UNORM);
+    case MTLPixelFormatR16Float:return sampledFormat(VK_FORMAT_R16_SFLOAT);
+    case MTLPixelFormatRG16Unorm:return sampledFormat(VK_FORMAT_R16G16_UNORM);
+    case MTLPixelFormatRG16Float:return sampledFormat(VK_FORMAT_R16G16_SFLOAT);
+    case MTLPixelFormatR32Float:return sampledFormat(VK_FORMAT_R32_SFLOAT);
+    case MTLPixelFormatRGB10A2Unorm:return sampledFormat(VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+    case MTLPixelFormatBGR10A2Unorm:return sampledFormat(VK_FORMAT_A2R10G10B10_UNORM_PACK32);
+    case MTLPixelFormatRG11B10Float:return sampledFormat(VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+    case MTLPixelFormatRGBA16Unorm:return sampledFormat(VK_FORMAT_R16G16B16A16_UNORM);
+    case MTLPixelFormatRGBA16Float:return sampledFormat(VK_FORMAT_R16G16B16A16_SFLOAT);
+    case MTLPixelFormatRGBA32Float:return sampledFormat(VK_FORMAT_R32G32B32A32_SFLOAT);
+    case MTLPixelFormatStencil8:{
+        VkFormatProperties p={0};
+        vkGetPhysicalDeviceFormatProperties(physical,VK_FORMAT_D24_UNORM_S8_UINT,&p);
+        return (p.optimalTilingFeatures&VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)?
+            VK_FORMAT_D24_UNORM_S8_UINT:VK_FORMAT_UNDEFINED;
+    }
     case MTLPixelFormatDepth32Float:return VK_FORMAT_D32_SFLOAT;
     default:return VK_FORMAT_UNDEFINED;
     }
 }
-@interface TVTexture:TVObject<MTLTexture>{
-@public VkImage image; VkImageView view; VkDeviceMemory mem; uint32_t w,h;
+// Bytes per texel of what format() accepts.
+static uint32_t texelBytes(MTLPixelFormat f){
+    switch(f){
+    case MTLPixelFormatStencil8:case MTLPixelFormatA8Unorm:case MTLPixelFormatR8Unorm:return 1;
+    case MTLPixelFormatRG8Unorm:case MTLPixelFormatR16Unorm:case MTLPixelFormatR16Float:return 2;
+    case MTLPixelFormatRGBA16Unorm:case MTLPixelFormatRGBA16Float:return 8;
+    case MTLPixelFormatRGBA32Float:return 16;
+    default:return 4;
+    }
+}
+@interface TVTexture:TVResource<MTLTexture>{
+@public VkImage image; VkImageView view; VkDeviceMemory mem; uint32_t w,h,texel;
     MTLPixelFormat pixel; VkImageAspectFlags aspect; MTLStorageMode storage; MTLTextureUsage usage;
     // A drawable's texture borrows the image of `base`, which owns it and outlives it.
     TVTexture *base;
+    BOOL isView; MTLTextureType kind; uint32_t level,levels,slice,slices;
+    id backing; // Strong bridge keeps the IOSurface alive through completion.
+    uint32_t plane; // of that surface
+    uint32_t seed; BOOL seeded; // the surface's change count that `image` matches
     // For an image that owns itself: the recorded copy to the window picture, and that picture.
     TVCommand *copy; id into;
     BOOL timed;
 }
 @end
-static BOOL region(TVTexture *t,MTLOrigin o,MTLSize s){
-    return [t isKindOfClass:[TVTexture class]]&&!o.z&&s.depth==1&&s.width&&s.height&&
-        o.x<t->w&&o.y<t->h&&s.width<=t->w-o.x&&s.height<=t->h-o.y;
+#include "Texture.inc"
+// Only public commands register surfaces. Internal staging commands have no queue owner.
+static BOOL trackSurface(TVCommand *c,TVTexture *t,BOOL write){
+    if(!c->owner||!t->backing)return YES;
+    while(t->base)t=t->base;
+    if(!c->surfaces)c->surfaces=[NSMutableArray array];
+    for(TVTexture *other in c->surfaces){
+        if(other==t)continue;
+        if(other->plane==t->plane&&IOSurfaceGetID((__bridge IOSurfaceRef)other->backing)==IOSurfaceGetID((__bridge IOSurfaceRef)t->backing)){
+            [c fail:@"use views of one texture for an IOSurface within a command buffer"];
+            return NO;
+        }
+    }
+    if(![c->surfaces containsObject:t])[c->surfaces addObject:t];
+    if(write){
+        if(!c->writes)c->writes=[NSMutableArray array];
+        if(![c->writes containsObject:t])[c->writes addObject:t];
+    }
+    return YES;
 }
-static BOOL transfer(TVCommand *c,TVTexture *t,MTLOrigin o,MTLSize s,TVBuffer *b,NSUInteger offset,NSUInteger row,BOOL upload) {
-    if(!region(t,o,s)||![b isKindOfClass:[TVBuffer class]]||offset%4||row%4||row<s.width*4||
-       row>UINT32_MAX||offset>b->size||row*(s.height-1)+4*s.width>b->size-offset)return NO;
-    VkBufferImageCopy copy={.bufferOffset=offset,.bufferRowLength=row/4,.imageSubresource={t->aspect,0,0,1},
+static BOOL transferAt(TVCommand *c,TVTexture *t,MTLOrigin o,MTLSize s,TVBuffer *b,NSUInteger offset,NSUInteger row,BOOL upload,NSUInteger l,NSUInteger a) {
+    if(!region(t,o,s,l,a)||![b isKindOfClass:[TVBuffer class]]||offset%t->texel||row%t->texel||row<s.width*t->texel||
+       row>UINT32_MAX||offset>b->size||row*(s.height-1)+t->texel*s.width>b->size-offset)return NO;
+    if(!trackSurface(c,t,upload))return NO;
+    VkBufferImageCopy copy={.bufferOffset=offset,.bufferRowLength=row/t->texel,.imageSubresource=plane(t,l,a),
         .imageOffset={o.x,o.y,0},.imageExtent={s.width,s.height,1}};
     [c->keep addObject:t];[c->keep addObject:b];
     barrier(c->cb);
@@ -225,34 +338,104 @@ static BOOL transfer(TVCommand *c,TVTexture *t,MTLOrigin o,MTLSize s,TVBuffer *b
     else vkCmdCopyImageToBuffer(c->cb,t->image,VK_IMAGE_LAYOUT_GENERAL,b->buf,1,&copy);
     return YES;
 }
-static BOOL pixels(TVTexture *t,void *ptr,NSUInteger row,MTLRegion r,NSUInteger level,BOOL upload) {
-    if(!ptr||level||!region(t,r.origin,r.size)||row<4*r.size.width||row>UINT32_MAX){problem(@"invalid 2D texture region");return NO;}
-    NSUInteger pitch=r.size.width*4;
+static BOOL transfer(TVCommand *c,TVTexture *t,MTLOrigin o,MTLSize s,TVBuffer *b,NSUInteger offset,NSUInteger row,BOOL upload){
+    return transferAt(c,t,o,s,b,offset,row,upload,0,0);
+}
+static BOOL stagePixels(TVTexture *t,void *ptr,NSUInteger row,MTLRegion r,NSUInteger level,NSUInteger slice,BOOL upload) {
+    if(!ptr||!region(t,r.origin,r.size,level,slice)||row<t->texel*r.size.width||row>UINT32_MAX){problem(@"invalid 2D texture region");return NO;}
+    NSUInteger pitch=r.size.width*t->texel;
     TVBuffer *b=allocateBuffer(pitch*r.size.height,NULL,!upload);
     TVCommand *c=[TVCommand new];
     if(!b||!c)return NO;
-    if(upload)for(NSUInteger i=0;i<r.size.height;i++)memcpy((char *)b->map+i*pitch,(char *)ptr+i*row,pitch);
-    if(!transfer(c,t,r.origin,r.size,b,0,pitch,upload))return NO;
+    if(upload)tvRows(b->map,pitch,ptr,row,pitch,r.size.height);
+    if(!transferAt(c,t,r.origin,r.size,b,0,pitch,upload,level,slice))return NO;
     [c commit];
     if(c->failure)return NO;
-    if(!upload)for(NSUInteger i=0;i<r.size.height;i++)memcpy((char *)ptr+i*row,(char *)b->map+i*pitch,pitch);
+    if(!upload)tvRows(ptr,row,b->map,pitch,pitch,r.size.height);
     return YES;
 }
+// The surface is authoritative between submissions. Never hold a surface lock
+// while invoking client callbacks. Only stored GPU destinations get written back.
+static BOOL surfacePixels(TVTexture *t,void *ptr,NSUInteger row,MTLRegion r,BOOL write){
+    IOSurfaceRef s=(__bridge IOSurfaceRef)t->backing;
+    IOSurfaceLockOptions options=write?0:kIOSurfaceLockReadOnly;
+    if(IOSurfaceLock(s,options,NULL)!=0)return NO;
+    uint32_t inside=IOSurfaceGetSeed(s);
+    // Nobody wrote since our copy matched: a desktop picture is not uploaded per frame.
+    if(!ptr&&!write&&t->seeded&&t->seed==inside)return IOSurfaceUnlock(s,options,NULL)==0;
+    BOOL planar=IOSurfaceGetPlaneCount(s)>0;
+    size_t stride=planar?IOSurfaceGetBytesPerRowOfPlane(s,t->plane):IOSurfaceGetBytesPerRow(s);
+    char *p=planar?IOSurfaceGetBaseAddressOfPlane(s,t->plane):IOSurfaceGetBaseAddress(s);
+    BOOL ok=p&&tvPackedLayout(t->w,t->h,t->texel,stride,IOSurfaceGetAllocSize(s));
+    if(!ptr)t->seeded=NO;
+    if(ok){
+        if(!ptr)ok=stagePixels(t,p,stride,r,0,0,!write);
+        else{
+            p+=stride*r.origin.y+t->texel*r.origin.x;
+            if(write)tvRows(p,stride,ptr,row,t->texel*r.size.width,r.size.height);
+            else tvRows(ptr,row,p,stride,t->texel*r.size.width,r.size.height);
+        }
+    }
+    if(IOSurfaceUnlock(s,options,NULL)!=0||!ok)return NO;
+    if(!ptr){
+        // Our own write moves the count by one at most. More means somebody else wrote too.
+        uint32_t after=IOSurfaceGetSeed(s);
+        t->seeded=write?after-inside<=1:YES;
+        t->seed=write?after:inside;
+    }
+    return YES;
+}
+static BOOL syncSurfaces(NSArray *list,BOOL write){
+    // Reclaim temporary transfers one surface at a time on the small arena.
+    for(TVTexture *t in list)@autoreleasepool{
+        if(!surfacePixels(t,NULL,0,MTLRegionMake2D(0,0,t->w,t->h),write))return NO;
+    }
+    return YES;
+}
+static BOOL pixels(TVTexture *t,void *ptr,NSUInteger row,MTLRegion r,NSUInteger level,NSUInteger slice,BOOL upload){
+    if(!t->backing)return stagePixels(t,ptr,row,r,level,slice,upload);
+    if(!ptr||!region(t,r.origin,r.size,level,slice)||row<t->texel*r.size.width||row>UINT32_MAX||
+       !surfacePixels(t,ptr,row,r,upload)){
+        problem(@"invalid IOSurface region or access failure");return NO;
+    }
+    return YES;
+}
+static TVTexture *lend(TVTexture *b);
 @implementation TVTexture
+- (id<MTLTexture>)parentTexture{return isView?base:nil;}
+- (NSUInteger)parentRelativeLevel{return isView?level-base->level:0;}
+- (NSUInteger)parentRelativeSlice{return isView?slice-base->slice:0;}
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)f{
+    return subview(self,f,kind,NSMakeRange(0,levels),NSMakeRange(0,slices),NO);
+}
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)f textureType:(MTLTextureType)type
+        levels:(NSRange)m slices:(NSRange)a{
+    return subview(self,f,type,m,a,NO);
+}
+- (IOSurfaceRef)iosurface{return (__bridge IOSurfaceRef)backing;}
+- (NSUInteger)iosurfacePlane{return plane;}
 - (NSUInteger)width{return w;}
 - (NSUInteger)height{return h;}
 - (NSUInteger)depth{return 1;}
-- (NSUInteger)mipmapLevelCount{return 1;}
+- (NSUInteger)mipmapLevelCount{return levels;}
 - (NSUInteger)sampleCount{return 1;}
-- (NSUInteger)arrayLength{return 1;}
-- (MTLTextureType)textureType{return MTLTextureType2D;}
+- (NSUInteger)arrayLength{return kind==MTLTextureType2DArray?slices:1;}
+- (MTLTextureType)textureType{return kind;}
 - (MTLPixelFormat)pixelFormat{return pixel;}
 - (MTLTextureUsage)usage{return usage;}
 - (MTLStorageMode)storageMode{return storage;}
-- (void)getBytes:(void *)p bytesPerRow:(NSUInteger)n fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)m{pixels(self,p,n,r,m,NO);}
-- (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)m withBytes:(const void *)p bytesPerRow:(NSUInteger)n{pixels(self,(void *)p,n,r,m,YES);}
+- (void)getBytes:(void *)p bytesPerRow:(NSUInteger)n fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)m{pixels(self,p,n,r,m,0,NO);}
+- (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)m withBytes:(const void *)p bytesPerRow:(NSUInteger)n{pixels(self,(void *)p,n,r,m,0,YES);}
+- (void)getBytes:(void *)p bytesPerRow:(NSUInteger)n bytesPerImage:(NSUInteger)pitch
+        fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)m slice:(NSUInteger)s{
+    pixels(self,p,n,r,m,s,NO);
+}
+- (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)m slice:(NSUInteger)s withBytes:(const void *)p
+        bytesPerRow:(NSUInteger)n bytesPerImage:(NSUInteger)pitch{
+    pixels(self,(void *)p,n,r,m,s,YES);
+}
 - (void)dealloc{
-    if(base)return;
+    if(base){if(isView&&view)vkDestroyImageView(gpu,view,NULL);return;}
     double start=CACurrentMediaTime();
     copy=nil;
     if(view)vkDestroyImageView(gpu,view,NULL);
@@ -263,35 +446,36 @@ static BOOL pixels(TVTexture *t,void *ptr,NSUInteger row,MTLRegion r,NSUInteger 
 @end
 static TVTexture *lend(TVTexture *b){
     TVTexture *t=[TVTexture new];
-    t->base=b;t->image=b->image;t->view=b->view;t->mem=b->mem;t->w=b->w;t->h=b->h;
+    t->base=b;t->backing=b->backing;t->image=b->image;t->view=b->view;t->mem=b->mem;t->w=b->w;t->h=b->h;t->texel=b->texel;
+    t->kind=b->kind;t->level=b->level;t->levels=b->levels;t->slice=b->slice;t->slices=b->slices;
     t->pixel=b->pixel;t->aspect=b->aspect;t->storage=b->storage;t->usage=b->usage;
     return t;
 }
 // `timed` marks a drawable's image and counts the parts of making it.
 static TVTexture *makeTexture(MTLTextureDescriptor *d,BOOL timed){
-    VkFormat f=format(d.pixelFormat);
-    if(!f||d.textureType!=MTLTextureType2D||d.mipmapLevelCount!=1||d.arrayLength!=1||d.sampleCount!=1||d.depth!=1||
-       !d.width||!d.height||d.width>8192||d.height>8192||(d.usage&~(MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget))||
-       d.storageMode==MTLStorageModeMemoryless)return refuse(NULL,@"only single-level 2D RGBA8, BGRA8 or Depth32Float");
+    VkImageCreateInfo ci;
+    if(!imageInfo(d,&ci))
+        return refuse(NULL,[NSString stringWithFormat:@"texture format %lu type %lu levels %lu layers %lu samples %lu depth %lu size %lux%lu usage %lu storage %lu",
+            (unsigned long)d.pixelFormat,(unsigned long)d.textureType,(unsigned long)d.mipmapLevelCount,(unsigned long)d.arrayLength,
+            (unsigned long)d.sampleCount,(unsigned long)d.depth,(unsigned long)d.width,(unsigned long)d.height,
+            (unsigned long)d.usage,(unsigned long)d.storageMode]);
     TVTexture *t=[TVTexture new];
-    t->w=d.width;t->h=d.height;t->pixel=d.pixelFormat;t->storage=d.storageMode;t->usage=d.usage;
-    BOOL depth=f==VK_FORMAT_D32_SFLOAT;
+    t->w=d.width;t->h=d.height;t->texel=texelBytes(d.pixelFormat);t->pixel=d.pixelFormat;t->storage=d.storageMode;t->usage=d.usage;
+    t->kind=d.textureType;t->levels=ci.mipLevels;t->slices=ci.arrayLayers;
+    BOOL depth=ci.format==VK_FORMAT_D32_SFLOAT;
     double start=CACurrentMediaTime();
-    t->aspect=depth?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT;
-    if(vkCreateImage(gpu,&(VkImageCreateInfo){.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,.imageType=VK_IMAGE_TYPE_2D,
-        .format=f,.extent={t->w,t->h,1},.mipLevels=1,.arrayLayers=1,.samples=1,
-        .usage=VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|
-        (depth?VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT:VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)},NULL,&t->image))
+    t->aspect=ci.format==VK_FORMAT_D24_UNORM_S8_UINT?VK_IMAGE_ASPECT_STENCIL_BIT:depth?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT;
+    if(vkCreateImage(gpu,&ci,NULL,&t->image))
         return refuse(NULL,@"vkCreateImage");
     VkMemoryRequirements r;
     vkGetImageMemoryRequirements(gpu,t->image,&r);
-    VkImageSubresourceRange range={t->aspect,0,1,0,1};
+    VkImageSubresourceRange range={t->aspect,0,t->levels,0,t->slices};
+    if(t->aspect==VK_IMAGE_ASPECT_STENCIL_BIT)range.aspectMask|=VK_IMAGE_ASPECT_DEPTH_BIT;
     double created=CACurrentMediaTime();
     BOOL allocated=allocate(r,&t->mem,NO,NO,0);
     double held=CACurrentMediaTime();
     if(!allocated||vkBindImageMemory(gpu,t->image,t->mem,0)||
-       vkCreateImageView(gpu,&(VkImageViewCreateInfo){.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,.image=t->image,
-        .viewType=VK_IMAGE_VIEW_TYPE_2D,.format=f,.subresourceRange=range},NULL,&t->view))return refuse(NULL,@"image allocation");
+       !createView(t,NO))return refuse(NULL,@"image allocation");
     double viewed=CACurrentMediaTime();
     TVCommand *c=[TVCommand new];
     if(!c)return nil;
@@ -310,12 +494,15 @@ static TVTexture *makeTexture(MTLTextureDescriptor *d,BOOL timed){
 }
 static TVTexture *texture(MTLTextureDescriptor *d){return makeTexture(d,NO);}
 
+#include "HeapAllocation.inc"
+#include "Cache.h"
 @interface TVLibrary:TVObject<MTLLibrary>{
-@public TVKLib *lib;
+@public TVKLib *lib; Digest hash;
 }
 @end
 @interface TVFunction:TVObject<MTLFunction>{
 @public TVLibrary *library; NSUInteger index;
+    NSMutableData *constants; NSArray *held; // TVKConstant rows, and what they point into
 }
 @end
 @implementation TVFunction
@@ -335,14 +522,39 @@ static TVTexture *texture(MTLTextureDescriptor *d){return makeTexture(d,NO);}
     TVFunction *f=[TVFunction new];f->library=self;f->index=i;return f;
 }
 @end
+// The public API can set MTLFunctionConstantValues but not read it back, so whoever
+// can read one hands the values over as rows: type, data, and name or index.
+@implementation TVLibrary(Constants)
+- (id<MTLFunction>)tvkFunctionWithName:(NSString *)name constants:(NSArray<NSDictionary *> *)rows{
+    TVFunction *f=(TVFunction *)[self newFunctionWithName:name];
+    if(!f||!rows.count)return f;
+    // A dictionary copy still borrows mutable NSData. Freeze the exact bytes
+    // before keeping C pointers for translation and the disk key.
+    NSMutableArray *held=[NSMutableArray array];
+    f->held=held;
+    f->constants=[NSMutableData data];
+    for(NSDictionary *row in rows){
+        NSData *data=row[@"data"];NSString *key=row[@"name"];
+        if(!data.length||data.length>64||!row[@"type"]||(!key&&!row[@"index"]))return refuse(NULL,@"invalid function constant");
+        NSData *cname=key?[NSData dataWithBytes:key.UTF8String length:strlen(key.UTF8String)+1]:nil;
+        data=[NSData dataWithBytes:data.bytes length:data.length];
+        [held addObject:data];
+        if(cname)[held addObject:cname];
+        TVKConstant c={.name=cname.bytes,.bytes=data.bytes,.index=[row[@"index"] unsignedIntValue],
+            .type=[row[@"type"] unsignedIntValue],.size=(uint32_t)data.length};
+        [f->constants appendBytes:&c length:sizeof c];
+    }
+    return f;
+}
+@end
 static TVLibrary *openLibrary(const void *data,size_t n,NSError **error){
     char why[1024]={0};
     TVKLib *lib=tvk_m2v_open(data,n,why);
     if(!lib)return refuse(error,[NSString stringWithUTF8String:why]);
-    TVLibrary *l=[TVLibrary new];l->lib=lib;return l;
+    TVLibrary *l=[TVLibrary new];l->lib=lib;l->hash=digest(data,n);return l;
 }
 @interface TVDepth:TVObject<MTLDepthStencilState>{
-@public VkCompareOp compare; BOOL write;
+@public VkCompareOp compare; BOOL write,stencil; VkStencilOpState faces[2];
 }
 @end
 @implementation TVDepth
@@ -359,18 +571,44 @@ static VkSamplerAddressMode mode(MTLSamplerAddressMode m){
     case MTLSamplerAddressModeClampToEdge:return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     case MTLSamplerAddressModeRepeat:return VK_SAMPLER_ADDRESS_MODE_REPEAT;
     case MTLSamplerAddressModeMirrorRepeat:return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
-    case MTLSamplerAddressModeClampToZero:return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+    case MTLSamplerAddressModeMirrorClampToEdge:return VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+    case MTLSamplerAddressModeClampToZero:
+    case MTLSamplerAddressModeClampToBorderColor:return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
     default:return VK_SAMPLER_ADDRESS_MODE_MAX_ENUM;
     }
 }
+#include "Sampler.h"
 static TVSampler *samplerState(MTLSamplerDescriptor *d){
     VkSamplerCreateInfo ci={.sType=VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,.magFilter=(VkFilter)d.magFilter,.minFilter=(VkFilter)d.minFilter,
         .addressModeU=mode(d.sAddressMode),.addressModeV=mode(d.tAddressMode),.addressModeW=mode(d.rAddressMode),.maxLod=0.25f};
-    if(!d.normalizedCoordinates||d.mipFilter||d.maxAnisotropy!=1||d.compareFunction!=MTLCompareFunctionNever||
+    BOOL compare=d.compareFunction!=MTLCompareFunctionNever,pixel=!d.normalizedCoordinates;
+    if(d.mipFilter>MTLSamplerMipFilterLinear||!(d.lodMinClamp>=0&&d.lodMaxClamp>=d.lodMinClamp)||
+       !d.maxAnisotropy||d.maxAnisotropy>16||(pixel&&(d.mipFilter||d.maxAnisotropy>1)))
+        return refuse(NULL,@"invalid sampler mip filter, LOD or anisotropy");
+    ci.anisotropyEnable=d.maxAnisotropy>1;ci.maxAnisotropy=d.maxAnisotropy;
+    if(d.mipFilter){
+        ci.mipmapMode=d.mipFilter==MTLSamplerMipFilterLinear?VK_SAMPLER_MIPMAP_MODE_LINEAR:VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        ci.minLod=d.lodMinClamp;ci.maxLod=d.lodMaxClamp;
+    }else if(d.lodMaxClamp<ci.maxLod)ci.maxLod=d.lodMaxClamp;
+    if(compare){ci.compareEnable=1;ci.compareOp=(VkCompareOp)d.compareFunction;}
+    if(d.sAddressMode==MTLSamplerAddressModeClampToBorderColor||d.tAddressMode==MTLSamplerAddressModeClampToBorderColor||
+       d.rAddressMode==MTLSamplerAddressModeClampToBorderColor)
+        ci.borderColor=d.borderColor==MTLSamplerBorderColorOpaqueWhite?VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE:
+            d.borderColor==MTLSamplerBorderColorOpaqueBlack?VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK:VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+    // The translator normalizes pixel coordinates before sampling.
+    #define EDGE(m) ((m)==VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE||(m)==VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER)
+    if(d.minFilter>MTLSamplerMinMagFilterLinear||d.magFilter>MTLSamplerMinMagFilterLinear||
+       (pixel&&(compare||d.minFilter!=(MTLSamplerMinMagFilter)d.magFilter||!EDGE(ci.addressModeU)||!EDGE(ci.addressModeV)))||
+       d.compareFunction>MTLCompareFunctionAlways||
        ci.addressModeU==VK_SAMPLER_ADDRESS_MODE_MAX_ENUM||ci.addressModeV==VK_SAMPLER_ADDRESS_MODE_MAX_ENUM||
-       ci.addressModeW==VK_SAMPLER_ADDRESS_MODE_MAX_ENUM)return refuse(NULL,@"unsupported sampler");
+       ci.addressModeW==VK_SAMPLER_ADDRESS_MODE_MAX_ENUM)return refuse(NULL,[NSString stringWithFormat:@"sampler min %lu mag %lu address %lu %lu %lu compare %lu normalized %d",
+            (unsigned long)d.minFilter,(unsigned long)d.magFilter,(unsigned long)d.sAddressMode,(unsigned long)d.tAddressMode,
+            (unsigned long)d.rAddressMode,(unsigned long)d.compareFunction,d.normalizedCoordinates]);
+    #undef EDGE
     TVSampler *s=[TVSampler new];
-    s->flags=(d.minFilter<<1)|(d.magFilter<<2)|(d.sAddressMode<<5)|(d.tAddressMode<<8)|(d.rAddressMode<<11);
+    s->flags=samplerLevels(d.mipFilter,d.lodMinClamp,d.lodMaxClamp,d.maxAnisotropy)|
+        (pixel?1:0)|(compare?(uint32_t)d.compareFunction<<16:0)|(d.minFilter<<1)|(d.magFilter<<2)|(d.sAddressMode<<5)|(d.tAddressMode<<8)|(d.rAddressMode<<11)|
+        ((uint32_t)d.borderColor<<14);
     if(vkCreateSampler(gpu,&ci,NULL,&s->sampler))return refuse(NULL,@"vkCreateSampler");
     return s;
 }
@@ -378,11 +616,15 @@ static TVSampler *samplerState(MTLSamplerDescriptor *d){
 @interface TVPipeline:TVObject{
 @public TVKPipe *pipe; const TVKOutput *out;
     VkPipelineLayout layout; VkPipeline pipeline; VkDescriptorSetLayout sets[2]; uint32_t count;
-    VkShaderModule vs,fs; VkFormat color,depth;
+    TVBuffer *constants[2]; // vertex, fragment
+    VkSampler inner[16]; size_t ninner; // samplers written inside the shaders
+    VkShaderModule vs,fs; VkFormat colors[8],depth; uint32_t colorCount,alphaMask; VkPipeline wire;
 }
 @end
 @implementation TVPipeline
 - (void)dealloc{
+    for(size_t k=0;k<ninner;k++)if(inner[k])vkDestroySampler(gpu,inner[k],NULL);
+    if(wire)vkDestroyPipeline(gpu,wire,NULL);
     if(pipeline)vkDestroyPipeline(gpu,pipeline,NULL);
     if(layout)vkDestroyPipelineLayout(gpu,layout,NULL);
     for(int i=0;i<2;i++)if(sets[i])vkDestroyDescriptorSetLayout(gpu,sets[i],NULL);
@@ -402,6 +644,23 @@ static BOOL shader(TVKStage stage,VkShaderModule *module){
 static BOOL layoutFor(TVPipeline *p){
     const TVKOutput *o=p->out=tvk_m2v_output(p->pipe);
     if(!o||o->nbinding>64||o->nrange>3||o->nvb>16||o->nva>16||o->nspec>16)return NO;
+    for(int f=0;f<2;f++){
+        size_t n=0;const void *data=tvk_m2v_constant_data(p->pipe,f?VK_SHADER_STAGE_FRAGMENT_BIT:VK_SHADER_STAGE_VERTEX_BIT,&n);
+        if(!data)continue;
+        p->constants[f]=buffer(n,data);
+        if(!p->constants[f]||!p->constants[f]->addr)return NO;
+    }
+    size_t ns=0;const TVKSamplerDesc *list=tvk_m2v_samplers(p->pipe,&ns);
+    if(ns>15)return NO;
+    for(size_t k=0;k<ns;k++){
+        TVKSamplerDesc d=list[k];
+        VkSamplerCreateInfo ci={.sType=VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,.magFilter=(VkFilter)d.mag,.minFilter=(VkFilter)d.min,
+            .mipmapMode=(VkSamplerMipmapMode)d.mip,.addressModeU=(VkSamplerAddressMode)d.u,.addressModeV=(VkSamplerAddressMode)d.v,
+            .addressModeW=(VkSamplerAddressMode)d.w,.borderColor=(VkBorderColor)d.border,.minLod=d.low,.maxLod=d.high,
+            .compareEnable=d.compare!=UINT32_MAX,.compareOp=d.compare!=UINT32_MAX?(VkCompareOp)d.compare:VK_COMPARE_OP_NEVER};
+        if(vkCreateSampler(gpu,&ci,NULL,&p->inner[k]))return NO;
+        p->ninner=k+1;
+    }
     VkDescriptorSetLayoutBinding bindings[2][64];
     uint32_t n[2]={0};
     for(size_t i=0;i<o->nbinding;i++){
@@ -430,15 +689,17 @@ static VkBlendFactor factor(MTLBlendFactor f){
         VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR,VK_BLEND_FACTOR_CONSTANT_ALPHA,VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA};
     return f<sizeof(lut)/sizeof(*lut)?lut[f]:VK_BLEND_FACTOR_MAX_ENUM;
 }
+#include "Blend.inc"
+#include "PipelineCache.inc"
 static TVRenderState *renderState(MTLRenderPipelineDescriptor *d,NSError **error){
     TVFunction *v=(TVFunction *)d.vertexFunction,*f=(TVFunction *)d.fragmentFunction;
     MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[0];
     if(![v isKindOfClass:[TVFunction class]]||![f isKindOfClass:[TVFunction class]]||v.functionType!=MTLFunctionTypeVertex||
-       f.functionType!=MTLFunctionTypeFragment||!format(a.pixelFormat)||a.pixelFormat==MTLPixelFormatDepth32Float||
-       (d.depthAttachmentPixelFormat&&d.depthAttachmentPixelFormat!=MTLPixelFormatDepth32Float)||d.stencilAttachmentPixelFormat||
+       f.functionType!=MTLFunctionTypeFragment||
+       (d.depthAttachmentPixelFormat&&d.depthAttachmentPixelFormat!=MTLPixelFormatDepth32Float)||
+       (d.stencilAttachmentPixelFormat&&(d.depthAttachmentPixelFormat||d.stencilAttachmentPixelFormat!=MTLPixelFormatStencil8||!format(d.stencilAttachmentPixelFormat)))||
        d.rasterSampleCount!=1||!d.rasterizationEnabled||d.alphaToCoverageEnabled||d.alphaToOneEnabled)
-        return refuse(error,@"need vertex and fragment functions, one color, optional D32, one sample");
-    for(int i=1;i<8;i++)if(d.colorAttachments[i].pixelFormat)return refuse(error,@"multiple targets");
+        return refuse(error,[NSString stringWithFormat:@"need vertex and fragment functions, supported colors, optional D32 or S8, one sample; got color %lu depth %lu stencil %lu samples %lu raster %d v %@ f %@",(unsigned long)a.pixelFormat,(unsigned long)d.depthAttachmentPixelFormat,(unsigned long)d.stencilAttachmentPixelFormat,(unsigned long)d.rasterSampleCount,d.rasterizationEnabled,v,f]);
     TVKRender r={.color=a.pixelFormat,.depth=d.depthAttachmentPixelFormat};
     if(d.vertexDescriptor)for(int i=0;i<31;i++){
         MTLVertexAttributeDescriptor *attr=d.vertexDescriptor.attributes[i];
@@ -450,8 +711,13 @@ static TVRenderState *renderState(MTLRenderPipelineDescriptor *d,NSError **error
     char why[1024]={0};
     TVRenderState *p=[TVRenderState new];
     p.label=d.label;
-    p->pipe=tvk_m2v_render(v->library->lib,v->index,f->library->lib,f->index,&r,why);
+    uint32_t formats[8];
+    for(unsigned i=0;i<8;i++)formats[i]=d.colorAttachments[i].pixelFormat;
+    double begun=CACurrentMediaTime();
+    p->pipe=tvk_m2v_render_targets(v->library->lib,v->index,v->constants.bytes,v->constants.length/sizeof(TVKConstant),
+        f->library->lib,f->index,f->constants.bytes,f->constants.length/sizeof(TVKConstant),&r,formats,why);
     if(!p->pipe)return refuse(error,[NSString stringWithUTF8String:why]);
+    double translated=CACurrentMediaTime();
     if(!layoutFor(p)||!shader(p->out->vertex,&p->vs)||!shader(p->out->fragment,&p->fs))
         return refuse(error,@"Vulkan pipeline layout or shader creation");
     const TVKOutput *o=p->out;
@@ -467,21 +733,18 @@ static TVRenderState *renderState(MTLRenderPipelineDescriptor *d,NSError **error
         if(x.binding>=16||x.location>=16)return refuse(error,@"vertex location");
         attrs[i]=(VkVertexInputAttributeDescription){x.location,x.binding,x.format,x.offset};
     }
-    VkPipelineColorBlendAttachmentState blend={.blendEnable=a.blendingEnabled,
-        .srcColorBlendFactor=factor(a.sourceRGBBlendFactor),.dstColorBlendFactor=factor(a.destinationRGBBlendFactor),
-        .srcAlphaBlendFactor=factor(a.sourceAlphaBlendFactor),.dstAlphaBlendFactor=factor(a.destinationAlphaBlendFactor),
-        .colorBlendOp=(VkBlendOp)a.rgbBlendOperation,.alphaBlendOp=(VkBlendOp)a.alphaBlendOperation,
-        .colorWriteMask=((a.writeMask&8)>>3)|((a.writeMask&4)>>1)|((a.writeMask&2)<<1)|((a.writeMask&1)<<3)};
-    if(blend.srcColorBlendFactor==VK_BLEND_FACTOR_MAX_ENUM||blend.dstColorBlendFactor==VK_BLEND_FACTOR_MAX_ENUM||
-       blend.srcAlphaBlendFactor==VK_BLEND_FACTOR_MAX_ENUM||blend.dstAlphaBlendFactor==VK_BLEND_FACTOR_MAX_ENUM)
-        return refuse(error,@"dual-source blending");
-    p->color=format(a.pixelFormat);p->depth=format(d.depthAttachmentPixelFormat);
+    VkPipelineColorBlendAttachmentState blends[8]={0};
+    if(!colorStates(p,d,blends))return refuse(error,@"unsupported color attachment or blend state");
+    p->depth=format(d.depthAttachmentPixelFormat?:d.stencilAttachmentPixelFormat);
     VkDynamicState dyn[]={VK_DYNAMIC_STATE_VIEWPORT,VK_DYNAMIC_STATE_SCISSOR,VK_DYNAMIC_STATE_CULL_MODE,VK_DYNAMIC_STATE_FRONT_FACE,
+       VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE,VK_DYNAMIC_STATE_STENCIL_OP,VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+       VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
        VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
        VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY,VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE,VK_DYNAMIC_STATE_BLEND_CONSTANTS};
     VkGraphicsPipelineCreateInfo ci={.sType=VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,.layout=p->layout,
-      .pNext=&(VkPipelineRenderingCreateInfo){.sType=VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,.colorAttachmentCount=1,
-        .pColorAttachmentFormats=&p->color,.depthAttachmentFormat=p->depth},
+      .pNext=&(VkPipelineRenderingCreateInfo){.sType=VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,.colorAttachmentCount=p->colorCount,
+        .pColorAttachmentFormats=p->colors,.depthAttachmentFormat=format(d.depthAttachmentPixelFormat),
+        .stencilAttachmentFormat=format(d.stencilAttachmentPixelFormat)},
       .stageCount=2,.pStages=(VkPipelineShaderStageCreateInfo[]){
         {.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,.stage=VK_SHADER_STAGE_VERTEX_BIT,.module=p->vs,.pName=o->vertex.entry},
         {.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,.stage=VK_SHADER_STAGE_FRAGMENT_BIT,.module=p->fs,.pName=o->fragment.entry}},
@@ -494,10 +757,14 @@ static TVRenderState *renderState(MTLRenderPipelineDescriptor *d,NSError **error
       .pMultisampleState=&(VkPipelineMultisampleStateCreateInfo){.sType=VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,.rasterizationSamples=1},
       .pDepthStencilState=&(VkPipelineDepthStencilStateCreateInfo){.sType=VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO},
       .pColorBlendState=&(VkPipelineColorBlendStateCreateInfo){.sType=VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        .attachmentCount=1,.pAttachments=&blend},
+        .attachmentCount=p->colorCount,.pAttachments=blends},
       .pDynamicState=&(VkPipelineDynamicStateCreateInfo){.sType=VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
         .dynamicStateCount=sizeof(dyn)/sizeof(*dyn),.pDynamicStates=dyn}};
-    if(vkCreateGraphicsPipelines(gpu,NULL,1,&ci,NULL,&p->pipeline))return refuse(error,@"vkCreateGraphicsPipelines");
+    Digest key={0};
+    int dir=pipelineKey(&key,v,f,&r,p->depth,formats,blends);
+    if(!compilePair(dir,key,ci,p))return refuse(error,@"graphics or wireframe pipeline");
+    double done=CACurrentMediaTime();
+    if(done-begun>0.2)NSLog(@"TVKMetal slow pipeline: translate %.0f ms, compile %.0f ms",(translated-begun)*1e3,(done-translated)*1e3);
     return p;
 }
 
@@ -517,8 +784,6 @@ typedef struct {
 #define VALIDATE(ok) do{if(ended||cmd->committed||cmd->failure||!(ok)){[cmd fail:@#ok];return;}}while(0)
 @implementation TVEncoder
 - (void)unsupported:(NSString *)why{[cmd fail:why];}
-- (void)pushDebugGroup:(NSString *)s{}
-- (void)popDebugGroup{}
 - (void)insertDebugSignpost:(NSString *)s{}
 - (void)endEncoding{
     if(ended||cmd->committed){[cmd fail:@"encoder ended twice"];return;}
@@ -534,17 +799,17 @@ typedef struct {
 - (void)set##prefix##BufferOffset:(NSUInteger)o atIndex:(NSUInteger)i{ \
     VALIDATE(i<31&&slot.buf[i]&&o<slot.buf[i]->size);slot.offset[i]=o;} \
 - (void)set##prefix##Bytes:(const void *)data length:(NSUInteger)n atIndex:(NSUInteger)i{ \
-    VALIDATE(data&&n&&n<=4096);TVBuffer *b=buffer(n,data);VALIDATE(b);[self set##prefix##Buffer:b offset:0 atIndex:i];} \
+    VALIDATE(data&&n&&n<=4096);TVBuffer *b=buffer(n,data);VALIDATE(b);[cmd->inlineData addObject:b];[self set##prefix##Buffer:b offset:0 atIndex:i];} \
 - (void)set##prefix##Texture:(id<MTLTexture>)t atIndex:(NSUInteger)i{ \
     VALIDATE(i<31&&(!t||[(id)t isKindOfClass:[TVTexture class]]));if(t)[cmd->keep addObject:t];slot.tex[i]=(TVTexture *)t;} \
 - (void)set##prefix##SamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i{ \
     VALIDATE(i<31&&(!s||[(id)s isKindOfClass:[TVSampler class]]));if(s)[cmd->keep addObject:s];slot.samp[i]=(TVSampler *)s;} \
 - (void)set##prefix##Buffers:(const id<MTLBuffer> [])b offsets:(const NSUInteger [])o withRange:(NSRange)r{ \
-    VALIDATE(RANGE(r));for(NSUInteger k=0;k<r.length;k++)[self set##prefix##Buffer:b[k] offset:o[k] atIndex:r.location+k];} \
+    VALIDATE(RANGE(r)&&(!r.length||(b&&o)));for(NSUInteger k=0;k<r.length;k++)[self set##prefix##Buffer:b[k] offset:o[k] atIndex:r.location+k];} \
 - (void)set##prefix##Textures:(const id<MTLTexture> [])t withRange:(NSRange)r{ \
-    VALIDATE(RANGE(r));for(NSUInteger k=0;k<r.length;k++)[self set##prefix##Texture:t[k] atIndex:r.location+k];} \
+    VALIDATE(RANGE(r)&&(!r.length||(t)));for(NSUInteger k=0;k<r.length;k++)[self set##prefix##Texture:t[k] atIndex:r.location+k];} \
 - (void)set##prefix##SamplerStates:(const id<MTLSamplerState> [])s withRange:(NSRange)r{ \
-    VALIDATE(RANGE(r));for(NSUInteger k=0;k<r.length;k++)[self set##prefix##SamplerState:s[k] atIndex:r.location+k];}
+    VALIDATE(RANGE(r)&&(!r.length||(s)));for(NSUInteger k=0;k<r.length;k++)[self set##prefix##SamplerState:s[k] atIndex:r.location+k];}
 
 static BOOL newPool(TVCommand *c){
     VkDescriptorPoolSize sizes[]={{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,128},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,128},
@@ -556,7 +821,21 @@ static BOOL newPool(TVCommand *c){
     return !vkCreateDescriptorPool(gpu,&(VkDescriptorPoolCreateInfo){.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets=128,.poolSizeCount=4,.pPoolSizes=sizes},NULL,&c->descriptors);
 }
-static BOOL bindResources(TVEncoder *e){
+// 64 zero bytes and a fence word after them, for reads a shader finds out of range.
+// `none` stands for a buffer slot nobody filled: a separate block, so a stray
+// store there cannot spoil the zeros.
+static TVBuffer *zeros,*none;
+static BOOL blanks(void){
+    static dispatch_once_t once;
+    dispatch_once(&once,^{
+        zeros=buffer(4096,NULL);none=buffer(4096,NULL);
+        if(zeros)memset(zeros->map,0,4096);
+        if(none)memset(none->map,0,4096);
+    });
+    return zeros&&none&&zeros->addr&&none->addr;
+}
+#define LACKS(...) do{[c fail:[NSString stringWithFormat:__VA_ARGS__]];return NO;}while(0)
+static BOOL bindResources(TVEncoder *e,VkImage *targets,TVTexture *depthTarget){
     const VkPipelineBindPoint point=VK_PIPELINE_BIND_POINT_GRAPHICS;
     TVCommand *c=e->cmd;
     TVPipeline *p=e->ps;
@@ -573,51 +852,97 @@ static BOOL bindResources(TVEncoder *e){
         }
     }
     uint8_t bytes[128]={0};
+    // Each stage may have a table for what does not fit the push block. It is written
+    // once per draw and never reused inside a command buffer, as the chip reads it later.
+    char *tables[2]={0};uint64_t tableAddress[2]={0};uint32_t tableSize[2]={0};
+    for(size_t k=0;k<o->npush;k++){
+        TVKPush a=o->push[k];
+        if(a.kind!=TVK_TABLE)continue;
+        unsigned f=a.stages==VK_SHADER_STAGE_FRAGMENT_BIT;
+        NSUInteger need=(a.minimum+15)&~15u;
+        if(!c->table||c->tableUsed+need>c->table->size){
+            c->table=buffer(need>65536?need:65536,NULL);c->tableUsed=0;
+            if(!c->table||!c->table->addr)LACKS(@"no room for a shader table of %u bytes",a.minimum);
+            [(c->inlineData?:c->keep) addObject:c->table];
+        }
+        tables[f]=(char *)c->table->map+c->tableUsed;tableAddress[f]=c->table->addr+c->tableUsed;
+        tableSize[f]=need;c->tableUsed+=need;
+        memset(tables[f],0,need);
+    }
     VkDescriptorImageInfo images[15]={0},samplers[16]={0};
-    unsigned ni=0,ns=0;
+    unsigned images_n[2]={0},samplers_n[2]={0};
     for(size_t k=0;k<o->npush;k++){
         TVKPush a=o->push[k];
         Slots *s=a.stages==VK_SHADER_STAGE_FRAGMENT_BIT?&e->fragment:&e->vertex;
         uint32_t i=a.index;
-        if(i>=31||a.offset>=128||a.size>128-a.offset)return NO;
+        unsigned f=a.stages==VK_SHADER_STAGE_FRAGMENT_BIT;
+        BOOL far=(a.offset&TVK_IN_TABLE)!=0;
+        uint32_t at=a.offset&~TVK_IN_TABLE,room=far?tableSize[f]:128;
+        if(i>=31||at>=room||a.size>room-at)LACKS(@"shader field %u at %u",a.kind,at);
         TVBuffer *b=s->buf[i];TVTexture *t=s->tex[i];TVSampler *sm=s->samp[i];
         uint64_t value=0;
         switch(a.kind){
         case TVK_ZERO:case TVK_LEVEL_BASE:continue;
         case TVK_ADDRESS:
-            if(!b||!b->addr||(a.alignment&&(b->addr+s->offset[i])%a.alignment)||a.minimum>b->size-s->offset[i])return NO;
+            if(!b){
+                if(!blanks()||a.minimum>4096)LACKS(@"no buffer in slot %u, shader reads %u bytes",i,a.minimum);
+                value=none->addr-UINT64_C(0x80000000);break;
+            }
+            if(!b->addr||(a.alignment&&(b->addr+s->offset[i])%a.alignment)||a.minimum>b->size-s->offset[i])
+                LACKS(@"buffer slot %u: size %lu offset %lu, shader needs %u bytes aligned to %u",i,(unsigned long)b->size,
+                    (unsigned long)s->offset[i],a.minimum,a.alignment);
             // metal2vulkan adds its guest-address bias during physical loads.
             value=b->addr+s->offset[i]-UINT64_C(0x80000000);break;
-        case TVK_BOUNDS:if(!b)return NO;value=s->offset[i]|((uint64_t)b->size<<32);break;
-        case TVK_OFFSET:if(!b)return NO;value=s->offset[i]%256;break;
-        case TVK_LEVELS:if(!t)return NO;value=1;break;
-        case TVK_SIZE:if(!t)return NO;value=t->w|(t->h<<16);break;
-        case TVK_TEXTURE:
-            if(!t||ni>=15)return NO;
-            images[ni]=(VkDescriptorImageInfo){NULL,t->view,VK_IMAGE_LAYOUT_GENERAL};
+        case TVK_BUILTIN_SAMPLER:
+            value=samplerSlot(samplers_n[f]++,f);
+            if(i>=p->ninner||value>=16||samplers[value].sampler)LACKS(@"built-in sampler %u",i);
+            samplers[value].sampler=p->inner[i];break;
+        case TVK_TABLE:value=tableAddress[f];break;
+        case TVK_CONSTANTS:
+            if(!p->constants[f])LACKS(@"no constant data");
+            value=p->constants[f]->addr;break;
+        case TVK_ZEROS:if(!blanks())LACKS(@"no zero block");value=zeros->addr;break;
+        case TVK_BOUNDS:if(!b)break;value=s->offset[i]|((uint64_t)b->size<<32);break;
+        case TVK_OFFSET:if(!b)LACKS(@"no buffer in slot %u",i);value=s->offset[i]%256;break;
+        case TVK_LEVELS:value=t?t->levels:0;break;
+        case TVK_SIZE:value=t?t->w|(t->h<<16):0;break;
+        case TVK_TEXTURE:{
+            unsigned slot=imageSlot(images_n[f]++,f);
+            if(!t)LACKS(@"no texture in slot %u of stage %u",i,a.stages);
+            if(slot>=15||images[slot].imageView||!trackSurface(c,t,NO))LACKS(@"texture slot %u",i);
+            // Color targets may be read back mid-pass: the caller orders that with memoryBarrier.
+            if(depthTarget&&t->image==depthTarget->image){
+                [c fail:@"cannot sample the active depth attachment or its view"];return NO;
+            }
+            images[slot]=(VkDescriptorImageInfo){NULL,t->view,VK_IMAGE_LAYOUT_GENERAL};
             // Identity swizzle codes R/G/B=4, A=6 in the translated resource ID.
-            value=((uint64_t)((t->pixel<<16)|0xd24)<<32)|ni++;
-            break;
-        case TVK_SAMPLER:
-            if(!sm||ns>=16)return NO;
-            // Prefer nonzero IDs even for an all-zero nearest sampler.
-            samplers[(ns+1)%16].sampler=sm->sampler;
-            value=((uint64_t)sm->flags<<32)|((++ns)%16);break;
+            value=((uint64_t)((t->pixel<<16)|0xd24)<<32)|slot;
+            break;}
+        case TVK_SAMPLER:{
+            if(!sm)LACKS(@"no sampler in slot %u of stage %u",i,a.stages);
+            unsigned slot=samplerSlot(samplers_n[f]++,f);
+            if(slot>=16||samplers[slot].sampler)LACKS(@"sampler heap full");
+            samplers[slot].sampler=sm->sampler;
+            value=((uint64_t)sm->flags<<32)|slot;break;
+        }
         default:return NO;
         }
         if(a.size>8)return NO;
-        memcpy(bytes+a.offset,&value,a.size);
+        memcpy((far?tables[f]:(char *)bytes)+at,&value,a.size);
     }
     // No partially-bound descriptor arrays on Tesla.
-    for(unsigned i=ni;i<15;i++)images[i]=images[0];
-    for(unsigned i=0;i<16;i++)if(!samplers[i].sampler)samplers[i]=samplers[1];
+    VkDescriptorImageInfo someImage={0},someSampler={0};
+    for(unsigned i=0;i<15;i++)if(images[i].imageView)someImage=images[i];
+    for(unsigned i=0;i<16;i++)if(samplers[i].sampler)someSampler=samplers[i];
+    for(unsigned i=0;i<15;i++)if(!images[i].imageView)images[i]=someImage;
+    for(unsigned i=0;i<16;i++)if(!samplers[i].sampler)samplers[i]=someSampler;
     for(size_t k=0;k<o->nbinding;k++){
         TVKBinding a=o->bindings[k];
         VkWriteDescriptorSet w={.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,.dstSet=sets[a.set],
             .dstBinding=a.binding,.descriptorCount=a.count,.descriptorType=a.type};
         VkDescriptorBufferInfo info;
-        if(a.type==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE&&ni&&a.count==15)w.pImageInfo=images;
-        else if(a.type==VK_DESCRIPTOR_TYPE_SAMPLER&&ns&&a.count==16)w.pImageInfo=samplers;
+        if(a.type==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE&&someImage.imageView&&a.count==15)w.pImageInfo=images;
+        else if(a.type==VK_DESCRIPTOR_TYPE_SAMPLER&&someSampler.sampler&&a.count==16)w.pImageInfo=samplers;
         else if((a.type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER||a.type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)&&a.count==1&&a.buffer<31){
             Slots *s=a.stages==VK_SHADER_STAGE_FRAGMENT_BIT?&e->fragment:&e->vertex;
             TVBuffer *b=s->buf[a.buffer];
@@ -637,36 +962,69 @@ static BOOL bindResources(TVEncoder *e){
     return YES;
 }
 @interface TVRender:TVEncoder<MTLRenderCommandEncoder>{
-@public TVTexture *target,*z;
+@public TVTexture *target,*z; VkImage targets[8]; VkFormat formats[8]; uint32_t alphaMask;
+    unsigned unresolved; BOOL lines;
 }
 @end
 @implementation TVRender
+// Render passes begin behind the same full barrier as transfers.
+- (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)s{
+    VALIDATE([(id)f isKindOfClass:[TVFence class]]&&s&&!(s&~(MTLRenderStageVertex|MTLRenderStageFragment)));
+}
+- (void)waitForFence:(id<MTLFence>)f beforeStages:(MTLRenderStages)s{
+    [self updateFence:f afterStages:s];
+}
+// Our driver waits for all earlier drawing at any barrier, also inside a pass.
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b{
+    VALIDATE(scope&&!(scope&~(MTLBarrierScopeBuffers|MTLBarrierScopeTextures|MTLBarrierScopeRenderTargets))&&a&&b);
+    barrier(cmd->cb);
+}
+- (void)memoryBarrierWithResources:(const id<MTLResource> *)r count:(NSUInteger)n afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b{
+    VALIDATE(r&&n&&a&&b);
+    barrier(cmd->cb);
+}
 SLOTS(Vertex,vertex)
 SLOTS(Fragment,fragment)
 - (void)endEncoding{
+    if(unresolved)[cmd fail:@"missing deferred store action"];
     if(!ended&&!cmd->committed)vkCmdEndRendering(cmd->cb);
     [super endEncoding];
 }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)p{
     VALIDATE([(id)p isKindOfClass:[TVRenderState class]]);
     ps=(TVPipeline *)p;
-    VALIDATE(ps->color==format(target->pixel)&&ps->depth==(z?format(z->pixel):VK_FORMAT_UNDEFINED));
-    [cmd->keep addObject:p];vkCmdBindPipeline(cmd->cb,VK_PIPELINE_BIND_POINT_GRAPHICS,ps->pipeline);
+    VALIDATE(ps->alphaMask==alphaMask&&!memcmp(ps->colors,formats,sizeof(formats))&&ps->depth==(z?format(z->pixel):VK_FORMAT_UNDEFINED));
+    [cmd->keep addObject:p];vkCmdBindPipeline(cmd->cb,VK_PIPELINE_BIND_POINT_GRAPHICS,lines?ps->wire:ps->pipeline);
 }
-- (void)setDepthStencilState:(id<MTLDepthStencilState>)state{
-    TVDepth *d=(TVDepth *)state;
-    VALIDATE(!d||(z&&[d isKindOfClass:[TVDepth class]]));
-    vkCmdSetDepthTestEnable(cmd->cb,d!=nil);
-    vkCmdSetDepthWriteEnable(cmd->cb,d&&d->write);
-    vkCmdSetDepthCompareOp(cmd->cb,d?d->compare:VK_COMPARE_OP_ALWAYS);
+- (void)setTriangleFillMode:(MTLTriangleFillMode)m{
+    VALIDATE(m<=MTLTriangleFillModeLines);
+    lines=m==MTLTriangleFillModeLines;
+    if(ps)vkCmdBindPipeline(cmd->cb,VK_PIPELINE_BIND_POINT_GRAPHICS,lines?ps->wire:ps->pipeline);
 }
+- (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i{
+    VALIDATE(i<8&&(unresolved&(1u<<i))&&a<=MTLStoreActionStore);
+    unresolved&=~(1u<<i);
+}
+- (void)setDepthStoreAction:(MTLStoreAction)a{
+    VALIDATE((unresolved&256)&&a<=MTLStoreActionStore);
+    unresolved&=~256u;
+}
+#include "Stencil.inc"
 - (void)setViewport:(MTLViewport)v{
-    VALIDATE(v.width>0&&v.height>0&&v.width<=8192&&v.height<=8192&&v.znear>=0&&v.znear<=1&&v.zfar>=0&&v.zfar<=1);
+    VALIDATE(tvViewport(v.originX,v.originY,v.width,v.height,v.znear,v.zfar,
+        limits.viewportBoundsRange[0],limits.viewportBoundsRange[1],
+        limits.maxViewportDimensions[0],limits.maxViewportDimensions[1]));
     vkCmdSetViewport(cmd->cb,0,1,&(VkViewport){v.originX,v.originY+v.height,v.width,-v.height,v.znear,v.zfar});
 }
 - (void)setScissorRect:(MTLScissorRect)s{
     VALIDATE(s.x<=target->w&&s.y<=target->h&&s.width<=target->w-s.x&&s.height<=target->h-s.y);
     vkCmdSetScissor(cmd->cb,0,1,&(VkRect2D){{s.x,s.y},{s.width,s.height}});
+}
+- (void)setViewports:(const MTLViewport *)v count:(NSUInteger)n{
+    VALIDATE(n==1&&v);[self setViewport:v[0]];
+}
+- (void)setScissorRects:(const MTLScissorRect *)s count:(NSUInteger)n{
+    VALIDATE(n==1&&s);[self setScissorRect:s[0]];
 }
 - (void)setCullMode:(MTLCullMode)m{VALIDATE(m<=MTLCullModeBack);vkCmdSetCullMode(cmd->cb,(VkCullModeFlags)m);}
 - (void)setFrontFacingWinding:(MTLWinding)w{
@@ -690,7 +1048,7 @@ SLOTS(Fragment,fragment)
         VALIDATE(b&&at<b->size);
         vkCmdBindVertexBuffers(cmd->cb,a.binding,1,&b->buf,&at);
     }
-    VALIDATE(bindResources(self));
+    VALIDATE(bindResources(self,targets,z));
     if(ib){
         NSUInteger stride=it==MTLIndexTypeUInt16?2:4;
         VALIDATE([ib isKindOfClass:[TVBuffer class]]&&it<=MTLIndexTypeUInt32&&off%stride==0&&off<ib->size&&n<=(ib->size-off)/stride);
@@ -718,8 +1076,32 @@ SLOTS(Fragment,fragment)
 @interface TVBlit:TVEncoder<MTLBlitCommandEncoder>
 @end
 @implementation TVBlit
-- (void)synchronizeResource:(id<MTLResource>)r{}
-- (void)synchronizeTexture:(id<MTLTexture>)t slice:(NSUInteger)s level:(NSUInteger)l{}
+// Every transfer already has an all-commands barrier on this single channel.
+- (void)updateFence:(id<MTLFence>)f{VALIDATE([(id)f isKindOfClass:[TVFence class]]);}
+- (void)waitForFence:(id<MTLFence>)f{VALIDATE([(id)f isKindOfClass:[TVFence class]]);}
+// Shared buffers are coherent. The command's host barrier and completion
+// readback cover CPU access, including textures staged via IOSurface.
+- (void)synchronizeResource:(id<MTLResource>)r{
+    VALIDATE([(id)r isKindOfClass:[TVResource class]]);
+}
+- (void)synchronizeTexture:(id<MTLTexture>)t slice:(NSUInteger)s level:(NSUInteger)l{
+    VALIDATE([(id)t isKindOfClass:[TVTexture class]]&&s<((TVTexture *)t)->slices&&l<t.mipmapLevelCount);
+}
+- (void)generateMipmapsForTexture:(id<MTLTexture>)t{
+    TVTexture *a=(TVTexture *)t;
+    VALIDATE([a isKindOfClass:[TVTexture class]]);
+    if(a->levels==1)return;
+    VALIDATE(a->aspect==VK_IMAGE_ASPECT_COLOR_BIT&&!a->backing);
+    [cmd->keep addObject:a];
+    for(unsigned l=1;l<a->levels;l++){
+        barrier(cmd->cb);
+        VkImageBlit b={.srcSubresource=plane(a,l-1,0),.dstSubresource=plane(a,l,0),
+            .srcOffsets={{0,0,0},{mipExtent(a->w,l-1),mipExtent(a->h,l-1),1}},
+            .dstOffsets={{0,0,0},{mipExtent(a->w,l),mipExtent(a->h,l),1}}};
+        b.srcSubresource.layerCount=b.dstSubresource.layerCount=a->slices;
+        vkCmdBlitImage(cmd->cb,a->image,VK_IMAGE_LAYOUT_GENERAL,a->image,VK_IMAGE_LAYOUT_GENERAL,1,&b,VK_FILTER_LINEAR);
+    }
+}
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)o toBuffer:(id<MTLBuffer>)dst destinationOffset:(NSUInteger)d size:(NSUInteger)n{
     TVBuffer *a=(TVBuffer *)src,*b=(TVBuffer *)dst;
     VALIDATE([a isKindOfClass:[TVBuffer class]]&&[b isKindOfClass:[TVBuffer class]]&&n&&o<a->size&&d<b->size&&
@@ -738,23 +1120,54 @@ SLOTS(Fragment,fragment)
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)o
      sourceSize:(MTLSize)n toTexture:(id<MTLTexture>)dst destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)d{
     TVTexture *a=(TVTexture *)src,*b=(TVTexture *)dst;
-    VALIDATE(!ss&&!sl&&!ds&&!dl&&a!=b&&region(a,o,n)&&region(b,d,n)&&a->pixel==b->pixel);
+    VALIDATE(region(a,o,n,sl,ss)&&region(b,d,n,dl,ds)&&a->pixel==b->pixel&&
+             a->image!=b->image&&trackSurface(cmd,a,NO)&&trackSurface(cmd,b,YES));
     [cmd->keep addObject:a];[cmd->keep addObject:b];barrier(cmd->cb);
     vkCmdCopyImage(cmd->cb,a->image,VK_IMAGE_LAYOUT_GENERAL,b->image,VK_IMAGE_LAYOUT_GENERAL,1,&(VkImageCopy){
-        .srcSubresource={a->aspect,0,0,1},.dstSubresource={b->aspect,0,0,1},
+        .srcSubresource=plane(a,sl,ss),.dstSubresource=plane(b,dl,ds),
         .srcOffset={o.x,o.y,0},.dstOffset={d.x,d.y,0},.extent={n.width,n.height,1}});
 }
+- (void)copyFromTexture:(id<MTLTexture>)a sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl
+        toTexture:(id<MTLTexture>)b destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
+        sliceCount:(NSUInteger)slices levelCount:(NSUInteger)levels{
+    TVTexture *src=(TVTexture *)a,*dst=(TVTexture *)b;
+    VALIDATE([src isKindOfClass:[TVTexture class]]&&[dst isKindOfClass:[TVTexture class]]&&
+        span(ss,slices,src->slices)&&span(ds,slices,dst->slices)&&
+        span(sl,levels,src->levels)&&span(dl,levels,dst->levels));
+    for(unsigned l=0;l<levels;l++)for(unsigned i=0;i<slices;i++){
+        MTLSize n=MTLSizeMake(mipExtent(src->w,sl+l),mipExtent(src->h,sl+l),1);
+        [self copyFromTexture:a sourceSlice:ss+i sourceLevel:sl+l sourceOrigin:(MTLOrigin){0}
+            sourceSize:n toTexture:b destinationSlice:ds+i destinationLevel:dl+l destinationOrigin:(MTLOrigin){0}];
+        if(cmd->failure)return;
+    }
+}
 - (void)copyFromTexture:(id<MTLTexture>)a toTexture:(id<MTLTexture>)b{
-    [self copyFromTexture:a sourceSlice:0 sourceLevel:0 sourceOrigin:(MTLOrigin){0} sourceSize:(MTLSize){a.width,a.height,1}
-        toTexture:b destinationSlice:0 destinationLevel:0 destinationOrigin:(MTLOrigin){0}];
+    VALIDATE([(id)a isKindOfClass:[TVTexture class]]);
+    [self copyFromTexture:a sourceSlice:0 sourceLevel:0 toTexture:b destinationSlice:0 destinationLevel:0
+        sliceCount:((TVTexture *)a)->slices levelCount:a.mipmapLevelCount];
+
 }
 - (void)copyFromBuffer:(id<MTLBuffer>)b sourceOffset:(NSUInteger)off sourceBytesPerRow:(NSUInteger)row sourceBytesPerImage:(NSUInteger)pitch
      sourceSize:(MTLSize)n toTexture:(id<MTLTexture>)t destinationSlice:(NSUInteger)s destinationLevel:(NSUInteger)l destinationOrigin:(MTLOrigin)o{
-    VALIDATE(!l&&!s&&transfer(cmd,(TVTexture *)t,o,n,(TVBuffer *)b,off,row,YES));
+    VALIDATE(transferAt(cmd,(TVTexture *)t,o,n,(TVBuffer *)b,off,row,YES,l,s));
 }
 - (void)copyFromTexture:(id<MTLTexture>)t sourceSlice:(NSUInteger)s sourceLevel:(NSUInteger)l sourceOrigin:(MTLOrigin)o sourceSize:(MTLSize)n
      toBuffer:(id<MTLBuffer>)b destinationOffset:(NSUInteger)off destinationBytesPerRow:(NSUInteger)row destinationBytesPerImage:(NSUInteger)pitch{
-    VALIDATE(!l&&!s&&transfer(cmd,(TVTexture *)t,o,n,(TVBuffer *)b,off,row,NO));
+    VALIDATE(transferAt(cmd,(TVTexture *)t,o,n,(TVBuffer *)b,off,row,NO,l,s));
+}
+- (void)copyFromBuffer:(id<MTLBuffer>)b sourceOffset:(NSUInteger)off sourceBytesPerRow:(NSUInteger)row
+        sourceBytesPerImage:(NSUInteger)pitch sourceSize:(MTLSize)n toTexture:(id<MTLTexture>)t
+        destinationSlice:(NSUInteger)s destinationLevel:(NSUInteger)l destinationOrigin:(MTLOrigin)o options:(MTLBlitOption)opts{
+    VALIDATE(opts==MTLBlitOptionNone);
+    [self copyFromBuffer:b sourceOffset:off sourceBytesPerRow:row sourceBytesPerImage:pitch sourceSize:n
+        toTexture:t destinationSlice:s destinationLevel:l destinationOrigin:o];
+}
+- (void)copyFromTexture:(id<MTLTexture>)t sourceSlice:(NSUInteger)s sourceLevel:(NSUInteger)l sourceOrigin:(MTLOrigin)o
+        sourceSize:(MTLSize)n toBuffer:(id<MTLBuffer>)b destinationOffset:(NSUInteger)off destinationBytesPerRow:(NSUInteger)row
+        destinationBytesPerImage:(NSUInteger)pitch options:(MTLBlitOption)opts{
+    VALIDATE(opts==MTLBlitOptionNone);
+    [self copyFromTexture:t sourceSlice:s sourceLevel:l sourceOrigin:o sourceSize:n toBuffer:b destinationOffset:off
+        destinationBytesPerRow:row destinationBytesPerImage:pitch];
 }
 @end
 
@@ -781,7 +1194,7 @@ SLOTS(Fragment,fragment)
 - (void)dealloc{if(presenter)tvk_layer_close(presenter);}
 - (id<CAMetalDrawable>)nextDrawable{
     CGSize s=self.drawableSize;
-    if(self.device!=device||self.pixelFormat!=MTLPixelFormatBGRA8Unorm||!(s.width>=1&&s.height>=1&&s.width<=8192&&s.height<=8192))
+    if((self.device!=device&&self.device!=face)||self.pixelFormat!=MTLPixelFormatBGRA8Unorm||!(s.width>=1&&s.height>=1&&s.width<=8192&&s.height<=8192))
         return refuse(NULL,@"expected a nonempty BGRA8 drawable");
     MTLTextureDescriptor *d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:self.pixelFormat width:s.width height:s.height mipmapped:NO];
     d.storageMode=MTLStorageModeShared;d.usage=MTLTextureUsageRenderTarget;
@@ -811,7 +1224,7 @@ SLOTS(Fragment,fragment)
 }
 @end
 CALayer<TVKDrawableLayer> *TVKMetalCreateLayer(id<MTLDevice> d){
-    if(!d||d!=device)return refuse(NULL,@"foreign device");
+    if(!d||(d!=device&&d!=face))return refuse(NULL,@"foreign device");
     TVLayer *l=[TVLayer layer];l.device=d;l.pixelFormat=MTLPixelFormatBGRA8Unorm;return l;
 }
 @implementation TVDrawable
@@ -837,7 +1250,7 @@ CALayer<TVKDrawableLayer> *TVKMetalCreateLayer(id<MTLDevice> d){
     size_t w=image->w,h=image->h;
     double start=CACurrentMediaTime();
     NSMutableData *data=[NSMutableData dataWithLength:w*h*4];
-    if(!pixels(image,data.mutableBytes,w*4,MTLRegionMake2D(0,0,w,h),0,NO))return NO;
+    if(!pixels(image,data.mutableBytes,w*4,MTLRegionMake2D(0,0,w,h),0,0,NO))return NO;
     double copied=CACurrentMediaTime();
     CGDataProviderRef provider=CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
     CGColorSpaceRef rgb=CGColorSpaceCreateDeviceRGB();
@@ -916,41 +1329,51 @@ CALayer<TVKDrawableLayer> *TVKMetalCreateLayer(id<MTLDevice> d){
 }
 @end
 
-static BOOL attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAttachmentInfo *r){
+static TVTexture *attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAttachmentInfo *r){
     TVTexture *t=(TVTexture *)a.texture;
-    if(![t isKindOfClass:[TVTexture class]]||a.level||a.slice||a.depthPlane||a.resolveTexture||
-        a.loadAction>MTLLoadActionClear||a.storeAction>MTLStoreActionStore)return NO;
+    if(![t isKindOfClass:[TVTexture class]]||a.depthPlane||a.resolveTexture||
+        a.loadAction>MTLLoadActionClear||(a.storeAction>MTLStoreActionStore&&a.storeAction!=MTLStoreActionUnknown))return nil;
+    t=subview(t,t->pixel,MTLTextureType2D,NSMakeRange(a.level,1),NSMakeRange(a.slice,1),YES);
+    if(!t)return nil;
     *r=(VkRenderingAttachmentInfo){.sType=VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,.imageView=t->view,
         .imageLayout=VK_IMAGE_LAYOUT_GENERAL,.loadOp=a.loadAction==MTLLoadActionClear?VK_ATTACHMENT_LOAD_OP_CLEAR:
         (a.loadAction==MTLLoadActionLoad?VK_ATTACHMENT_LOAD_OP_LOAD:VK_ATTACHMENT_LOAD_OP_DONT_CARE),
-        .storeOp=a.storeAction==MTLStoreActionStore?VK_ATTACHMENT_STORE_OP_STORE:VK_ATTACHMENT_STORE_OP_DONT_CARE};
-    return YES;
+        .storeOp=a.storeAction!=MTLStoreActionDontCare?VK_ATTACHMENT_STORE_OP_STORE:VK_ATTACHMENT_STORE_OP_DONT_CARE};
+    return t;
 }
+#include "Pass.inc"
 @implementation TVCommand
 - (instancetype)init{return [self initWithUsage:VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT];}
 - (instancetype)initWithUsage:(VkCommandBufferUsageFlags)usage{
     self=[super init];if(!self)return nil;
     keep=[NSMutableArray array];handlers=[NSMutableArray array];scheduled=[NSMutableArray array];presents=[NSMutableArray array];
-    if(vkCreateCommandPool(gpu,&(VkCommandPoolCreateInfo){.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO},NULL,&pool)||
-       vkAllocateCommandBuffers(gpu,&(VkCommandBufferAllocateInfo){.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-          .commandPool=pool,.commandBufferCount=1},&cb)||
-       vkBeginCommandBuffer(cb,&(VkCommandBufferBeginInfo){.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-          .flags=usage}))return refuse(NULL,@"Vulkan command allocation");
+    if(tvResult(VK_SUCCESS))return refuse(NULL,@"Vulkan device lost");
+    if(tvResult(vkCreateCommandPool(gpu,&(VkCommandPoolCreateInfo){.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO},NULL,&pool))||
+       tvResult(vkAllocateCommandBuffers(gpu,&(VkCommandBufferAllocateInfo){.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+          .commandPool=pool,.commandBufferCount=1},&cb))||
+       tvResult(vkBeginCommandBuffer(cb,&(VkCommandBufferBeginInfo){.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+          .flags=usage})))return refuse(NULL,tvResult(VK_SUCCESS)?@"Vulkan device lost":@"Vulkan command allocation");
     return self;
 }
-- (void)dealloc{
+- (void)releasePools{
     if(pool)vkDestroyCommandPool(gpu,pool,NULL);
     if(descriptors)vkDestroyDescriptorPool(gpu,descriptors,NULL);
     for(unsigned i=0;i<nfull;i++)vkDestroyDescriptorPool(gpu,full[i],NULL);
+    pool=NULL;cb=NULL;descriptors=NULL;nfull=0;
 }
-- (void)fail:(NSString *)why{if(!failure)failure=problem(why);}
+- (void)dealloc{[self releasePools];}
+- (void)releaseRecording{
+    [self releasePools];
+    [keep removeAllObjects];[surfaces removeAllObjects];[writes removeAllObjects];
+    [scheduled removeAllObjects];[handlers removeAllObjects];[presents removeAllObjects];
+    table=nil;inlineData=nil;parts=nil;scheduled=nil;handlers=nil;presents=nil;keep=nil;surfaces=nil;writes=nil;
+}
+- (void)fail:(NSString *)why{@synchronized(self){if(!failure)failure=problem(why);}}
 - (void)unsupported:(NSString *)why{[self fail:why];}
-- (NSError *)error{return failure;}
-- (MTLCommandBufferStatus)status{return state;}
+- (NSError *)error{@synchronized(self){return failure;}}
+- (MTLCommandBufferStatus)status{@synchronized(self){return state;}}
 - (id<MTLCommandQueue>)commandQueue{return owner;}
-- (BOOL)retainedReferences{return YES;}
-- (void)pushDebugGroup:(NSString *)s{}
-- (void)popDebugGroup{}
+- (BOOL)retainedReferences{return !borrowed;}
 - (BOOL)beginEncoder{
     if(encodingNow||committed||failure){[self fail:@"invalid encoder state"];return NO;}
     encodingNow=YES;return YES;
@@ -963,23 +1386,10 @@ static BOOL attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAttachmen
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d{
     if(![self beginEncoder])return nil;
     TVRender *e=[TVRender new];e->cmd=self;
-    MTLRenderPassColorAttachmentDescriptor *a=d.colorAttachments[0];
-    e->target=(TVTexture *)a.texture;e->z=(TVTexture *)d.depthAttachment.texture;
-    VkRenderingAttachmentInfo color,depth;
-    for(int i=1;i<8;i++)if(d.colorAttachments[i].texture){[self fail:@"multiple targets"];return nil;}
-    if(!attachment(a,&color)||e->target->aspect!=VK_IMAGE_ASPECT_COLOR_BIT||d.stencilAttachment.texture||
-        (e->z&&(!attachment(d.depthAttachment,&depth)||e->z->aspect!=VK_IMAGE_ASPECT_DEPTH_BIT||
-         e->z->w!=e->target->w||e->z->h!=e->target->h))){[self fail:@"invalid render attachments"];return nil;}
-    [keep addObject:e->target];
-    if(e->z){[keep addObject:e->z];depth.clearValue.depthStencil.depth=d.depthAttachment.clearDepth;}
-    MTLClearColor v=a.clearColor;
-    color.clearValue.color=(VkClearColorValue){.float32={v.red,v.green,v.blue,v.alpha}};
+    if(!beginPass(self,e,d)){[self fail:@"invalid attachments or unsupported multisample/store action"];return nil;}
     uint32_t w=e->target->w,h=e->target->h;
-    barrier(cb);
-    vkCmdBeginRendering(cb,&(VkRenderingInfo){.sType=VK_STRUCTURE_TYPE_RENDERING_INFO,.renderArea={{0,0},{w,h}},
-        .layerCount=1,.colorAttachmentCount=1,.pColorAttachments=&color,.pDepthAttachment=e->z?&depth:NULL});
     [e setViewport:(MTLViewport){0,0,w,h,0,1}];[e setScissorRect:(MTLScissorRect){0,0,w,h}];
-    [e setDepthStencilState:nil];[e setCullMode:MTLCullModeNone];[e setFrontFacingWinding:MTLWindingClockwise];
+    [e setStencilReferenceValue:0];[e setDepthStencilState:nil];[e setCullMode:MTLCullModeNone];[e setFrontFacingWinding:MTLWindingClockwise];
     [e setBlendColorRed:0 green:0 blue:0 alpha:0];
     return e;
 }
@@ -997,50 +1407,127 @@ static BOOL attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAttachmen
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block{
     if(block&&!committed)[scheduled addObject:[block copy]];else [self fail:@"late scheduled handler"];
 }
-- (void)commit{
+- (void)checkResult:(VkResult)r{
+    if(r)[self fail:r==VK_ERROR_DEVICE_LOST?@"Vulkan device lost":@"Vulkan fence or submission failed"];
+}
+- (void)submitGPU{
+    if(self.error)return;
+    @synchronized(device){[self checkResult:tvSubmit(cb,&fence)];}
+}
+#include "Queue.inc"
+#include "EventCommands.inc"
+- (void)submitPublic{
+    submitting=CACurrentMediaTime();
+    [self submitParts];
+    if(!self.error&&!syncSurfaces(surfaces,NO))[self fail:@"IOSurface upload failed"];
+    [self submitGPU];
+    [self didSubmit];
+}
+- (void)completePublic{
+    double start=presents.count?CACurrentMediaTime():0;
+    [self checkResult:tvFinish(&fence)];
+    @synchronized(self){if(started)stopped=CACurrentMediaTime();}
+    if(!self.error&&!syncSurfaces(writes,YES))[self fail:@"IOSurface readback failed"];
+    if(presents.count)timing.submit+=CACurrentMediaTime()-start;
+    [gate lock];
+    callbackThread=[NSThread currentThread];
+    scheduledDone=YES;
+    [gate broadcast];
+    [gate unlock];
+    if(!self.error)for(TVDrawable *d in presents)if(![d publish])[self fail:@"present failed"];
+    @synchronized(self){state=failure?MTLCommandBufferStatusError:MTLCommandBufferStatusCompleted;}
+    for(MTLCommandBufferHandler block in handlers)block(self);
+    [self releaseRecording];
+    [gate lock];
+    callbackThread=nil;
+    finished=YES;
+    if(!tvRetire(&flights,&owner->quota,ticket))__builtin_trap();
+    [gate broadcast];
+    [gate unlock];
+}
+- (void)commitRecording{
     @synchronized(self){
         if(committed){problem(@"duplicate commit");return;}
         committed=YES;
         if(encodingNow)[self fail:@"missing endEncoding"];
         if(!failure)[self close];
         state=MTLCommandBufferStatusCommitted;
-        if(!failure){
-            double submitted=CACurrentMediaTime();
-            [self run];
-            if(presents.count)timing.submit+=CACurrentMediaTime()-submitted;
-        }
-        if(!failure){
-            state=MTLCommandBufferStatusScheduled;
-            for(MTLCommandBufferHandler block in scheduled)block(self);
-            for(TVDrawable *d in presents)if(![d publish])[self fail:@"present failed"];
-        }
-        state=failure?MTLCommandBufferStatusError:MTLCommandBufferStatusCompleted;
-        for(MTLCommandBufferHandler block in handlers)block(self);
-        scheduled=nil;handlers=nil;presents=nil;keep=nil;
     }
+    // Layout transitions, staging and presenter probes need their result now.
+    if(!owner){[self run];return;}
+}
+- (void)admitRecording{
+    BOOL present=presents.count!=0;
+    [gate lock];
+    // A presentation waiting for exclusive use must not be overtaken by
+    // newly arriving commits. A callback cannot wait for its own slot.
+    BOOL recursive=callbackThread==[NSThread currentThread];
+    if(recursive&&(nextCaller!=admitting||!tvAdmit(&flights,&owner->quota,present,&ticket))){
+        [gate unlock];
+        [self fail:@"recursive commit would block completion"];
+        @synchronized(self){state=MTLCommandBufferStatusError;}
+        for(MTLCommandBufferHandler block in handlers)block(self);
+        [self releaseRecording];
+        [gate lock];
+        finished=scheduledDone=YES;
+        [gate broadcast];
+        [gate unlock];
+        return;
+    }
+    if(!recursive){
+        uint64_t turn=nextCaller++;
+        while(turn!=admitting||!tvAdmit(&flights,&owner->quota,present,&ticket))[gate wait];
+        admitting++;
+        [gate broadcast];
+    }
+    if(present){
+        [gate unlock];
+        double start=CACurrentMediaTime();
+        [self submitPublic];
+        timing.submit+=CACurrentMediaTime()-start;
+        [self completePublic];
+        return;
+    }
+    // Enqueue under the admission lock so concurrent callers cannot invert
+    // tickets. Both blocks retain self, including its pools and resource list.
+    dispatch_async(submissions,^{@autoreleasepool{
+        [self submitPublic];
+        dispatch_block_t finish=^{@autoreleasepool{[self completePublic];}};
+        // Two wrappers can alias the same IOSurface. Serialize stored output
+        // through its callbacks before allowing the next external refresh.
+        if(self->writes.count)dispatch_sync(completions,finish);
+        else dispatch_async(completions,finish);
+    }});
+    [gate unlock];
 }
 - (BOOL)close{
     vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,
         1,&(VkMemoryBarrier){.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT,
         .dstAccessMask=VK_ACCESS_HOST_READ_BIT},0,NULL,0,NULL);
-    if(vkEndCommandBuffer(cb))[self fail:@"vkEndCommandBuffer"];
+    VkResult result=tvResult(vkEndCommandBuffer(cb));
+    if(result)[self fail:result==VK_ERROR_DEVICE_LOST?@"Vulkan device lost":@"vkEndCommandBuffer"];
     return !failure;
 }
-// Synchronous: the GPU has finished when this returns.
 - (BOOL)run{
-    @synchronized(device){
-        if(vkQueueSubmit(queue,1,&(VkSubmitInfo){.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,
-           .pCommandBuffers=&cb},NULL)) [self fail:@"vkQueueSubmit"];
-        else if(vkQueueWaitIdle(queue))[self fail:@"vkQueueWaitIdle"];
-    }
-    return !failure;
+    [self submitGPU];
+    [self checkResult:tvFinish(&fence)];
+    return !self.error;
 }
-- (void)waitUntilCompleted{@synchronized(self){if(!committed)[self fail:@"wait before commit"];}}
-- (void)waitUntilScheduled{[self waitUntilCompleted];}
-@end
-@interface TVQueue:TVObject<MTLCommandQueue>
+- (void)waitForCompletion:(BOOL)complete{
+    @synchronized(self){if(!committed){[self fail:@"wait before commit"];return;}}
+    [gate lock];
+    while(!(complete?finished:scheduledDone)&&callbackThread!=[NSThread currentThread])[gate wait];
+    [gate unlock];
+}
+- (void)waitUntilCompleted{[self waitForCompletion:YES];}
+- (void)waitUntilScheduled{[self waitForCompletion:NO];}
 @end
 @implementation TVQueue
+- (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences{
+    TVCommand *c=(TVCommand *)[self commandBuffer];
+    if(c){c->borrowed=YES;c->keep=nil;c->inlineData=[NSMutableArray array];}
+    return c;
+}
 - (id<MTLCommandBuffer>)commandBuffer{TVCommand *c=[TVCommand new];if(c)c->owner=self;return c;}
 @end
 
@@ -1063,21 +1550,92 @@ static BOOL stencilUsed(MTLStencilDescriptor *s){
 - (BOOL)supportsTextureSampleCount:(NSUInteger)n{return n==1;}
 - (BOOL)supportsFamily:(MTLGPUFamily)family{return NO;}
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)set{return NO;}
-- (id<MTLCommandQueue>)newCommandQueue{return [TVQueue new];}
-- (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)n{return n?[self newCommandQueue]:refuse(NULL,@"empty queue");}
+- (BOOL)areRasterOrderGroupsSupported{return NO;}
+- (BOOL)supports32BitFloatFiltering{return NO;}
+- (BOOL)supports32BitMSAA{return NO;}
+- (BOOL)supportsBCTextureCompression{return NO;}
+- (BOOL)supportsPullModelInterpolation{return NO;}
+- (BOOL)supportsShaderBarycentricCoordinates{return NO;}
+- (BOOL)supportsDynamicLibraries{return NO;}
+- (BOOL)supportsRenderDynamicLibraries{return NO;}
+- (BOOL)supportsRaytracing{return NO;}
+- (BOOL)areProgrammableSamplePositionsSupported{return NO;}
+- (BOOL)isDepth24Stencil8PixelFormatSupported{return NO;}
+- (MTLReadWriteTextureTier)readWriteTextureSupport{return MTLReadWriteTextureTierNone;}
+- (id<MTLFence>)newFence{return [TVFence new];}
+- (id<MTLEvent>)newEvent{return [TVEvent new];}
+- (id<MTLSharedEvent>)newSharedEvent{return [TVShared new];}
+- (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)handle{
+    return refuse(NULL,@"cannot import shared events");
+}
+- (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)d{
+    if(!d.size||d.size>64*1024*1024||d.type!=MTLHeapTypeAutomatic||
+       (d.storageMode!=MTLStorageModePrivate&&d.storageMode!=MTLStorageModeShared)||d.cpuCacheMode)
+        return refuse(NULL,@"need automatic shared or private heap");
+    TVHeap *h=[TVHeap new];h->capacity=d.size;h->mode=d.storageMode;return h;
+}
+- (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)n options:(MTLResourceOptions)o{
+    return heapOptions(o)?heapRequirements(n,nil):(MTLSizeAndAlign){0};
+}
+- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)d{
+    return heapRequirements(0,d);
+}
+- (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)p length:(NSUInteger)n options:(MTLResourceOptions)o
+        deallocator:(void (^)(void *,NSUInteger))releaseBytes{
+    return refuse(NULL,@"external buffer memory cannot be bound without copying");
+}
+- (id<MTLCommandQueue>)newCommandQueue{return [self newCommandQueueWithMaxCommandBufferCount:TVFlightLimit];}
+- (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)n{
+    if(!n)return refuse(NULL,@"empty queue");
+    TVQueue *q=[TVQueue new];
+    if(q)q->quota.limit=n<TVFlightLimit?(unsigned)n:TVFlightLimit;
+    return q;
+}
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)n options:(MTLResourceOptions)o{
-    if(o!=MTLResourceStorageModeShared)return refuse(NULL,@"only default shared buffers");
+    // One memory for processor and chip: shared, managed and private are the same here.
+    if((o&MTLResourceStorageModeMask)==MTLResourceStorageModeMemoryless)return refuse(NULL,@"memoryless buffer");
     return buffer(n,NULL);
 }
 - (id<MTLBuffer>)newBufferWithBytes:(const void *)p length:(NSUInteger)n options:(MTLResourceOptions)o{
-    if(!p||o!=MTLResourceStorageModeShared)return refuse(NULL,@"need bytes and default shared storage");
+    if(!p||(o&MTLResourceStorageModeMask)==MTLResourceStorageModeMemoryless)return refuse(NULL,@"need bytes and storage that keeps them");
     return buffer(n,p);
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d{return texture(d);}
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)s plane:(NSUInteger)plane{
+    size_t planes=s?IOSurfaceGetPlaneCount(s):0,texel=texelBytes(d.pixelFormat);
+    // A plane's offset is part of the space it needs, so count from the surface's start.
+    size_t start=s&&plane<planes?(size_t)((char *)IOSurfaceGetBaseAddressOfPlane(s,plane)-(char *)IOSurfaceGetBaseAddress(s)):0;
+    if(!s||plane>=MAX(planes,1)||d.pixelFormat==MTLPixelFormatStencil8||d.textureType!=MTLTextureType2D||d.mipmapLevelCount!=1||
+       (planes?IOSurfaceGetBytesPerElementOfPlane(s,plane)!=texel||IOSurfaceGetElementWidthOfPlane(s,plane)!=1||
+           IOSurfaceGetElementHeightOfPlane(s,plane)!=1||d.width>IOSurfaceGetWidthOfPlane(s,plane)||
+           d.height>IOSurfaceGetHeightOfPlane(s,plane)||start>=IOSurfaceGetAllocSize(s)||
+           !tvPackedLayout(d.width,d.height,texel,IOSurfaceGetBytesPerRowOfPlane(s,plane),IOSurfaceGetAllocSize(s)-start)
+        :IOSurfaceGetBytesPerElement(s)!=texel||IOSurfaceGetElementWidth(s)!=1||IOSurfaceGetElementHeight(s)!=1||
+           d.width>IOSurfaceGetWidth(s)||d.height>IOSurfaceGetHeight(s)||
+           !tvPackedLayout(d.width,d.height,texel,IOSurfaceGetBytesPerRow(s),IOSurfaceGetAllocSize(s))))
+        return refuse(NULL,[NSString stringWithFormat:@"IOSurface %zux%zu planes %zu element %zu code %x for format %lu %lux%lu plane %lu",
+            s?IOSurfaceGetWidth(s):0,s?IOSurfaceGetHeight(s):0,s?IOSurfaceGetPlaneCount(s):0,s?IOSurfaceGetBytesPerElement(s):0,
+            s?IOSurfaceGetPixelFormat(s):0,(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)plane]);
+    TVTexture *t=texture(d);
+    if(t){t->backing=(__bridge id)s;t->plane=(uint32_t)plane;}
+    return t;
+}
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)d{return samplerState(d);}
 - (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)d{
-    if(!d||stencilUsed(d.frontFaceStencil)||stencilUsed(d.backFaceStencil))return refuse(NULL,@"only depth without stencil");
-    TVDepth *z=[TVDepth new];z->compare=(VkCompareOp)d.depthCompareFunction;z->write=d.depthWriteEnabled;return z;
+    if(!d||d.depthCompareFunction>MTLCompareFunctionAlways)return nil;
+    TVDepth *z=[TVDepth new];z->compare=(VkCompareOp)d.depthCompareFunction;z->write=d.depthWriteEnabled;
+    z->stencil=stencilUsed(d.frontFaceStencil)||stencilUsed(d.backFaceStencil);
+    if(z->stencil)for(int i=0;i<2;i++){
+        MTLStencilDescriptor *a=i?[d backFaceStencil]:[d frontFaceStencil];
+        if(a.stencilCompareFunction>MTLCompareFunctionAlways||
+           a.stencilFailureOperation>MTLStencilOperationDecrementWrap||
+           a.depthFailureOperation>MTLStencilOperationDecrementWrap||
+           a.depthStencilPassOperation>MTLStencilOperationDecrementWrap)return nil;
+        z->faces[i]=(VkStencilOpState){(VkStencilOp)a.stencilFailureOperation,(VkStencilOp)a.depthStencilPassOperation,
+            (VkStencilOp)a.depthFailureOperation,(VkCompareOp)a.stencilCompareFunction,a.readMask,a.writeMask,0};
+    }
+    return z;
+
 }
 - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error{
     if(!data||dispatch_data_get_size(data)>16*1024*1024)return refuse(error,@"missing or oversized AIR/metallib");
@@ -1100,6 +1658,12 @@ static BOOL stencilUsed(MTLStencilDescriptor *s){
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error{
     return renderState(d,error);
 }
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d
+        options:(MTLPipelineOption)opts reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error{
+    if(reflection)*reflection=nil;
+    if(opts)return refuse(error,@"pipeline reflection and extra options unavailable");
+    return renderState(d,error);
+}
 // Compute has never been verified on this GPU. Refuse rather than risk a hang.
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)function error:(NSError **)error{
     return refuse(error,@"compute is not supported");
@@ -1119,7 +1683,13 @@ static BOOL stencilUsed(MTLStencilDescriptor *s){
 #define UNSUPPORTED_ASYNC(method,type,handler) \
 - (void)method:(type)arg options:(MTLPipelineOption)opts completionHandler:(handler)done{ \
     if(done)done(nil,nil,problem(NSStringFromSelector(_cmd))); }
-UNSUPPORTED_ASYNC(newRenderPipelineStateWithDescriptor,MTLRenderPipelineDescriptor *,MTLNewRenderPipelineStateWithReflectionCompletionHandler)
+- (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)opts
+        completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)done{
+    if(!done)return;
+    NSError *err=nil;
+    id state=[self newRenderPipelineStateWithDescriptor:d options:opts reflection:NULL error:&err];
+    done(state,nil,err);
+}
 UNSUPPORTED_ASYNC(newRenderPipelineStateWithTileDescriptor,MTLTileRenderPipelineDescriptor *,MTLNewRenderPipelineStateWithReflectionCompletionHandler)
 UNSUPPORTED_ASYNC(newComputePipelineStateWithFunction,id<MTLFunction>,MTLNewComputePipelineStateWithReflectionCompletionHandler)
 UNSUPPORTED_ASYNC(newComputePipelineStateWithDescriptor,MTLComputePipelineDescriptor *,MTLNewComputePipelineStateWithReflectionCompletionHandler)

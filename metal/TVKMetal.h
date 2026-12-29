@@ -11,6 +11,8 @@
 extern "C" {
 #endif
 id<MTLDevice> TVKMetalCreateDevice(void);
+// Objects answer -device with this instead of the layer's own device.
+void TVKMetalSetPublicDevice(id<MTLDevice> device);
 CALayer<TVKDrawableLayer> *TVKMetalCreateLayer(id<MTLDevice> device);
 #ifdef __cplusplus
 }

@@ -11,17 +11,18 @@ The kernel extension checks requests and memory pages. It does **not** check the
 ## What works
 
 - Vulkan in a window and full screen for our test programs. The GPU can draw straight into a window surface. The window resized without errors.
-- Metal drawing for programs you start with our library. It supports buffers, textures, samplers, depth, stencil, blending, indexed and instanced drawing, and copies. It can now fill a buffer and wait before showing the next frame. The wait is capped at one second.
+- Metal drawing for programs you start with our library. It supports buffers, textures, samplers, depth, stencil, blending, indexed and instanced drawing, and copies. It can fill a buffer and wait before showing the next frame. The wait is capped at one second.
+- The Metal layer now also has heaps, events and fences, mip levels, cube and array textures, more than one color target, pipeline caches and function constants. The translator turns large shaders into much smaller programs than before.
 - The driver knows both screen layouts seen at startup. With the lid closed, 1.3.1 failed to start the chip. 1.3.3 and later start it.
 - The test tool can read the chip's clocks. The memory import check passed 10 times out of 10 on 1.3.3.
 
 ## Which version this is
 
-This is kext **1.3.5** with its Vulkan driver (2026-12-28). `metal/`, `translator/` and `check/` are unchanged since the 1.3.3 update.
+This is kext **1.3.5** with its Vulkan driver, and the newer Metal layer and translator (2026-12-28).
 
-- **1.3.4** passed the chip, memory, Metal and drawing tests on the test Mac. Two test windows were resized and closed by hand with no crash and no chip errors.
-- **1.3.5** has only been reported running together with an experimental add-on that isn't in this repo, and with newer Metal code. Eight Metal tests passed. It hasn't been reported running on its own, resizing, or in a long run.
-- This published copy itself hasn't been built or run on the Mac.
+- **1.3.4** passed the chip, memory, import, Metal and live window tests on the test Mac. Two test windows were resized and closed by hand with no crash and no chip errors.
+- On **1.3.5**, the Metal layer passed 21 of 21 checks on the test Mac. The raw, import and live window tests haven't been run again since 1.3.4.
+- This published copy itself hasn't been built or run on the Mac. It passed the checks that run on a PC.
 - The Vulkan cube now keeps drawing while you drag its window's corner. That fix has only passed checks on a PC. **It hasn't run on the Mac.**
 
 We measured the spinning cube on the same MacBook7,1 with the older 1.3.3 on 2026-12-28, without a frame limit.
@@ -37,9 +38,9 @@ The four-minute direct run at 1280x800 handed 21,347 frames to macOS with no err
 
 ## Limits and untested work
 
-- The macOS desktop doesn't use the driver. WindowServer's sandbox blocks it from opening the driver. Normal apps don't use it automatically.
-- Metal falls back to copying with `TVK_PRESENT=direct`. Metal compute and most of the larger Metal interface are missing. Color targets are RGBA8 and BGRA8 only.
-- The seven basic Metal tests passed on 1.3.3. All 190 Metal drawing checks passed on 1.2.0.
+- You don't get a desktop drawn by this code. In experiments with an add-on that isn't in this repo, WindowServer used the chip but its frames didn't reach the screen. Normal apps don't use the driver automatically.
+- Metal falls back to copying with `TVK_PRESENT=direct`. Metal compute and much of the larger Metal interface are missing.
+- A larger set of 190 Metal drawing checks last passed on 1.2.0. The Metal speed below was measured with the older Metal layer.
 - Sleep and other machines are untested. Keep the Mac awake. The memory addresses come from this one machine.
 - Treat the new memory and display code as experimental. AI reviews of 1.3.3 and of the fixes after it (not run on the Mac) found problems with direct presentation, memory release and the swap script. Most of those were changed in 1.3.4. The last round of changes hasn't been reviewed again, and the kext's part of it has no test of its own.
 - Still open: a failed close or unmap isn't retried.

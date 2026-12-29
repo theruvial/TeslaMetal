@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: MIT
+// Base indices are absolute in VkImage. Public indices stay relative to the view.
+static uint32_t mipExtent(uint32_t n,unsigned level){
+    return (n>>level)?n>>level:1;
+}
+static BOOL span(NSUInteger first,NSUInteger count,NSUInteger total){
+    return count&&first<total&&count<=total-first;
+}
+static BOOL imageInfo(MTLTextureDescriptor *d,VkImageCreateInfo *ci){
+    VkFormat f=format(d.pixelFormat);
+    BOOL cube=d.textureType==MTLTextureTypeCube,array=d.textureType==MTLTextureType2DArray;
+    if(!f||(!cube&&!array&&d.textureType!=MTLTextureType2D)||!d.arrayLength||
+       d.arrayLength>limits.maxImageArrayLayers||(!array&&d.arrayLength!=1)||
+       (cube&&(d.width!=d.height||d.width>limits.maxImageDimensionCube))||
+       d.sampleCount!=1||d.depth!=1||!d.width||!d.height||d.width>8192||d.height>8192||
+       !d.mipmapLevelCount||d.mipmapLevelCount>14||
+       !((d.width|d.height)>>(d.mipmapLevelCount-1))||
+       (d.usage&~(MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite|MTLTextureUsageRenderTarget|MTLTextureUsagePixelFormatView))||
+       d.storageMode==MTLStorageModeMemoryless)return NO;
+    BOOL depth=f==VK_FORMAT_D32_SFLOAT||f==VK_FORMAT_D24_UNORM_S8_UINT;
+    unsigned layers=cube?6:d.arrayLength;
+    // Reject impossible allocations before the ICD computes padded layer strides.
+    if(d.width*d.height*layers*(depth?4:texelBytes(d.pixelFormat))>32u*1024*1024)return NO;
+    *ci=(VkImageCreateInfo){.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,.imageType=VK_IMAGE_TYPE_2D,
+        .flags=(cube?VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT:0)|(depth?0:VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT),
+        .format=f,.extent={d.width,d.height,1},.mipLevels=d.mipmapLevelCount,.arrayLayers=layers,.samples=1,
+        .usage=VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|
+        (depth?VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT:VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)};
+    return YES;
+}
+static BOOL createView(TVTexture *t,BOOL attachment){
+    VkImageViewType type=t->kind==MTLTextureTypeCube?VK_IMAGE_VIEW_TYPE_CUBE:
+        t->kind==MTLTextureType2DArray?VK_IMAGE_VIEW_TYPE_2D_ARRAY:VK_IMAGE_VIEW_TYPE_2D;
+    VkImageViewCreateInfo ci={.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,.image=t->image,
+        .viewType=type,.format=format(t->pixel),
+        .subresourceRange={t->aspect,t->level,t->levels,t->slice,t->slices}};
+    if(!attachment&&t->pixel==MTLPixelFormatA8Unorm)
+        ci.components=(VkComponentMapping){VK_COMPONENT_SWIZZLE_ZERO,VK_COMPONENT_SWIZZLE_ZERO,
+            VK_COMPONENT_SWIZZLE_ZERO,VK_COMPONENT_SWIZZLE_R};
+    return !vkCreateImageView(gpu,&ci,NULL,&t->view);
+}
+static TVTexture *lend(TVTexture *b);
+static TVTexture *subview(TVTexture *b,MTLPixelFormat pixel,MTLTextureType kind,NSRange m,NSRange a,BOOL attachment){
+    if(![b isKindOfClass:[TVTexture class]]||!span(m.location,m.length,b->levels)||
+       !span(a.location,a.length,b->slices)||!format(pixel)||texelBytes(pixel)!=b->texel||
+       (pixel==MTLPixelFormatStencil8)!=(b->pixel==MTLPixelFormatStencil8)||
+       (pixel==MTLPixelFormatDepth32Float)!=(b->pixel==MTLPixelFormatDepth32Float))return nil;
+    if(kind==MTLTextureTypeCube){
+        if(b->kind!=MTLTextureTypeCube||a.length!=6)return nil;
+    }else if(kind!=MTLTextureType2DArray&&(kind!=MTLTextureType2D||a.length!=1))return nil;
+    if(attachment&&b->levels==1&&b->kind==MTLTextureType2D&&pixel!=MTLPixelFormatA8Unorm)return b;
+    TVTexture *t=lend(b);
+    t->isView=YES;t->view=VK_NULL_HANDLE;t->kind=kind;t->pixel=pixel;
+    t->level+=m.location;t->levels=m.length;t->slice+=a.location;t->slices=a.length;
+    t->w=mipExtent(b->w,m.location);t->h=mipExtent(b->h,m.location);
+    return createView(t,attachment)?t:nil;
+}
+static BOOL region(TVTexture *t,MTLOrigin o,MTLSize s,NSUInteger l,NSUInteger a){
+    if(![t isKindOfClass:[TVTexture class]]||l>=t->levels||a>=t->slices)return NO;
+    uint32_t w=mipExtent(t->w,l),h=mipExtent(t->h,l);
+    return !o.z&&s.depth==1&&s.width&&s.height&&o.x<w&&o.y<h&&s.width<=w-o.x&&s.height<=h-o.y;
+}
+static VkImageSubresourceLayers plane(TVTexture *t,unsigned l,unsigned a){
+    return (VkImageSubresourceLayers){t->aspect,t->level+l,t->slice+a,1};
+}
