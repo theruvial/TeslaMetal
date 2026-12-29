@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>org.thea.TVKAccel</string>
+    <key>CFBundleExecutable</key><string>TVKAccel</string>
+    <key>CFBundlePackageType</key><string>KEXT</string>
+    <key>CFBundleVersion</key><string>1.0.0</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>OSBundleLibraries</key><dict>
+        <key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>
+        <key>com.apple.iokit.IOGraphicsFamily</key><string>1.0.0b1</string>
+        <key>com.apple.AppleGraphicsDeviceControl</key><string>1.0.0</string>
+        <key>com.apple.iokit.IOSurface</key><string>1.0</string>
+        <key>com.apple.iokit.IOPCIFamily</key><string>2.9</string>
+        <key>com.apple.kpi.iokit</key><string>21.0.0</string>
+        <key>com.apple.kpi.libkern</key><string>21.0.0</string>
+        <key>com.apple.kpi.mach</key><string>21.0.0</string>
+        <key>com.apple.kpi.bsd</key><string>21.0.0</string>
+    </dict>
+    <key>IOKitPersonalities</key><dict>
+        <key>TVKAccel</key><dict>
+            <key>CFBundleIdentifier</key><string>org.thea.TVKAccel</string>
+            <key>IOClass</key><string>TVKAccel</string>
+            <key>IOProviderClass</key><string>IOPCIDevice</string>
+            <key>IOPCIPrimaryMatch</key><string>0x08a010de</string>
+            <key>IOMatchCategory</key><string>org.thea.TVKAccel</string>
+        </dict>
+    </dict>
+</dict></plist>

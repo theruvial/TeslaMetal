@@ -1,0 +1,5 @@
+build/
+kext/re/
+kext/iofam/
+kext/agdc/AppleGraphicsDeviceControl_re.h
+kext/agdc/nvrm-agdc-k5.h
