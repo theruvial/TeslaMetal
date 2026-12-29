@@ -36,7 +36,7 @@ static int start(struct gpu *g, uint32_t client) {
     g->s.active = client;
     /* Upper pages are cleared at allocation. Never touch a retired direct
      * grant through a later client's blanket clear. */
-    zero_mem(g, GPU_BASE, GPU_END - GPU_BASE);
+    zero_mem(g, GPU_BASE, (g->limit > GPU_DIRECT_END ? GPU_USER : GPU_END) - GPU_BASE);
     if (gpu_vm(g) || gpu_flush(g) || gpu_up(g)) return gpu_fault(g, 0xd003);
     g->s.up = 1;
     return 0;
@@ -83,11 +83,14 @@ int gpu_init(struct gpu *g, const struct gpu_io *io, uint32_t level) {
 }
 
 int gpu_init_limit(struct gpu *g, const struct gpu_io *io, uint32_t level, uint32_t limit) {
-    if (limit != GPU_END && limit != GPU_MAX_END) return TVK_E_INVALID;
+    if (limit != GPU_END && limit != GPU_DIRECT_END &&
+        limit != GPU_SHORT_END && limit != GPU_MAX_END) return TVK_E_INVALID;
     static const struct tvk_ops ops = {
         alloc_cb, gpu_release, channel_cb, gpu_channel_stop, submit_cb, import_cb
     };
-    const uint64_t pool = limit - GPU_USER;
+    /* Stay within the short table until the system probe succeeds. */
+    const uint32_t effective = limit == GPU_MAX_END ? GPU_DIRECT_END : limit;
+    const uint64_t pool = effective - GPU_USER;
     const struct tvk_config cfg = {
         0xaf, 0xf7030003, TVK_DOMAIN_VRAM | TVK_DOMAIN_GART,
         pool, pool, pool, pool, pool, pool, 1024, 1, 1, 0xfffff
@@ -97,7 +100,9 @@ int gpu_init_limit(struct gpu *g, const struct gpu_io *io, uint32_t level, uint3
         return TVK_E_INVALID;
     wipe(g, sizeof(*g));
     g->io = *io;
-    g->limit = limit;
+    g->requested_limit = limit;
+    g->limit = effective;
+    g->scatter_mode = 1;
     g->s.boot0 = rd(g, 0);
     if (g->s.boot0 != 0x0af000a2) return TVK_E_DEVICE;
     g->s.level = level;
@@ -110,6 +115,7 @@ void gpu_enable_system(struct gpu *g, uint32_t mb,
                        int (*unwire)(struct gpu_system *)) {
     if (!mb || mb > 256 || g->s.level != 3 || g->s.up || g->core.system_limit ||
         !wire || !unwire) return;
+    g->limit = g->requested_limit;
     g->wire = wire;
     g->unwire = unwire;
     g->core.system_limit = (uint64_t)mb << 20;

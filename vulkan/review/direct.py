@@ -13,14 +13,16 @@ with tempfile.TemporaryDirectory(dir=root / "review") as temp:
         subprocess.run([tools / (cmd + ".exe"), *args], cwd=temp, check=True, timeout=45,
                        env=dict(os.environ, TMP=temp, TEMP=temp))
     objects = []
-    for src in ("core/tvk_core.c", "hw/device.c", "hw/memory.c", "review/direct.cpp"):
+    for src in ("core/tvk_core.c", "hw/device.c", "hw/memory.c", "hw/channel.c", "review/direct.cpp"):
         obj = Path(src).stem + ".obj"
         objects.append(obj)
-        run("clang", "-O2", "-fno-exceptions", "-fno-rtti", "-ffreestanding", "-fno-builtin",
+        # Keep the simulated fence scenarios independent of channel binding.
+        rename = ["-Dgpu_channel_create=bind_real", "-Dgpu_channel_stop=stop_real"] if src=="hw/channel.c" else []
+        run("clang", *rename, "-O2", "-fno-exceptions", "-fno-rtti", "-ffreestanding", "-fno-builtin",
             "-Wall", "-Werror", "-I", root / "core", "-I", root / "include", "-I", root / "kext",
             "-c", root / src, "-o", obj)
     run("lld-link", "/dll", "/noentry", "/nodefaultlib", "/out:trial.dll", *objects)
-    for scenario in range(33):
+    for scenario in range(36):
         dll = ctypes.CDLL(str(Path(temp) / "trial.dll"))
         try:
             line = dll.trial(scenario)

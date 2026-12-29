@@ -22,6 +22,9 @@ static void observeDetach() {
     if(!unmapped() || !flushSeen || idle!=15 || !invalidateSeen ||
        regs[0x100c80/4] || device->s.lost || device->pending) detachedEarly=true;
 }
+extern "C" int bind_real(void *,uint32_t,uint64_t,const tvk_engine_object *,uint32_t,uint64_t *);
+extern "C" int stop_real(void *,uint64_t);
+int gpu_context(gpu*) {return 0;}
 int gpu_preflight(gpu*) {return 0;}
 int gpu_up(gpu *g) {
     // Model an idle GR and automatic completion of the TLB invalidate.
@@ -506,10 +509,16 @@ extern "C" __declspec(dllexport) int trial(int scenario) {
     }
     if(scenario>=20) {
         sysArg=scenario==22?0:64;
-        importArg=scenario==20?0:scenario==21?2:1;
+        importArg=scenario==20?0:scenario==21?3:1;
         consoleArg=scenario==23;
         pciCommand=6;
         registryCase=0;
+    }
+    if(scenario>=33) {
+        mbArg=scenario==33?64:96;
+        sysArg=scenario==33?0:1;
+        if(scenario==35) dmaMode=1;
+        scatterArg=2;
     }
     regs[0]=0x0af000a2;
     regs[0x100e10/4]=GPU_PHYS>>12;
@@ -527,6 +536,46 @@ extern "C" __declspec(dllexport) int trial(int scenario) {
     auto competitor=new TVKGPU;
     CHECK(!competitor->start(pci));
     competitor->release();
+    if(scenario>=33) {
+        CHECK(!s->newUserClient(task,nullptr,1,&client));
+        tvk_get_info_req query=HEAD(GET_INFO,tvk_get_info_req);
+        tvk_info_reply info={};
+        CHECK(!request(&query,&info,sizeof(info)));
+        unsigned pool=scenario==33?63:scenario==34?94:31;
+        CHECK(info.vram_size==(pool<<20) && info.gart_size==info.vram_size);
+        tvk_buffer_reply direct={},prefix={},high={},pad={},tiled={},wired={};
+        uint64_t result[2]={};
+        CHECK(!allocate(direct,16u<<20) && direct.gpu_va==0x5000000);
+        if(scenario!=35) {
+            CHECK(!allocate(prefix,(scenario==33?15u:14u)<<20));
+            if(scenario==34) CHECK(!allocate(pad,33u<<20));
+            CHECK(!allocate(high,4096) && high.gpu_va==(scenario==33?0x6000000:0x8100000));
+            CHECK(!mapping(high,result));
+            CHECK(result[0]!=uintptr_t(arenaWords+(high.gpu_va-0x4000000)/4));
+            CHECK(!mapping(high,nullptr));
+            if(scenario==34) {
+                CHECK(leaf64(high.gpu_va)==0xb7100031ull);
+                CHECK(!allocate(tiled,65536,0x70) && tiled.gpu_va==0xa000000);
+                tvk_buffer_create_req create={HEAD(BUFFER_CREATE,tvk_buffer_create_req),4096,4096,4,0,0,2};
+                CHECK(!request(&create,&wired,sizeof(wired)) && wired.gpu_va==0x10000000);
+                CHECK(leaf64(tiled.gpu_va) && leaf64(wired.gpu_va) && !leaf64(0xffff000));
+            }
+        }
+        // Bind the real channel against idle register stand-ins.
+        regs[0x200/4]=0x201100;
+        regs[0x1540/4]=0xf7030003;
+        regs[0x2520/4]=0x3f;
+        uint64_t ref=0;
+        CHECK(!bind_real(device,device->s.active,1,nullptr,0,&ref));
+        unsigned end=scenario==33?0x8000000:scenario==34?0xa000000:0x6000000;
+        CHECK(arenaWords[0x1e004/4]==end-1);
+        CHECK(arenaWords[0x1e024/4]==(scenario==34?0x10100000:end)-1);
+        CHECK(stop_real(device,ref));
+        CHECK(!mapping(direct,result) && result[0]==uintptr_t(arenaWords+0x400000));
+        CHECK(!client->clientClose());
+        client->release();
+        return 0;
+    }
     if(scenario>=20)return importTrial(s,scenario);
     if(scenario>=4)return systemTrial(s,scenario);
     uid=501;
