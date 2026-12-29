@@ -8,6 +8,10 @@
 #include <stdio.h>
 #include "tvk_m2v.h"
 
+@interface NSObject (FunctionSnapshotProbe)
+- (id)tvkFunctionWithName:(NSString *)name constants:(NSArray *)rows;
+@end
+
 /* The factories need a device, so fill a bare object's ivar by name. */
 static void *field(id object,const char *name)
 {
@@ -32,11 +36,23 @@ static id<MTLFunction> function(void)
     return f;
 }
 
+static int constant_snapshot(id f){
+    id library=object_getIvar(f,class_getInstanceVariable(object_getClass(f),"library"));
+    NSMutableData *data=[NSMutableData dataWithLength:1];
+    *(uint8_t *)data.mutableBytes=17;
+    id specialized=[library tvkFunctionWithName:@"flat_v" constants:@[@{@"data":data,@"type":@1,@"index":@0}]];
+    if(!specialized)return 0;
+    *(uint8_t *)data.mutableBytes=42;
+    NSData *rows=object_getIvar(specialized,class_getInstanceVariable(object_getClass(specialized),"constants"));
+    const TVKConstant *row=rows.bytes;
+    return rows.length==sizeof *row&&row->size==1&&*(const uint8_t *)row->bytes==17;
+}
+
 int main(void)
 {
     @autoreleasepool {
         id<MTLFunction> f=function();
-        if (!f) return 1;
+        if (!f || !constant_snapshot(f)) return 1;
         id<MTLTexture> t=(id<MTLTexture>)[NSClassFromString(@"TVTexture") new];
         MTLRenderPipelineDescriptor *p=[MTLRenderPipelineDescriptor new];
         p.vertexFunction=f;
@@ -59,8 +75,8 @@ int main(void)
         front.frontFaceStencil.depthStencilPassOperation=MTLStencilOperationReplace;
         MTLDepthStencilDescriptor *back=[plain copy];
         back.backFaceStencil.stencilCompareFunction=MTLCompareFunctionEqual;
-        ok=ok && ![device newDepthStencilStateWithDescriptor:front] &&
-            ![device newDepthStencilStateWithDescriptor:back];
+        ok=ok && [device newDepthStencilStateWithDescriptor:front] &&
+            [device newDepthStencilStateWithDescriptor:back];
         printf("{\"descriptors\":true,\"pass\":%s}\n",ok ? "true" : "false");
         return !ok;
     }

@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: MIT
+// Unknown stores are recorded conservatively as STORE. Discard permits
+// preserved contents. Resolve and custom samples require multisample images.
+static BOOL beginPass(TVCommand *c,TVRender *e,MTLRenderPassDescriptor *d){
+    VkRenderingAttachmentInfo colors[8]={0},depth;
+    uint32_t count=0;
+    if(d.stencilAttachment.texture&&d.depthAttachment.texture)return NO;
+    for(unsigned i=0;i<8;i++){
+        MTLRenderPassColorAttachmentDescriptor *a=d.colorAttachments[i];
+        colors[i].sType=VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        if(!a.texture)continue;
+        TVTexture *t=attachment(a,&colors[i]);
+        if(i>=limits.maxColorAttachments||!t||t->aspect!=VK_IMAGE_ASPECT_COLOR_BIT)return NO;
+        if(!e->target)e->target=t;
+        if(t->w!=e->target->w||t->h!=e->target->h)return NO;
+        for(unsigned j=0;j<i;j++)if(e->targets[j]==t->image)return NO;
+        if(!trackSurface(c,t,a.storeAction!=MTLStoreActionDontCare))return NO;
+        [(c->inlineData?:c->keep) addObject:t];
+        if(a.storeAction==MTLStoreActionUnknown)e->unresolved|=1u<<i;
+        e->targets[i]=t->image;e->formats[i]=format(t->pixel);count=i+1;
+        MTLClearColor v=a.clearColor;
+        if(t->pixel==MTLPixelFormatA8Unorm){v.red=v.alpha;e->alphaMask|=1u<<i;}
+        colors[i].clearValue.color=(VkClearColorValue){.float32={v.red,v.green,v.blue,v.alpha}};
+    }
+    if(d.depthAttachment.texture){
+        e->z=attachment(d.depthAttachment,&depth);
+        if(!e->z||e->z->aspect!=VK_IMAGE_ASPECT_DEPTH_BIT)return NO;
+        if(!e->target)e->target=e->z;
+        if(e->z->w!=e->target->w||e->z->h!=e->target->h)return NO;
+        [(c->inlineData?:c->keep) addObject:e->z];
+        if(d.depthAttachment.storeAction==MTLStoreActionUnknown)e->unresolved|=256;
+        depth.clearValue.depthStencil.depth=d.depthAttachment.clearDepth;
+    }
+    if(d.stencilAttachment.texture){
+        e->z=attachment(d.stencilAttachment,&depth);
+        if(!e->z||e->z->aspect!=VK_IMAGE_ASPECT_STENCIL_BIT)return NO;
+        if(!e->target)e->target=e->z;
+        if(e->z->w!=e->target->w||e->z->h!=e->target->h)return NO;
+        [(c->inlineData?:c->keep) addObject:e->z];
+        if(d.stencilAttachment.storeAction==MTLStoreActionUnknown)e->unresolved|=512;
+        depth.clearValue.depthStencil.stencil=d.stencilAttachment.clearStencil&255;
+    }
+    if(!e->target)return NO;
+    barrier(c->cb);
+    vkCmdBeginRendering(c->cb,&(VkRenderingInfo){.sType=VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea={{0,0},{e->target->w,e->target->h}},.layerCount=1,.colorAttachmentCount=count,
+        .pColorAttachments=colors,.pDepthAttachment=d.depthAttachment.texture?&depth:NULL,
+        .pStencilAttachment=d.stencilAttachment.texture?&depth:NULL});
+    return YES;
+}

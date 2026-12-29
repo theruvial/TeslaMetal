@@ -13,7 +13,7 @@ static id<MTLFunction> shader(id<MTLDevice> d, NSString *path, NSString *name)
     return [lib newFunctionWithName:name];
 }
 
-static id<MTLRenderPipelineState> pipeline(id<MTLDevice> d, MTLPixelFormat fmt,
+static MTLRenderPipelineDescriptor *pipeline_descriptor(id<MTLDevice> d, MTLPixelFormat fmt,
                                           int cube, int texture, int blend)
 {
     MTLRenderPipelineDescriptor *p=[MTLRenderPipelineDescriptor new];
@@ -40,6 +40,14 @@ static id<MTLRenderPipelineState> pipeline(id<MTLDevice> d, MTLPixelFormat fmt,
         p.colorAttachments[0].sourceAlphaBlendFactor=MTLBlendFactorOne;
         p.colorAttachments[0].destinationAlphaBlendFactor=MTLBlendFactorOneMinusSourceAlpha;
     }
+    return p;
+}
+
+static id<MTLRenderPipelineState> pipeline(id<MTLDevice> d, MTLPixelFormat fmt,
+                                          int cube, int texture, int blend)
+{
+    MTLRenderPipelineDescriptor *p=pipeline_descriptor(d,fmt,cube,texture,blend);
+    if (!p) return nil;
     NSError *error=nil;
     id<MTLRenderPipelineState> state=[d newRenderPipelineStateWithDescriptor:p error:&error];
     if (!state) fprintf(stderr,"Pipeline failed: %s\n",error.localizedDescription.UTF8String);

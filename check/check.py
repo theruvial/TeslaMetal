@@ -40,6 +40,8 @@ _dispatch_data_get_size _dispatch_get_global_queue _dispatch_data_create
 _CACurrentMediaTime _CGColorSpaceCreateDeviceRGB _CGColorSpaceRelease _CGDataProviderCreateWithCFData
 _CGDataProviderRelease _CGImageCreate _CGImageRelease _CGBitmapContextCreate _CGBitmapContextCreateImage
 _CGContextRelease _MTLCreateSystemDefaultDevice _MTLCopyAllDevices
+_CC_SHA256 _CC_SHA256_Init _CC_SHA256_Update _CC_SHA256_Final _close _read _write _open _openat
+_mkdir _getpid _fstat _renameat _unlinkat
 _calloc _cos _cosf _fabs _fclose _fflush _floor _fmax _fmin _fopen _fprintf _free _fwrite
 _geteuid _mach_task_self _memcmp _memcpy _memset _printf _sin _sinf _stderr _stdout _strcmp
 _atexit _getenv _setenv _strtod _strtol _task_info _usleep _dlopen _dlsym _dladdr _malloc _strlen _snprintf _strncmp ___NSArray0__struct _objc_retainAutorelease _objc_retainAutoreleaseReturnValue _objc_unsafeClaimAutoreleasedReturnValue
@@ -69,7 +71,10 @@ def vulkan(obj):
     # regex over X-macros. String merging can fold a suffix into another name.
     names = {n.decode() for n in re.findall(rb'vk([A-Z]\w+)\0',obj.read_bytes())}
     require({'CreateInstance','CreateDevice','CreateGraphicsPipelines','CmdDraw',
-             'CmdDrawIndexed','CmdFillBuffer','QueueSubmit','GetDeviceProcAddr'},names,'expected calls absent')
+             'CmdDrawIndexed','QueueSubmit','GetDeviceProcAddr',
+             'CreateFence','DestroyFence','WaitForFences','GetFenceStatus'},names,'expected calls absent')
+    if names & {'QueueWaitIdle','DeviceWaitIdle'}:
+        raise RuntimeError('Metal must retire individual fences')
     defined = symbols(driver, sorted(p.name for p in driver.glob('*.o')))
     require({'_vk_icdGetInstanceProcAddr'},defined,'ICD loader missing')
     implementations = {s.split('_',2)[2] for s in defined if s.startswith('_tvk_')}
@@ -103,7 +108,19 @@ def selectors(tmp):
     newTextureWithDescriptor: newRenderPipelineStateWithDescriptor:error: newLibraryWithURL:error:
     newFunctionWithName: newDepthStencilStateWithDescriptor: setVertexBytes:length:atIndex:
     setDepthStencilState: drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:
-    presentDrawable: nextDrawable
+    addScheduledHandler: waitUntilScheduled newCommandQueueWithMaxCommandBufferCount:
+    presentDrawable: nextDrawable newTextureWithDescriptor:iosurface:plane: iosurface iosurfacePlane parentTexture
+    heapBufferSizeAndAlignWithLength:options: heapTextureSizeAndAlignWithDescriptor: usedSize makeAliasable
+    isAliasable maxAvailableSizeWithAlignment: setPurgeableState: newEvent newSharedEventHandle
+    encodeSignalEvent:value: encodeWaitForEvent:value: notifyListener:atValue:block: signaledValue setSignaledValue:
+    updateFence: waitForFence: enqueue commandBufferWithUnretainedReferences GPUStartTime GPUEndTime
+    setColorStoreAction:atIndex: setTriangleFillMode: setBlendColorRed:green:blue:alpha:
+    setFragmentBytes:length:atIndex: setVertexBuffers:offsets:withRange: setFragmentBuffers:offsets:withRange:
+    setFragmentTextures:withRange: setFragmentSamplerStates:withRange: generateMipmapsForTexture:
+    drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:
+    drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:
+    synchronizeResource: synchronizeTexture:slice:level: fillBuffer:range:value:
+    newSharedEvent newFence newHeapWithDescriptor: setViewports:count: setScissorRects:count:
     """.split())
     calls = set()
     for client in ['tests','demo','surface']:
@@ -114,8 +131,6 @@ def selectors(tmp):
     require(public | {'newLibraryWithData:error:', 'newLibraryWithSource:options:error:',
                       'drawPrimitives:vertexStart:vertexCount:instanceCount:',
                       'drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:',
-                      'fillBuffer:range:value:', 'presentAfterMinimumDuration:',
-                      'presentDrawable:afterMinimumDuration:',
                       'methodSignatureForSelector:', 'forwardInvocation:'},
             methods,'missing Objective-C implementation')
     print(len(public),'probe and demo selectors present as method bodies')
@@ -124,9 +139,16 @@ def selectors(tmp):
 def main():
     with tempfile.TemporaryDirectory(dir=here) as directory:
         tmp = Path(directory)
+        native = tmp/'flight.exe'
+        env = dict(os.environ,TMP=directory,TEMP=directory)
+        subprocess.run([cc,'-std=c11','-Wall','-Werror','-O2','-I'+str(root/'metal'),
+                        '-I'+str(root/'vulkan/mesa/include'),here/'native/flight.c','-o',native],
+                       cwd=tmp,env=env,check=True,timeout=60)
+        subprocess.run([native],cwd=tmp,env=env,check=True,timeout=15)
         imports, exports = {}, {}
         # descriptors.m needs Apple's real classes; build-on-mac.sh compiles and runs it.
-        sources = sorted(p for p in (root/'metal').rglob('*.m') if p.name != 'descriptors.m')
+        sources = sorted(p for p in (root/'metal').rglob('*.m') if p.name != 'descriptors.m'
+                         and 'darling' not in p.parts)  # copied pieces, not wired in yet
         for src in sources:
             obj = tmp/(src.stem+'.o')
             subprocess.run([cc,*flags,'-c',src,'-o',obj],check=True,timeout=60,
@@ -139,7 +161,7 @@ def main():
         null_resettable()
         vulkan(tmp/'TVKMetal.o')
         rust = symbols(root,[library])
-        require({'_tvk_m2v_'+n for n in 'abi open count function close render compute output free'.split()},
+        require({'_tvk_m2v_'+n for n in 'abi open count function close render render_targets compute output free'.split()},
                 rust,'missing Rust bridge export')
         api = {'_TVKMetalCreateDevice','_TVKMetalCreateLayer'}
         require(api,exports['TVKMetal'],'missing layer export')
@@ -152,11 +174,26 @@ def main():
         for name,refs in imports.items():
             allowed = runtime.copy()
             if name == 'TVKMetal':
+                allowed.update({'_OBJC_CLASS_$_NSCondition','_dispatch_queue_create'})
+                allowed.update("""
+                    _IOSurfaceGetWidth _IOSurfaceGetHeight _IOSurfaceGetPlaneCount
+                    _IOSurfaceGetBytesPerElement _IOSurfaceGetPixelFormat _IOSurfaceGetAllocSize
+                    _IOSurfaceGetBytesPerRow _IOSurfaceGetElementHeight _IOSurfaceGetElementWidth
+                    _IOSurfaceGetID _IOSurfaceLock _IOSurfaceUnlock _IOSurfaceGetBaseAddress _IOSurfaceGetBaseAddressOfPlane _IOSurfaceGetBytesPerElementOfPlane _IOSurfaceGetBytesPerRowOfPlane _IOSurfaceGetElementHeightOfPlane _IOSurfaceGetElementWidthOfPlane _IOSurfaceGetHeightOfPlane _IOSurfaceGetWidthOfPlane _IOSurfaceGetSeed
+                """.split())
                 allowed.update(s for s in rust if s.startswith('_tvk_m2v_'))
                 allowed.update({'_tvk_layer_open','_tvk_layer_close','_tvk_layer_publish'})
             elif name == 'demo':
                 allowed.update(exports['surface'])
             else:
+                if name == 'tests':
+                    allowed.update("""
+                        _dispatch_semaphore_create _dispatch_semaphore_signal _dispatch_semaphore_wait
+                        _dispatch_time _OBJC_CLASS_$_NSConstantIntegerNumber _OBJC_CLASS_$_MTLHeapDescriptor _OBJC_CLASS_$_MTLSharedEventListener
+                        _CFRelease _IOSurfaceCreate _IOSurfaceLock _IOSurfaceUnlock _IOSurfaceGetBaseAddress _IOSurfaceGetBaseAddressOfPlane _IOSurfaceGetBytesPerRowOfPlane _IOSurfaceGetPlaneCount _OBJC_CLASS_$_NSConstantDictionary
+                        _IOSurfaceGetBytesPerRow _kIOSurfaceWidth _kIOSurfaceHeight _kIOSurfaceBytesPerElement
+                        _kIOSurfaceBytesPerRow _kIOSurfacePixelFormat
+                    """.split())
                 allowed.update(api)
             require(refs,allowed,name+' unexpected public imports or unresolved symbols')
         print('Mach-O imports passed. Apple SDK link, runtime and GPU not exercised.')

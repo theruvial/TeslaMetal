@@ -36,7 +36,14 @@
 #include "util/u_inlines.h"
 #include "util/u_memory.h"
 
-#define ERROR(args...) _debug_printf("ERROR: " args)
+/* TeslaMetal: WindowServer has no stderr, so the driver also gets the reason a shader is refused. */
+extern "C" void (*tvk_codegen_log)(const char *format, ...);
+#define ERROR(args...)                                       \
+   do {                                                      \
+      if (tvk_codegen_log)                                   \
+         tvk_codegen_log("tvk codegen: " args);              \
+      _debug_printf("ERROR: " args);                         \
+   } while (0)
 #define WARN(args...) _debug_printf("WARNING: " args)
 #define INFO(args...) _debug_printf(args)
 

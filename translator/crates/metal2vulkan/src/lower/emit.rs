@@ -550,7 +550,15 @@ impl<'a> EmitCx<'a> {
     /// in this block, so the member is loaded once; the tail word, and a field the function
     /// derives elsewhere, are loaded here. A tail field of the function's own folds into the
     /// others alone: its own uses need no select to read it.
+    ///
+    /// TeslaMetal: off. The test guards other drivers' push loads. Ours always gets the whole
+    /// 128 byte block, and the select would make every constant texture and sampler index
+    /// ([`EmitCx::tesla_heap_index`]) a run-time value again. 2026-12-28.
     fn fold_tail(&mut self, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
+        const TESLA: bool = true;
+        if TESLA {
+            return Ok(());
+        }
         let Some(field) = crate::lower::push::tail(&self.plan.push) else {
             return Ok(());
         };
@@ -793,7 +801,58 @@ impl<'a> EmitCx<'a> {
         if self.derives(field) {
             return access::object_region(self, fb);
         }
-        self.held_push_field(fb, field)
+        // TeslaMetal: Tesla shaders name textures and samplers at compile time, so a number read
+        // at run time costs one copy of the read per texture and sampler, 15 times 16. The Metal
+        // layer numbers them in placement order (`imageSlot`, `samplerSlot` in TVKMetal.m), so say
+        // the number here. It never pushes a level base other than zero. 2026-12-28.
+        if matches!(field, PushField::TextureLevelBase(_)) {
+            return fb.u32_value(0);
+        }
+        let index = self.tesla_heap_index(field);
+        if let (Some(index), PushField::ConstexprSampler(_)) = (index, field) {
+            return fb.u32_value(index);
+        }
+        let held = self.held_push_field(fb, field)?;
+        match index {
+            Some(index) => {
+                let low = fb.u32_value(index)?;
+                fb.composite_insert(low, held, &[0])
+            }
+            None => Ok(held),
+        }
+    }
+
+    /// The descriptor array element the Metal layer gives texture or sampler field `field`: from
+    /// the array's start for a fragment function, from its end for a vertex function, so the two
+    /// never meet. Sampler element 0 stays unused, since an all-zero ID means nil.
+    fn tesla_heap_index(&self, field: PushField) -> Option<u32> {
+        use crate::pipeline::sym::SlotClass;
+        // Some(false) for a texture, Some(true) for a sampler.
+        fn kind(f: PushField) -> Option<bool> {
+            match f {
+                PushField::SlotGuestBase(s) => match s.class {
+                    SlotClass::Texture => Some(false),
+                    SlotClass::Sampler => Some(true),
+                    SlotClass::Buffer => None,
+                },
+                PushField::ConstexprSampler(_) => Some(true),
+                _ => None,
+            }
+        }
+        let want = kind(field)?;
+        let push = &self.plan.push;
+        let n = push.fields.iter().filter(|f| kind(f.field) == Some(want))
+            .position(|f| f.field == field)? as u32;
+        if n > 14 {
+            return None;
+        }
+        let vertex = push.stage == Stage::Vertex;
+        Some(match (want, vertex) {
+            (false, false) => n,
+            (false, true) => 14 - n,
+            (true, false) => 1 + n,
+            (true, true) => 15 - n,
+        })
     }
 
     /// Push field `field` as the push block or the stage's `ArgumentTable` holds it, whatever the

@@ -1,8 +1,26 @@
-/* Public Metal subset used for offline syntax checks. Do not rely on enum values. */
 #pragma once
+#import <IOSurface/IOSurface.h>
+@class MTLSharedEventHandle, MTLRenderPipelineReflection;
+typedef NSUInteger MTLPurgeableState, MTLRenderStages, MTLBarrierScope;
+enum { MTLBarrierScopeBuffers=1, MTLBarrierScopeTextures=2, MTLBarrierScopeRenderTargets=4 };
+enum {MTLPurgeableStateKeepCurrent=1,MTLPurgeableStateNonVolatile,MTLPurgeableStateVolatile,MTLPurgeableStateEmpty};
+enum {MTLRenderStageVertex=1,MTLRenderStageFragment=2,MTLHeapTypeAutomatic=0};
+typedef struct {NSUInteger size,align;} MTLSizeAndAlign;
+@interface MTLHeapDescriptor : NSObject
+@property NSUInteger size,storageMode,cpuCacheMode,type;
+@end
+@protocol MTLFence, MTLEvent, MTLSharedEvent, MTLHeap;
+typedef NSUInteger MTLReadWriteTextureTier;
+enum { MTLReadWriteTextureTierNone };
+typedef MTLRenderPipelineReflection *__autoreleasing MTLAutoreleasedRenderPipelineReflection;
+/* Public Metal subset used for offline syntax checks. Do not rely on enum values. */
 #import <Foundation/Foundation.h>
 typedef NSUInteger MTLPixelFormat;
-enum { MTLPixelFormatInvalid, MTLPixelFormatRGBA8Unorm, MTLPixelFormatBGRA8Unorm, MTLPixelFormatRGBA8Unorm_sRGB, MTLPixelFormatBGRA8Unorm_sRGB, MTLPixelFormatR8Unorm, MTLPixelFormatDepth32Float, MTLPixelFormatDepth16Unorm };
+enum { MTLPixelFormatInvalid=0, MTLPixelFormatA8Unorm=1, MTLPixelFormatR8Unorm=10, MTLPixelFormatR16Unorm=20, MTLPixelFormatR16Float=25,
+MTLPixelFormatRG8Unorm=30, MTLPixelFormatR32Float=55, MTLPixelFormatRG16Unorm=60, MTLPixelFormatRG16Float=65, MTLPixelFormatRGBA8Unorm=70,
+MTLPixelFormatRGBA8Unorm_sRGB=71, MTLPixelFormatBGRA8Unorm=80, MTLPixelFormatBGRA8Unorm_sRGB=81, MTLPixelFormatRGB10A2Unorm=90,
+MTLPixelFormatRG11B10Float=92, MTLPixelFormatBGR10A2Unorm=94, MTLPixelFormatRGBA16Unorm=110, MTLPixelFormatRGBA16Float=115,
+MTLPixelFormatRGBA32Float=125, MTLPixelFormatDepth16Unorm=250, MTLPixelFormatDepth32Float=252, MTLPixelFormatStencil8=253, MTLPixelFormatDepth32Float_Stencil8=260 };
 typedef NSUInteger MTLTextureType;
 enum { MTLTextureType1D, MTLTextureType2D, MTLTextureType2DArray, MTLTextureType2DMultisample, MTLTextureType3D, MTLTextureTypeCube };
 typedef NSUInteger MTLTextureUsage;
@@ -56,7 +74,6 @@ enum { MTLFeatureSetmacOS_GPUFamily1_v1 };
 typedef NSUInteger MTLPrimitiveTopologyClass;
 enum { MTLPrimitiveTopologyClassUnspecified, MTLPrimitiveTopologyClassPoint, MTLPrimitiveTopologyClassLine, MTLPrimitiveTopologyClassTriangle };
 typedef NSUInteger MTLPurgeableState;
-enum { MTLPurgeableStateKeepCurrent, MTLPurgeableStateNonVolatile, MTLPurgeableStateVolatile, MTLPurgeableStateEmpty };
 typedef NSUInteger MTLMutability;
 enum { MTLMutabilityDefault, MTLMutabilityMutable, MTLMutabilityImmutable };
 typedef NSUInteger MTLDepthClipMode;
@@ -67,7 +84,7 @@ typedef NSUInteger MTLSamplerBorderColor;
 enum { MTLSamplerBorderColorTransparentBlack, MTLSamplerBorderColorOpaqueBlack, MTLSamplerBorderColorOpaqueWhite };
 typedef NSUInteger MTLResourceOptions, MTLPipelineOption, MTLBlitOption;
 enum { MTLResourceCPUCacheModeDefaultCache=0, MTLResourceCPUCacheModeWriteCombined=1,
-MTLResourceStorageModeShared=0, MTLResourceStorageModeManaged=16, MTLResourceStorageModePrivate=32,
+MTLResourceStorageModeShared=0, MTLResourceStorageModeManaged=16, MTLResourceStorageModePrivate=32, MTLResourceStorageModeMemoryless=48,
 MTLResourceCPUCacheModeShift=0, MTLResourceCPUCacheModeMask=15, MTLResourceStorageModeShift=4,
 MTLResourceStorageModeMask=240, MTLResourceHazardTrackingModeMask=768, MTLResourceHazardTrackingModeShift=8,
 MTLResourceHazardTrackingModeDefault=0, MTLResourceHazardTrackingModeUntracked=256, MTLResourceHazardTrackingModeTracked=512,
@@ -117,7 +134,7 @@ typedef void (^MTLNewComputePipelineStateWithReflectionCompletionHandler)(id<MTL
 @property(copy) NSString *label;
 @end
 typedef NSUInteger MTLStencilOperation;
-enum { MTLStencilOperationKeep };
+enum { MTLStencilOperationKeep, MTLStencilOperationZero, MTLStencilOperationReplace, MTLStencilOperationDecrementWrap=7 };
 /* A fresh one compares Always and keeps everything. Declarations cannot show
  * that; metal/tests/descriptors.m checks it against Apple's class on the Mac. */
 @interface MTLStencilDescriptor : NSObject
@@ -205,7 +222,31 @@ enum { MTLStencilOperationKeep };
 @property BOOL supportIndirectCommandBuffers;
 @end
 
+@protocol MTLFence <NSObject>
+@end
+@protocol MTLEvent <NSObject>
+@end
+@interface MTLSharedEventListener:NSObject
+@property(readonly) dispatch_queue_t dispatchQueue;
+- (instancetype)initWithDispatchQueue:(dispatch_queue_t)queue;
+@end
+typedef void (^MTLSharedEventNotificationBlock)(id<MTLSharedEvent>,uint64_t);
+@protocol MTLSharedEvent <MTLEvent>
+@property uint64_t signaledValue;
+- (MTLSharedEventHandle *)newSharedEventHandle;
+- (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)v block:(MTLSharedEventNotificationBlock)b;
+@end
+@protocol MTLHeap <NSObject>
+@property(readonly) NSUInteger size,usedSize,currentAllocatedSize;
+- (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)a;
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)s;
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)n options:(MTLResourceOptions)o;
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d;
+@end
 @protocol MTLDevice <NSObject>
+- (id<MTLEvent>)newEvent;
+- (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)n options:(MTLResourceOptions)o;
+- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)d;
 @property(readonly) NSString *name;
 @property(readonly) uint64_t registryID,recommendedMaxWorkingSetSize;
 @property(readonly) NSUInteger maxBufferLength,currentAllocatedSize;
@@ -230,10 +271,20 @@ enum { MTLStencilOperationKeep };
 - (id<MTLLibrary>)newLibraryWithSource:(NSString *)s options:(MTLCompileOptions *)o error:(NSError **)err;
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)err;
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)f error:(NSError **)err;
+
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d
+    options:(MTLPipelineOption)o reflection:(MTLAutoreleasedRenderPipelineReflection *)r error:(NSError **)e;
+- (id<MTLFence>)newFence;
+- (id<MTLSharedEvent>)newSharedEvent;
+- (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)d;
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)s plane:(NSUInteger)p;
 @end
 id<MTLDevice> MTLCreateSystemDefaultDevice(void);
 NSArray<id<MTLDevice>> *MTLCopyAllDevices(void);
 @protocol MTLResource <NSObject>
+@property(readonly) id<MTLHeap> heap;
+- (void)makeAliasable;
+- (BOOL)isAliasable;
 @property(readonly) id<MTLDevice> device;
 @property(copy) NSString *label;
 @property(readonly) MTLStorageMode storageMode;
@@ -253,8 +304,19 @@ NSArray<id<MTLDevice>> *MTLCopyAllDevices(void);
 @property(readonly) MTLTextureUsage usage;
 @property(readonly) NSUInteger width,height,depth,mipmapLevelCount,arrayLength,sampleCount;
 @property(readonly,getter=isFramebufferOnly) BOOL framebufferOnly;
+- (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)m slice:(NSUInteger)s withBytes:(const void *)p
+    bytesPerRow:(NSUInteger)n bytesPerImage:(NSUInteger)b;
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)m withBytes:(const void *)p bytesPerRow:(NSUInteger)b;
 - (void)getBytes:(void *)p bytesPerRow:(NSUInteger)b fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)m;
+
+- (void)getBytes:(void *)p bytesPerRow:(NSUInteger)n bytesPerImage:(NSUInteger)b
+    fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)m slice:(NSUInteger)s;
+@property(readonly) IOSurfaceRef iosurface;
+@property(readonly) NSUInteger iosurfacePlane;
+@property(readonly) id<MTLTexture> parentTexture;
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)f;
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)f textureType:(MTLTextureType)t
+    levels:(NSRange)l slices:(NSRange)s;
 @end
 @protocol MTLLibrary <NSObject>
 @property(readonly) id<MTLDevice> device;
@@ -306,6 +368,11 @@ typedef void (^MTLDrawablePresentedHandler)(id<MTLDrawable>);
 @property(readonly) NSError *error;
 @property(copy) NSString *label;
 - (void)enqueue;
+@property(readonly) double GPUStartTime,GPUEndTime;
+- (void)encodeSignalEvent:(id<MTLEvent>)e value:(uint64_t)v;
+- (void)encodeWaitForEvent:(id<MTLEvent>)e value:(uint64_t)v;
+- (void)pushDebugGroup:(NSString *)s;
+- (void)popDebugGroup;
 - (void)commit;
 - (void)waitUntilCompleted;
 - (void)waitUntilScheduled;
@@ -322,6 +389,12 @@ typedef void (^MTLDrawablePresentedHandler)(id<MTLDrawable>);
 - (void)endEncoding;
 @end
 @protocol MTLRenderCommandEncoder <MTLCommandEncoder>
+- (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i;
+- (void)setStencilReferenceValue:(uint32_t)v;
+- (void)setDepthStoreAction:(MTLStoreAction)a;
+- (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a;
+- (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)s;
+- (void)waitForFence:(id<MTLFence>)f beforeStages:(MTLRenderStages)s;
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)s;
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)s;
 - (void)setViewport:(MTLViewport)v;
@@ -349,12 +422,35 @@ typedef void (^MTLDrawablePresentedHandler)(id<MTLDrawable>);
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)p indexCount:(NSUInteger)n indexType:(MTLIndexType)t indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o;
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)p indexCount:(NSUInteger)n indexType:(MTLIndexType)t indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o instanceCount:(NSUInteger)c;
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)p indexCount:(NSUInteger)n indexType:(MTLIndexType)t indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o instanceCount:(NSUInteger)c baseVertex:(NSInteger)v baseInstance:(NSUInteger)i;
+
+- (void)setViewports:(const MTLViewport *)v count:(NSUInteger)n;
+- (void)setScissorRects:(const MTLScissorRect *)s count:(NSUInteger)n;
 @end
 @protocol MTLBlitCommandEncoder <MTLCommandEncoder>
+- (void)generateMipmapsForTexture:(id<MTLTexture>)t;
+- (void)synchronizeTexture:(id<MTLTexture>)t slice:(NSUInteger)s level:(NSUInteger)l;
+- (void)updateFence:(id<MTLFence>)f;
+- (void)waitForFence:(id<MTLFence>)f;
+- (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)o
+     sourceSize:(MTLSize)n toTexture:(id<MTLTexture>)dst destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)d;
+- (void)copyFromBuffer:(id<MTLBuffer>)b sourceOffset:(NSUInteger)off sourceBytesPerRow:(NSUInteger)row sourceBytesPerImage:(NSUInteger)pitch
+     sourceSize:(MTLSize)n toTexture:(id<MTLTexture>)t destinationSlice:(NSUInteger)s destinationLevel:(NSUInteger)l destinationOrigin:(MTLOrigin)o;
+- (void)copyFromTexture:(id<MTLTexture>)t sourceSlice:(NSUInteger)s sourceLevel:(NSUInteger)l sourceOrigin:(MTLOrigin)o sourceSize:(MTLSize)n
+     toBuffer:(id<MTLBuffer>)b destinationOffset:(NSUInteger)off destinationBytesPerRow:(NSUInteger)row destinationBytesPerImage:(NSUInteger)pitch;
+- (void)copyFromBuffer:(id<MTLBuffer>)b sourceOffset:(NSUInteger)off sourceBytesPerRow:(NSUInteger)row
+        sourceBytesPerImage:(NSUInteger)pitch sourceSize:(MTLSize)n toTexture:(id<MTLTexture>)t
+        destinationSlice:(NSUInteger)s destinationLevel:(NSUInteger)l destinationOrigin:(MTLOrigin)o options:(MTLBlitOption)opts;
+- (void)copyFromTexture:(id<MTLTexture>)t sourceSlice:(NSUInteger)s sourceLevel:(NSUInteger)l sourceOrigin:(MTLOrigin)o
+        sourceSize:(MTLSize)n toBuffer:(id<MTLBuffer>)b destinationOffset:(NSUInteger)off destinationBytesPerRow:(NSUInteger)row
+        destinationBytesPerImage:(NSUInteger)pitch options:(MTLBlitOption)opts;
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)o toBuffer:(id<MTLBuffer>)dst destinationOffset:(NSUInteger)d size:(NSUInteger)n;
 - (void)copyFromTexture:(id<MTLTexture>)src toTexture:(id<MTLTexture>)dst;
 - (void)fillBuffer:(id<MTLBuffer>)b range:(NSRange)r value:(uint8_t)v;
 - (void)synchronizeResource:(id<MTLResource>)r;
+
+- (void)copyFromTexture:(id<MTLTexture>)a sourceSlice:(NSUInteger)s sourceLevel:(NSUInteger)l
+    toTexture:(id<MTLTexture>)b destinationSlice:(NSUInteger)d destinationLevel:(NSUInteger)i
+    sliceCount:(NSUInteger)n levelCount:(NSUInteger)m;
 @end
 
 @protocol MTLComputeCommandEncoder <MTLCommandEncoder>

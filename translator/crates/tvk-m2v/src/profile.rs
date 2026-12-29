@@ -65,6 +65,10 @@ pub fn device() -> Result<Device, metal2vulkan::error::Error> {
     l.max_fragment_input_components = 64;
     l.max_fragment_output_attachments = 8;
     l.max_color_attachments = 8;
+    l.min_texel_offset = -8;
+    l.max_texel_offset = 7;
+    l.min_texel_gather_offset = -8;
+    l.max_texel_gather_offset = 7;
     let one = vk::SampleCountFlags::from_raw(1);
     l.framebuffer_color_sample_counts = one;
     l.framebuffer_depth_sample_counts = one;
@@ -80,9 +84,22 @@ pub fn device() -> Result<Device, metal2vulkan::error::Error> {
         F::B8G8R8A8_UNORM,
         F::R8G8B8A8_SRGB,
         F::B8G8R8A8_SRGB,
+        F::R8_UNORM,
+        F::R8G8_UNORM,
+        F::R16_UNORM,
+        F::R16_SFLOAT,
+        F::R16G16_UNORM,
+        F::R16G16_SFLOAT,
+        F::R32_SFLOAT,
+        F::A2B10G10R10_UNORM_PACK32,
+        F::A2R10G10B10_UNORM_PACK32,
+        F::B10G11R11_UFLOAT_PACK32,
+        F::R16G16B16A16_UNORM,
+        F::R16G16B16A16_SFLOAT,
+        F::R32G32B32A32_SFLOAT,
         F::D32_SFLOAT,
     ] {
-        let flags = if f == F::D32_SFLOAT {
+        let mut flags = if f == F::D32_SFLOAT {
             B::DEPTH_STENCIL_ATTACHMENT
         } else {
             B::COLOR_ATTACHMENT
@@ -90,6 +107,10 @@ pub fn device() -> Result<Device, metal2vulkan::error::Error> {
                 | B::SAMPLED_IMAGE
                 | B::SAMPLED_IMAGE_FILTER_LINEAR
         };
+        // tvk_format.c marks these N (render and sample, no fixed-function blending).
+        if matches!(f, F::R16_UNORM | F::R16G16_UNORM | F::R16G16B16A16_UNORM) {
+            flags = B::COLOR_ATTACHMENT | B::SAMPLED_IMAGE | B::SAMPLED_IMAGE_FILTER_LINEAR;
+        }
         let mut p = FormatProperties::from_legacy(
             B::empty(),
             flags,

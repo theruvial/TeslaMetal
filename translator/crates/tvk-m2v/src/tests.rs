@@ -12,6 +12,13 @@ unsafe fn open(data: &[u8], name: &str, stage: u32) -> *mut Lib {
     lib
 }
 fn render(v: &str, f: &str) {
+    render_targets(v, f, None)
+}
+#[test]
+fn sparse_color_attachments_preserve_slot_seven() {
+    render_targets("flat", "color", Some([70, 0, 0, 0, 0, 0, 0, 80]))
+}
+fn render_targets(v: &str, f: &str, formats: Option<[u32; 8]>) {
     unsafe {
         let file = |name: &str| std::fs::read(format!("../../../metal/tests/{name}.air")).unwrap();
         let vertex = open(&file(v), &format!("{v}_v"), 1);
@@ -25,7 +32,18 @@ fn render(v: &str, f: &str) {
         desc.attrs[1] = [31, 16, 0];
         desc.layouts[0] = [32, 1, 1];
         let mut err = [0; 1024];
-        let p = tvk_m2v_render(vertex, 0, fragment, 0, &desc, err.as_mut_ptr());
+        let p = if let Some(formats) = formats {
+            let mut compile = |slots: &[u32; 8]| tvk_m2v_render_targets(
+                vertex, 0, ptr::null(), 0, fragment, 0, ptr::null(), 0,
+                &desc, slots, err.as_mut_ptr(),
+            );
+            let mut bad = formats;
+            bad[7] = u32::MAX;
+            assert!(compile(&bad).is_null());
+            compile(&formats)
+        } else {
+            tvk_m2v_render(vertex, 0, fragment, 0, &desc, err.as_mut_ptr())
+        };
         tvk_m2v_close(vertex);
         tvk_m2v_close(fragment);
         assert!(!p.is_null(), "{:?}", CStr::from_ptr(err.as_ptr()));
@@ -43,6 +61,9 @@ fn render(v: &str, f: &str) {
             assert_eq!(*o.bindings, [1, 0, 2, 15, 16, u32::MAX]);
             assert_eq!(*o.bindings.add(1), [1, 2, 0, 16, 16, u32::MAX]);
             assert_eq!(o.npush, 3);
+            // Tesla names textures at compile time: both descriptor indices must be constants,
+            // texture 0 and sampler 1 (`tesla_heap_index`, and imageSlot/samplerSlot in Sampler.h).
+            assert_eq!(heap_indices(&o.fragment), [(0, Some(0)), (2, Some(1))]);
         }
         tvk_m2v_free(p);
     }
@@ -133,4 +154,50 @@ fn a_32_bit_integer_format_is_still_refused_for_a_float_attribute() {
     for format in 32..=39 {
         assert!(flat_with_vertex_format(format).is_err(), "{format}");
     }
+}
+
+#[test]
+fn alpha_only_target_translates() {
+    render_targets("flat", "color", Some([1, 0, 0, 0, 0, 0, 0, 0]))
+}
+
+/// Every access into a descriptor array of set 1: its binding, and its index if constant.
+unsafe fn heap_indices(m: &Module) -> Vec<(u32, Option<u32>)> {
+    let words = std::slice::from_raw_parts(m.words, m.bytes / 4);
+    let (mut set1, mut binding, mut constant, mut inserted) = (
+        Vec::new(),
+        std::collections::HashMap::new(),
+        std::collections::HashMap::<u32, u32>::new(),
+        std::collections::HashMap::<u32, u32>::new(),
+    );
+    let mut out = Vec::new();
+    let mut at = 5;
+    while at < words.len() {
+        let n = (words[at] >> 16) as usize;
+        let w = &words[at..at + n];
+        match w[0] & 65535 {
+            71 if w[2] == 34 && w[3] == 1 => set1.push(w[1]),
+            71 if w[2] == 33 => {
+                binding.insert(w[1], w[3]);
+            }
+            43 if n == 4 => {
+                constant.insert(w[2], w[3]);
+            }
+            // The ID is the pushed pair with its low word replaced: follow the word back out.
+            82 if n == 6 && w[5] == 0 => {
+                inserted.insert(w[2], w[3]);
+            }
+            81 if n == 5 && w[4] == 0 => {
+                if let Some(c) = inserted.get(&w[3]).and_then(|v| constant.get(v)).copied() {
+                    constant.insert(w[2], c);
+                }
+            }
+            65 | 66 if set1.contains(&w[3]) => {
+                out.push((binding[&w[3]], constant.get(&w[4]).copied()))
+            }
+            _ => {}
+        }
+        at += n;
+    }
+    out
 }

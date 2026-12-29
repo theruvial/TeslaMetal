@@ -29,7 +29,7 @@ flags=['--target=x86_64-apple-macos12','-march=core2','-fvisibility=hidden','-fn
 if args.cross:
     flags+=['-DTVK_CROSS','-O0','-Ibuild-tools/standins']
 else:
-    flags+=['-O1','-isysroot',subprocess.check_output(['xcrun','--sdk','macosx','--show-sdk-path'],text=True).strip()]
+    flags+=['-O2','-isysroot',subprocess.check_output(['xcrun','--sdk','macosx','--show-sdk-path'],text=True).strip()]
 sources=sorted(p for d in ['driver','backend','generated','mesa'] for p in Path(d).rglob('*')
                if p.parent != Path('driver/checks') and p.suffix in {'.c','.cpp','.m'} and p.as_posix() not in {'driver/tvk_drm.c','driver/tvk_platform_iokit.c'}
                and (p.parts[0]!='backend' or p.name.startswith('tvk_')) and re.search(args.only,p.as_posix()))

@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: MIT
  * Run probes in increasing order of GPU risk. Stop on the first failure. */
 #include "render.h"
+#import <dispatch/dispatch.h>
 #include "reference.h"
+#import <IOSurface/IOSurface.h>
 extern id<MTLDevice> TVKMetalCreateDevice(void);
 
 static int copy_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
@@ -21,6 +23,62 @@ static int copy_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
         if (done.status==MTLCommandBufferStatusCompleted) completions++;
     }];
     return submit(cmd) && completions==1 && !memcmp(want,b.contents,sizeof want);
+}
+
+static int signaled(dispatch_semaphore_t sem,int milliseconds)
+{
+    return !dispatch_semaphore_wait(sem,dispatch_time(DISPATCH_TIME_NOW,milliseconds*NSEC_PER_MSEC));
+}
+
+// Hold completion one while dropping the caller's references to the second
+// command and its buffer. Commit four must wait until a slot is released.
+static int flight_probe(id<MTLDevice> d)
+{
+    id<MTLCommandQueue> q=[d newCommandQueueWithMaxCommandBufferCount:3];
+    id<MTLCommandBuffer> first=[q commandBuffer], third=[q commandBuffer], fourth=[q commandBuffer];
+    if (!first || !third || !fourth) return 0;
+    dispatch_semaphore_t entered=dispatch_semaphore_create(0), resume=dispatch_semaphore_create(0);
+    dispatch_semaphore_t trying=dispatch_semaphore_create(0), returned=dispatch_semaphore_create(0);
+    __block int order=0;
+    [first addScheduledHandler:^(id<MTLCommandBuffer> c){
+        if (c.status==MTLCommandBufferStatusScheduled) order=1;
+    }];
+    [first addCompletedHandler:^(id<MTLCommandBuffer> c){
+        dispatch_semaphore_signal(entered);
+        if (signaled(resume,5000) && order==1 && !c.error) order=2;
+    }];
+    [first commit];
+    if (!signaled(entered,5000)) return 0;
+    [first waitUntilScheduled];
+    __weak id<MTLBuffer> borrowed;
+    @autoreleasepool {
+        unsigned bytes=0;
+        id<MTLBuffer> b=shared(d,&bytes,sizeof bytes);
+        borrowed=b;
+        id<MTLCommandBuffer> second=[q commandBuffer];
+        id<MTLBlitCommandEncoder> e=[second blitCommandEncoder];
+        if (!b || !e) { dispatch_semaphore_signal(resume); return 0; }
+        [e fillBuffer:b range:NSMakeRange(0,4) value:0x42];
+        [e endEncoding];
+        [second addCompletedHandler:^(id<MTLCommandBuffer> c){
+            id<MTLBuffer> live=borrowed;
+            if (!c.error && order==2 && live && *(unsigned *)live.contents==0x42424242) order=3;
+        }];
+        [second commit];
+    }
+    [third addCompletedHandler:^(id<MTLCommandBuffer> c){ if (!c.error && order==3) order=4; }];
+    [fourth addCompletedHandler:^(id<MTLCommandBuffer> c){ if (!c.error && order==4) order=5; }];
+    [third commit];
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),^{
+        dispatch_semaphore_signal(trying);
+        [fourth commit];
+        dispatch_semaphore_signal(returned);
+    });
+    int blocked=signaled(trying,2000) && !signaled(returned,100) && borrowed!=nil;
+    dispatch_semaphore_signal(resume);
+    if (!blocked || !signaled(returned,5000)) return 0;
+    [fourth waitUntilCompleted];
+    return order==5 && !fourth.error;
 }
 
 static int pixels(id<MTLDevice> d,id<MTLCommandQueue> q,enum probe k)
@@ -85,16 +143,191 @@ static int pixels(id<MTLDevice> d,id<MTLCommandQueue> q,enum probe k)
     return verify(k,actual);
 }
 
+// Video surfaces keep brightness and colour in two planes. Read each one through
+// the chip, unchanged, then changed: an unchanged surface is not uploaded again,
+// so a stale copy would show in the third round.
+static int planes_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
+{
+    NSDictionary *luma=@{@"IOSurfacePlaneWidth":@8,@"IOSurfacePlaneHeight":@4,@"IOSurfacePlaneBytesPerElement":@1,
+        @"IOSurfacePlaneBytesPerRow":@64,@"IOSurfacePlaneOffset":@0,@"IOSurfacePlaneSize":@256};
+    NSDictionary *chroma=@{@"IOSurfacePlaneWidth":@4,@"IOSurfacePlaneHeight":@2,@"IOSurfacePlaneBytesPerElement":@2,
+        @"IOSurfacePlaneBytesPerRow":@64,@"IOSurfacePlaneOffset":@256,@"IOSurfacePlaneSize":@128};
+    NSDictionary *props=@{(__bridge NSString *)kIOSurfaceWidth:@8,(__bridge NSString *)kIOSurfaceHeight:@4,
+        (__bridge NSString *)kIOSurfacePixelFormat:@((uint32_t)'420f'),@"IOSurfaceAllocSize":@4096,
+        @"IOSurfacePlaneInfo":@[luma,chroma]};
+    IOSurfaceRef s=IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    if (!s || IOSurfaceGetPlaneCount(s)!=2) return 0;
+    id<MTLTexture> t[2];
+    for (int i=0;i<2;i++) {
+        MTLTextureDescriptor *desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
+            i?MTLPixelFormatRG8Unorm:MTLPixelFormatR8Unorm width:i?4:8 height:i?2:4 mipmapped:NO];
+        desc.storageMode=MTLStorageModeShared;
+        desc.usage=MTLTextureUsageShaderRead;
+        t[i]=[d newTextureWithDescriptor:desc iosurface:s plane:i];
+        if (!t[i] || t[i].iosurfacePlane!=(NSUInteger)i) return 0;
+    }
+    int ok=1;
+    for (int round=0;round<3 && ok;round++) {
+        uint8_t mark=round==2?0x70:0x10, zero[48]={0};
+        if (round!=1) {
+            if (IOSurfaceLock(s,0,NULL)) return 0;
+            for (int i=0;i<2;i++) for (int y=0;y<(i?2:4);y++) for (int x=0;x<8;x++)
+                ((uint8_t *)IOSurfaceGetBaseAddressOfPlane(s,i))[y*IOSurfaceGetBytesPerRowOfPlane(s,i)+x]=mark+i*0x40+y*8+x;
+            if (IOSurfaceUnlock(s,0,NULL)) return 0;
+        }
+        id<MTLBuffer> b=shared(d,zero,sizeof zero);
+        id<MTLCommandBuffer> cmd=[q commandBuffer];
+        id<MTLBlitCommandEncoder> blit=[cmd blitCommandEncoder];
+        for (int i=0;i<2;i++)
+            [blit copyFromTexture:t[i] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                sourceSize:MTLSizeMake(i?4:8,i?2:4,1) toBuffer:b destinationOffset:i*32
+                destinationBytesPerRow:8 destinationBytesPerImage:i?16:32];
+        [blit endEncoding];
+        if (!submit(cmd)) return 0;
+        const uint8_t *got=b.contents;
+        for (int i=0;i<2;i++) for (int y=0;y<(i?2:4);y++) for (int x=0;x<8;x++)
+            ok&=got[i*32+y*8+x]==(uint8_t)(mark+i*0x40+y*8+x);
+        if (!ok) fprintf(stderr,"planes round %d differs\n",round);
+    }
+    CFRelease(s);
+    return ok;
+}
+
+// Encode both commands first. An external change before submission must be
+// visible through the view. The second completion must see stored BGRA bytes.
+static int desktop_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
+{
+    if (![d supportsTextureSampleCount:1] || [d supportsTextureSampleCount:4] ||
+        ![d newSharedEvent] || ![d newFence] || [d newHeapWithDescriptor:[MTLHeapDescriptor new]]) return 0;
+    NSDictionary *props=@{(__bridge NSString *)kIOSurfaceWidth:@8,
+        (__bridge NSString *)kIOSurfaceHeight:@4, (__bridge NSString *)kIOSurfaceBytesPerElement:@4,
+        (__bridge NSString *)kIOSurfaceBytesPerRow:@64, (__bridge NSString *)kIOSurfacePixelFormat:@((uint32_t)'BGRA')};
+    IOSurfaceRef s=IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    if (!s) return 0;
+    MTLTextureDescriptor *desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        width:8 height:4 mipmapped:NO];
+    desc.storageMode=MTLStorageModeShared;
+    desc.usage=MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget|MTLTextureUsagePixelFormatView;
+    __attribute__((objc_precise_lifetime)) id<MTLTexture> t=[d newTextureWithDescriptor:desc iosurface:s plane:0];
+    id<MTLTexture> bad=[d newTextureWithDescriptor:desc iosurface:s plane:1];
+    CFRelease(s);
+    if (!t || bad || t.iosurface!=s || t.iosurfacePlane) return 0;
+    id<MTLTexture> v=[t newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2D
+        levels:NSMakeRange(0,1) slices:NSMakeRange(0,1)];
+    if (!v || v.parentTexture!=t || v.iosurface!=s || ![t newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm]) return 0;
+    id<MTLTexture> snapshot=image2d(d,t.pixelFormat,8,4,MTLTextureUsageShaderRead);
+    uint8_t zero[16]={0};
+    id<MTLBuffer> b=shared(d,zero,sizeof zero);
+    id<MTLCommandBuffer> first=[q commandBuffer], second=[q commandBuffer];
+    id<MTLBlitCommandEncoder> blit=[first blitCommandEncoder];
+    if (!snapshot || !b || !blit || !second) return 0;
+    [blit copyFromTexture:v sourceSlice:0 sourceLevel:0 toTexture:snapshot destinationSlice:0
+        destinationLevel:0 sliceCount:1 levelCount:1];
+    [blit fillBuffer:b range:NSMakeRange(4,8) value:0x5a];
+    [blit endEncoding];
+    id<MTLRenderCommandEncoder> draw=[second renderCommandEncoderWithDescriptor:pass(v,nil)];
+    if (!draw) return 0;
+    MTLViewport vp={0,0,8,4,0,1};
+    MTLScissorRect rect={2,1,4,2};
+    MTLRenderPipelineDescriptor *pd=pipeline_descriptor(d,v.pixelFormat,0,0,1);
+    if (!pd) return 0;
+    pd.colorAttachments[0].sourceRGBBlendFactor=MTLBlendFactorOne;
+    NSError *error=nil;
+    id<MTLRenderPipelineState> pipelineState=[d newRenderPipelineStateWithDescriptor:pd
+        options:MTLPipelineOptionNone reflection:NULL error:&error];
+    // Oversized triangle covers the viewport. Only the center rectangle changes.
+    struct point vertices[]={
+        {{-1,-1,.5,1},{.5,0,0,.5}},{{3,-1,.5,1},{.5,0,0,.5}},{{-1,3,.5,1},{.5,0,0,.5}}
+    };
+    id<MTLBuffer> vb=shared(d,vertices,sizeof vertices);
+    if (!pipelineState || error || !vb) return 0;
+    [draw setRenderPipelineState:pipelineState];
+    [draw setVertexBuffer:vb offset:0 atIndex:0];
+    [draw setViewports:&vp count:1];
+    [draw setScissorRects:&rect count:1];
+    [draw drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [draw endEncoding];
+    if (IOSurfaceLock(s,0,NULL)) return 0;
+    size_t pitch=IOSurfaceGetBytesPerRow(s);
+    memset(IOSurfaceGetBaseAddress(s),0x37,4*pitch);
+    if (IOSurfaceUnlock(s,0,NULL)) return 0;
+    __block int order=0;
+    [first addCompletedHandler:^(id<MTLCommandBuffer> cmd){
+        if (cmd.status==MTLCommandBufferStatusCompleted && order==0) order=1;
+    }];
+    [second addCompletedHandler:^(id<MTLCommandBuffer> cmd){
+        uint8_t pixel[4]={0};
+        [t getBytes:pixel bytesPerRow:4 bytesPerImage:0 fromRegion:MTLRegionMake2D(7,3,1,1) mipmapLevel:0 slice:0];
+        if (cmd.status==MTLCommandBufferStatusCompleted && order==1 &&
+            !memcmp(pixel,(uint8_t[]){255,0,0,255},4)) order=2;
+    }];
+    [first commit];
+    [second commit];
+    [second waitUntilCompleted];
+    if (first.error || second.error || order!=2) return 0;
+    memset(zero+4,0x5a,8);
+    if (memcmp(b.contents,zero,sizeof zero)) return 0;
+    uint8_t copy[128]={0};
+    [snapshot getBytes:copy bytesPerRow:32 fromRegion:MTLRegionMake2D(0,0,8,4) mipmapLevel:0];
+    for (unsigned i=0;i<sizeof copy;i++) if (copy[i]!=0x37) return 0;
+    if (IOSurfaceLock(s,kIOSurfaceLockReadOnly,NULL)) return 0;
+    const uint8_t *data=IOSurfaceGetBaseAddress(s);
+    int ok=1;
+    for (size_t y=0;y<4;y++) {
+        const uint8_t *row=data+y*pitch;
+        for (size_t x=0;x<8;x++) {
+            const uint8_t *p=row+x*4;
+            if (x>=2 && x<6 && y>=1 && y<3) {
+                if (p[0]<127 || p[0]>128 || p[1] || p[2]<127 || p[2]>128 || p[3]!=255) ok=0;
+            } else if (memcmp(p,(uint8_t[]){255,0,0,255},4)) ok=0;
+        }
+        for (size_t x=32;x<pitch;x++) if (row[x]!=0x37) ok=0;
+    }
+    return !IOSurfaceUnlock(s,kIOSurfaceLockReadOnly,NULL) && ok;
+}
+
+#include "compositor.inc"
+#include "round2.inc"
+
 /* An optional probe name stops the run after it, so each GPU step can be run alone. */
 int main(int argc,char **argv)
 {
     @autoreleasepool {
+        const struct {const char *name;int (*run)(id<MTLDevice>,id<MTLCommandQueue>);} extra[]={
+            {"heaps",heaps_probe},{"events",events_probe},{"commands",commands_probe},
+            {"passes",passes_probe},{"blits",blits_probe},
+            {"views",views_probe},{"faces",faces_probe},{"alpha",alpha_probe},
+            {"stencil",stencil_probe},{"samplers",samplers_probe},{"formats",formats_probe}
+        };
+        for(unsigned i=0;argc==2&&i<sizeof extra/sizeof *extra;i++)if(!strcmp(argv[1],extra[i].name)){
+            id<MTLDevice> d=TVKMetalCreateDevice();
+            int ok=d&&extra[i].run(d,[d newCommandQueue]);
+            printf("{\"test\":\"%s\",\"pass\":%s}\n",argv[1],ok?"true":"false");
+            return !ok;
+        }
+        if (argc==2 && !strcmp(argv[1],"flight")) {
+            int ok=flight_probe(TVKMetalCreateDevice());
+            printf("{\"test\":\"flight\",\"pass\":%s}\n",ok?"true":"false");
+            return !ok;
+        }
+        if (argc==2 && !strcmp(argv[1],"planes")) {
+            id<MTLDevice> d=TVKMetalCreateDevice();
+            int ok=d && planes_probe(d,[d newCommandQueue]);
+            printf("{\"test\":\"planes\",\"pass\":%s}\n",ok?"true":"false");
+            return !ok;
+        }
+        if (argc==2 && !strcmp(argv[1],"desktop")) {
+            id<MTLDevice> d=TVKMetalCreateDevice();
+            int ok=desktop_probe(d,[d newCommandQueue]);
+            printf("{\"test\":\"desktop\",\"pass\":%s}\n",ok?"true":"false");
+            return !ok;
+        }
         const char *names[]={"device","buffer_copy","clear","triangle","cube","texture","blend"};
         enum probe last=BLEND;
         if (argc>1) {
             for (last=DEVICE;last<=BLEND && strcmp(argv[1],names[last]);last++) {}
             if (argc>2 || last>BLEND) {
-                fprintf(stderr,"usage: tvk-metal-tests [device|buffer_copy|clear|triangle|cube|texture|blend]\n");
+                fprintf(stderr,"usage: tvk-metal-tests [planes|device|buffer_copy|clear|triangle|cube|texture|blend|desktop|flight|heaps|events|commands|passes|blits|views|faces|alpha|stencil|samplers|formats]\n");
                 return 2;
             }
         }

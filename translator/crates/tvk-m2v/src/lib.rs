@@ -2,18 +2,21 @@
 //! All views point into immutable heap allocations. The caller owns the handle lifetime.
 mod profile;
 use metal2vulkan::{
-    library::{FunctionStage, Library},
+    library::{FunctionConstantValue, FunctionConstantValues, FunctionStage, Library},
     metal,
     pipeline::*,
     vk, Budget,
 };
 use std::{
-    ffi::{c_char, CString},
+    ffi::{c_char, c_void, CStr, CString},
     panic::{catch_unwind, AssertUnwindSafe},
     ptr,
     time::{Duration, Instant},
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+/// `TVK_IN_TABLE` in tvk_m2v.h.
+const IN_TABLE: u32 = 1 << 31;
+
 fn budget() -> Budget {
     Budget::with_deadline(Instant::now().checked_add(Duration::from_secs(20)))
 }
@@ -74,6 +77,13 @@ pub struct Pipe {
     ranges: Vec<[u32; 3]>,
     push: Vec<[u32; 7]>,
     spec: Vec<[u32; 2]>,
+    samplers: Vec<SamplerOut>,
+}
+/// `TVKSamplerDesc` in tvk_m2v.h.
+#[repr(C)]
+pub struct SamplerOut {
+    words: [u32; 8],
+    lod: [f32; 2],
 }
 
 fn guarded<T>(error: *mut c_char, body: impl FnOnce() -> Result<T>) -> *mut T {
@@ -171,11 +181,47 @@ pub unsafe extern "C" fn tvk_m2v_free(pipe: *mut Pipe) {
     release(pipe)
 }
 
+#[repr(C)]
+pub struct Constant {
+    name: *const c_char,
+    bytes: *const u8,
+    index: u32,
+    ty: u32,
+    size: u32,
+}
+unsafe fn constants(list: *const Constant, n: usize) -> Result<FunctionConstantValues> {
+    let mut values = FunctionConstantValues::defaults();
+    if n > 4096 || (n != 0 && list.is_null()) {
+        return Err("invalid function constant list".into());
+    }
+    for i in 0..n {
+        let c = &*list.add(i);
+        if c.bytes.is_null() || c.size == 0 || c.size > 64 {
+            return Err("invalid function constant value".into());
+        }
+        let bytes = std::slice::from_raw_parts(c.bytes, c.size as usize);
+        let value = FunctionConstantValue::new(metal::DataType::try_from(c.ty)?, bytes);
+        values = if c.name.is_null() {
+            values.with_index(c.index, value)
+        } else {
+            values.with_name(CStr::from_ptr(c.name).to_str()?, value)
+        };
+    }
+    Ok(values)
+}
 unsafe fn source(lib: *const Lib, index: usize) -> Result<StageSource> {
+    specialized(lib, index, ptr::null(), 0)
+}
+unsafe fn specialized(
+    lib: *const Lib,
+    index: usize,
+    list: *const Constant,
+    n: usize,
+) -> Result<StageSource> {
     let library = &lib.as_ref().ok_or("missing shader library")?.library;
-    Ok(StageSource::Function(FunctionDescriptor::new(
-        library.function_at(index.try_into()?)?,
-    )))
+    let mut d = FunctionDescriptor::new(library.function_at(index.try_into()?)?);
+    d.constants = constants(list, n)?;
+    Ok(StageSource::Function(d))
 }
 #[no_mangle]
 pub unsafe extern "C" fn tvk_m2v_render(
@@ -186,13 +232,51 @@ pub unsafe extern "C" fn tvk_m2v_render(
     r: *const Render,
     error: *mut c_char,
 ) -> *mut Pipe {
+    tvk_m2v_render_constants(v, vi, ptr::null(), 0, f, fi, ptr::null(), 0, r, error)
+}
+#[no_mangle]
+pub unsafe extern "C" fn tvk_m2v_render_constants(
+    v: *const Lib,
+    vi: usize,
+    vc: *const Constant,
+    nvc: usize,
+    f: *const Lib,
+    fi: usize,
+    fc: *const Constant,
+    nfc: usize,
+    r: *const Render,
+    error: *mut c_char,
+) -> *mut Pipe {
+    tvk_m2v_render_targets(v, vi, vc, nvc, f, fi, fc, nfc, r, ptr::null(), error)
+}
+
+// Keep the original descriptor size for callers built against ABI 1.
+#[no_mangle]
+pub unsafe extern "C" fn tvk_m2v_render_targets(
+    v: *const Lib,
+    vi: usize,
+    vc: *const Constant,
+    nvc: usize,
+    f: *const Lib,
+    fi: usize,
+    fc: *const Constant,
+    nfc: usize,
+    r: *const Render,
+    formats: *const [u32; 8],
+    error: *mut c_char,
+) -> *mut Pipe {
     guarded(error, || {
         let r = r.as_ref().ok_or("missing render descriptor")?;
-        let mut d = RenderPipelineDescriptor::new(source(v, vi)?);
-        d.fragment = Some(source(f, fi)?);
-        d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(
-            metal::PixelFormat::try_from(r.color)?,
-        ));
+        let mut d = RenderPipelineDescriptor::new(specialized(v, vi, vc, nvc)?);
+        d.fragment = Some(specialized(f, fi, fc, nfc)?);
+        let single = [r.color, 0, 0, 0, 0, 0, 0, 0];
+        for (index, &format) in formats.as_ref().unwrap_or(&single).iter().enumerate() {
+            if format != 0 {
+                d.color_attachments[index] = Some(ColorAttachmentDescriptor::new(
+                    metal::PixelFormat::try_from(format)?,
+                ));
+            }
+        }
         if r.depth != 0 {
             d.depth_format = Some(metal::PixelFormat::try_from(r.depth)?)
         }
@@ -363,6 +447,7 @@ fn make_pipe(
     for r in layout.push_constants {
         p.ranges.push([r.stages.as_raw(), r.offset, r.size])
     }
+    let mut gaps = Vec::new();
     for stage in interface.push {
         let mask = match stage.stage {
             Stage::Vertex => 1,
@@ -371,8 +456,11 @@ fn make_pipe(
             _ => return Err("unsupported stage".into()),
         };
         for field in stage.fields {
-            let PushLoc::Push { offset } = field.loc else {
-                return Err("argument tables unsupported".into());
+            // Fields past the 128 byte push block live in a table the caller fills per draw.
+            let offset = match field.loc {
+                PushLoc::Push { offset } => offset,
+                PushLoc::ArgumentTable { offset } => offset | IN_TABLE,
+                _ => return Err("unsupported push location".into()),
             };
             use PushField::*;
             let (kind, i) = match field.field {
@@ -391,10 +479,40 @@ fn make_pipe(
                 TailWord => (8, 0),
                 TextureSize(s) => (9, s.index),
                 SlotBounds(s) => (10, s.index),
-                other => return Err(format!("unsupported push field {other:?}").into()),
+                ZeroAddress => (11, 0),
+                ArgumentTableAddress => (12, 0),
+                ConstantDataAddress => (13, 0),
+                ConstexprSampler(c) => {
+                    let device = profile::device()?;
+                    let d = c
+                        .constexpr_sampler(device.profile())?
+                        .ok_or("built-in sampler without a state")?;
+                    p.samplers.push(SamplerOut {
+                        words: [
+                            d.mag_filter.as_raw() as u32,
+                            d.min_filter.as_raw() as u32,
+                            d.mipmap_mode.as_raw() as u32,
+                            d.address_mode_u.as_raw() as u32,
+                            d.address_mode_v.as_raw() as u32,
+                            d.address_mode_w.as_raw() as u32,
+                            d.border_color.as_raw() as u32,
+                            d.compare.map_or(u32::MAX, |c| c.as_raw() as u32),
+                        ],
+                        lod: [d.min_lod, d.max_lod],
+                    });
+                    (14, p.samplers.len() as u32 - 1)
+                }
+                // Name every gap at once: each try on the real machine is slow.
+                other => {
+                    gaps.push(format!("{other:?}"));
+                    continue;
+                }
             };
             let mut alignment = 1;
             let mut minimum = 0;
+            if kind == 12 {
+                minimum = stage.argument_table_size;
+            }
             if let SlotGuestBase(s) = field.field {
                 if s.class == SlotClass::Buffer {
                     for d in &dependencies {
@@ -425,13 +543,15 @@ fn make_pipe(
                 .push([mask, offset, field.size, kind, i, alignment, minimum])
         }
     }
+    if !gaps.is_empty() {
+        return Err(format!("unsupported push fields {}", gaps.join(", ")).into());
+    }
     let v = &mut p.view;
     for s in &p.stages {
-        if s.constant_data.is_some()
-            || s.required_subgroup_size.is_some()
+        if s.required_subgroup_size.is_some()
             || s.stage_flags.as_raw() != 0
         {
-            return Err("unsupported shader constants or subgroup mode".into());
+            return Err("unsupported subgroup mode".into());
         }
         let m = Module {
             words: s.spirv.as_ptr(),
@@ -454,6 +574,15 @@ fn make_pipe(
                 },
                 SpecKey::FlatLocalSize => 4,
                 SpecKey::DeepThreadgroup | SpecKey::MultiRegion if c.default == 0 => continue,
+                // Off by default, and off is right for lines and triangles. A point of size 0
+                // is then drawn instead of skipped.
+                SpecKey::PointClass
+                | SpecKey::TexelBufferWords { .. }
+                | SpecKey::TextureRows { .. }
+                    if c.default == 0 =>
+                {
+                    continue
+                }
                 other => return Err(format!("unsupported specialization {other:?}").into()),
             };
             p.spec.push([c.id, kind])
@@ -473,6 +602,41 @@ fn make_pipe(
     v.spec = p.spec.as_ptr();
     v.nspec = p.spec.len();
     Ok(p)
+}
+/// # Safety
+/// `pipe` is live and `bytes` is writable.
+#[no_mangle]
+pub unsafe extern "C" fn tvk_m2v_constant_data(
+    pipe: *const Pipe,
+    stage: u32,
+    bytes: *mut usize,
+) -> *const c_void {
+    let found = (*pipe).stages.iter().find(|s| {
+        let mask = match s.stage {
+            vk::ShaderStage::VERTEX => 1,
+            vk::ShaderStage::FRAGMENT => 16,
+            _ => 32,
+        };
+        mask == stage
+    });
+    match found.and_then(|s| s.constant_data.as_ref()) {
+        Some(d) => {
+            *bytes = d.len();
+            d.as_ptr().cast()
+        }
+        None => {
+            *bytes = 0;
+            std::ptr::null()
+        }
+    }
+}
+/// # Safety
+/// `pipe` is live and `count` is writable.
+#[no_mangle]
+pub unsafe extern "C" fn tvk_m2v_samplers(pipe: *const Pipe, count: *mut usize) -> *const SamplerOut {
+    let list = &(*pipe).samplers;
+    *count = list.len();
+    list.as_ptr()
 }
 #[cfg(test)]
 mod tests;

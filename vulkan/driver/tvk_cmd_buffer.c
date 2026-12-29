@@ -210,6 +210,9 @@ tvk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer, const VkDependencyInfo *p
 {
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
    tvk_cmd_serialize(cmd);
+   /* Waiting alone leaves old texels in the texture cache. Same value as Mesa's
+    * nv50 texture barrier. WindowServer samples its target mid-pass (2026-12-28). */
+   tvk_cmd_1(cmd, TVK_SUBC_3D, NV50_3D_TEX_CACHE_CTL, 0x20);
 }
 
 /* ---- Copias con M2MF ---- */

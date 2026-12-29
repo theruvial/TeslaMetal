@@ -711,7 +711,7 @@ tvk_device_init_engines(struct tvk_device *dev)
    dev->tls_bytes = dev->tls_pedido = TVK_TLS_TEMPS * 16;
    uint64_t stack_size = tps * dev->mp_per_tp * TVK_STACK_WARPS_ALLOC * 64 * 8;
    uint64_t tls_size = tvk_tls_size(dev, dev->tls_bytes);
-   if (tvk_dev_bo(dev, (3u << TVK_CODE_SEG_LOG2) + 0x1000, false, &dev->code) ||
+   if (tvk_dev_bo(dev, TVK_CODE_TOTAL + 0x1000, false, &dev->code) ||
        tvk_dev_bo(dev, stack_size, false, &dev->stack) ||
        tvk_dev_bo(dev, tls_size, false, &dev->tls) ||
        tvk_dev_bo(dev, 5 << 16, false, &dev->uniforms) ||
@@ -786,9 +786,9 @@ tvk_device_init_engines(struct tvk_device *dev)
    OUT_MTHD(TVK_SUBC_3D, NV50_3D_VP_ADDRESS_HIGH, 2);
    OUT(code >> 32); OUT(code);
    OUT_MTHD(TVK_SUBC_3D, NV50_3D_FP_ADDRESS_HIGH, 2);
-   OUT((code + (1u << TVK_CODE_SEG_LOG2)) >> 32); OUT(code + (1u << TVK_CODE_SEG_LOG2));
+   OUT((code + TVK_CODE_SEG_BASE(TVK_CODE_SEG_FP)) >> 32); OUT(code + TVK_CODE_SEG_BASE(TVK_CODE_SEG_FP));
    OUT_MTHD(TVK_SUBC_3D, NV50_3D_GP_ADDRESS_HIGH, 2);
-   OUT((code + (2u << TVK_CODE_SEG_LOG2)) >> 32); OUT(code + (2u << TVK_CODE_SEG_LOG2));
+   OUT((code + TVK_CODE_SEG_BASE(TVK_CODE_SEG_GP)) >> 32); OUT(code + TVK_CODE_SEG_BASE(TVK_CODE_SEG_GP));
    OUT_MTHD(TVK_SUBC_3D, NV50_3D_LOCAL_ADDRESS_HIGH, 3);
    OUT(tls >> 32); OUT(tls); OUT(util_logbase2(dev->tls_bytes / 8));
    OUT_MTHD(TVK_SUBC_3D, NV50_3D_STACK_ADDRESS_HIGH, 3);
