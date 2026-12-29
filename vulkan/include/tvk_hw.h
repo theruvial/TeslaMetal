@@ -51,7 +51,8 @@ struct gpu {
  uint32_t prefer_direct;
  struct gpu_system *system;
  struct gpu_system *(*wire)(void *,uint32_t);
- void (*unwire)(struct gpu_system *); /* both kinds */
+ int (*unwire)(struct gpu_system *); /* both kinds; nonzero when the pages had to be kept */
+ uint32_t system_lost; /* pages were kept: no more system memory until a restart */
  struct gpu_system *(*wire_user)(void *,uint64_t,uint32_t); /* null unless tvkimport=1 */
  void (*log_refusal)(void *,const char *,uint64_t); /* refusal rule and page, may be null */
  uint32_t refusals_logged; /* refusal lines emitted; hw/memory.c caps the total */
@@ -68,7 +69,7 @@ static inline void delay_us(struct gpu*g,uint32_t n){g->io.delay(g->io.ctx,n);}
 static inline uint64_t now_ns(struct gpu*g){return g->io.now(g->io.ctx);}
 int gpu_init(struct gpu*,const struct gpu_io*,uint32_t level);
 int gpu_init_limit(struct gpu*,const struct gpu_io*,uint32_t level,uint32_t limit);
-void gpu_enable_system(struct gpu *,uint32_t,struct gpu_system *(*)(void *,uint32_t),void (*)(struct gpu_system *));
+void gpu_enable_system(struct gpu *,uint32_t,struct gpu_system *(*)(void *,uint32_t),int (*)(struct gpu_system *));
 void gpu_enable_import(struct gpu *,struct gpu_system *(*)(void *,uint64_t,uint32_t));
 int gpu_import(void*,uint32_t,uint64_t,uint64_t,uint64_t*,uint64_t*);
 int gpu_open(struct gpu*,uint32_t*);

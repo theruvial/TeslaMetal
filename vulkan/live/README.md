@@ -11,7 +11,7 @@ sudo build/tvk-live --seconds 10 --size 640x480 --capture cube.rgba
 ```
 
 Defaults are ten seconds at 640x480 and 60 fps without a capture.
-Use the matching 1.3.3 library and kernel extension. The cube requests
+Use the matching 1.3.5 library and kernel extension. The cube requests
 immediate presentation and schedules frames on a monotonic clock.
 `TVK_PRESENT=direct` requests imported window surfaces. This needs
 `tvkimport=1` and working system memory. The cube checks the GPU copy

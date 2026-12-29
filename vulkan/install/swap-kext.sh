@@ -5,7 +5,7 @@
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 if [[ $# == 0 ]]; then
-    echo 'Dry run only. Replace TVKGPU with 1.3.3 and rebuild the auxiliary collection.'
+    echo 'Dry run only. Replace TVKGPU with 1.3.5 and rebuild the auxiliary collection.'
     echo 'Requires a dedicated test Mac with kext approval disabled. Read install/README.md.'
     exit 0
 fi
@@ -26,21 +26,22 @@ kc=/Library/KernelCollections/AuxiliaryKernelExtensions.kc
 system=/System/Library/KernelCollections
 [[ ! -L /Library/Extensions && ! -L /Library/KernelCollections && -f $kc && ! -L $kc ]]
 check_bundle() {
+    # Joined with && because "set -e" is off inside an "if".
     local unsafe
-    [[ -d $1 && ! -L $1 ]]
-    unsafe=$(find "$1" ! -type d ! -type f -print)
-    [[ -z $unsafe ]]
+    [[ -d $1 && ! -L $1 ]] &&
+    unsafe=$(find "$1" ! -type d ! -type f -print) &&
+    [[ -z $unsafe ]] &&
     [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Contents/Info.plist") == org.thea.TVKGPU ]]
 }
 version() { /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$1/Contents/Info.plist"; }
 check_bundle "$dst"
 old=$(version "$dst")
 case "$old" in
-    1.2.0|1.3.0|1.3.1|1.3.2) ;;
+    1.2.0|1.3.0|1.3.1|1.3.2|1.3.3|1.3.4) ;;
     *) echo 'Unexpected installed version.' >&2; exit 1 ;;
 esac
 check_bundle "$src"
-[[ $(version "$src") == 1.3.3 ]]
+[[ $(version "$src") == 1.3.5 ]]
 codesign --verify --strict "$src"
 
 backup=$(mktemp -d "/Library/TVKGPU-backup-$old.XXXXXXXX")
@@ -51,23 +52,38 @@ mkdir "$backup/stage"
 new="$backup/stage/TVKGPU.kext"
 ditto "$src" "$new"
 check_bundle "$new"
-[[ $(version "$new") == 1.3.3 ]]
+[[ $(version "$new") == 1.3.5 ]]
 chown -R root:wheel "$new"
 chmod -R go-w "$new"
 codesign --verify --strict "$new"
 
-replacing_collection=0
+# Keep going through every step and ignore signals here: a half-done undo is
+# worse than a slow one. Say what the files look like at the end.
 restore() {
-    trap - EXIT HUP INT TERM
-    echo "Swap failed. Check the files and backup at $backup before restarting." >&2
+    trap '' HUP INT TERM
+    trap - EXIT
+    set +e
+    local synced=1
     if [[ -d $backup/TVKGPU.kext ]]; then
         if [[ -e $dst ]]; then mv "$dst" "$backup/failed.kext"; fi
-        mv "$backup/TVKGPU.kext" "$dst"
+        if [[ ! -e $dst ]]; then mv "$backup/TVKGPU.kext" "$dst"; fi
     fi
-    if [[ $replacing_collection == 1 && ! -e $backup/new.kc ]]; then
-        cp -p "$backup/AuxiliaryKernelExtensions.kc" "$kc"
-        cmp "$backup/AuxiliaryKernelExtensions.kc" "$kc"
+    # Leave an untouched collection alone. Replace a changed one in one rename.
+    if ! cmp -s "$backup/AuxiliaryKernelExtensions.kc" "$kc"; then
+        cp -p "$backup/AuxiliaryKernelExtensions.kc" "$kc.restore" &&
+            cmp -s "$backup/AuxiliaryKernelExtensions.kc" "$kc.restore" &&
+            mv -f "$kc.restore" "$kc"
+        rm -f "$kc.restore"
     fi
+    sync || synced=0
+    if check_bundle "$dst" && [[ $(version "$dst") == "$old" ]] &&
+       cmp -s "$backup/AuxiliaryKernelExtensions.kc" "$kc"; then
+        echo "Swap failed. $old and its collection are back in place. Backup at $backup." >&2
+        if [[ $synced == 0 ]]; then echo "The disk did not confirm the write. Run sync before a restart." >&2; fi
+    else
+        echo "Swap failed and the old files are NOT fully back. Do not restart. Backup at $backup." >&2
+    fi
+    exit 1
 }
 trap restore EXIT
 trap 'exit 1' HUP INT TERM
@@ -77,11 +93,10 @@ kmutil create -n aux -a x86_64 -V release -B "$system/BootKernelExtensions.kc" \
     -S "$system/SystemKernelExtensions.kc" -A "$backup/new.kc" -r /Library/Extensions -b org.thea.TVKGPU
 kmutil inspect -A "$backup/new.kc" | awk '
     { for (i=1; i<=NF; i++) if ($i=="org.thea.TVKGPU") { count++; version=$(i+1) } }
-    END { exit !(count==1 && version=="1.3.3") }'
+    END { exit !(count==1 && version=="1.3.5") }'
 chown root:wheel "$backup/new.kc"
 chmod 744 "$backup/new.kc"
-replacing_collection=1
 mv "$backup/new.kc" "$kc"
 sync
 trap - EXIT HUP INT TERM
-echo "1.3.3 installed on disk. Backup at $backup. Restart manually and verify the loaded version."
+echo "1.3.5 installed on disk. Backup at $backup. Restart manually and verify the loaded version."

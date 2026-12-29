@@ -25,7 +25,7 @@
 extern "C" {
 extern kern_return_t _start(kmod_info_t *, void *);
 extern kern_return_t _stop(kmod_info_t *, void *);
-KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.3", _start, _stop);
+KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.5", _start, _stop);
 __private_extern__ kmod_start_func_t *_realmain = nullptr;
 __private_extern__ kmod_stop_func_t *_antimain = nullptr;
 __private_extern__ int _kext_apple_cc = __APPLE_CC__;
@@ -120,21 +120,22 @@ static bool wiredLost;
 // Refusals are caused by callers: 32 lines a boot, then silence.
 static uint32_t wireLines;
 #define WIRELOG(...) do { if (wireLines < 32) { ++wireLines; IOLog(__VA_ARGS__); } } while (0)
-static void unwire(gpu_system *entry) {
+static int unwire(gpu_system *entry) {
     auto w = static_cast<Wired *>(entry);
     if (w->attached && w->command->clearMemoryDescriptor() != kIOReturnSuccess) {
         wiredLost = true;
         IOLog("TVKGPU: DMA detach failed, retaining buffer until reboot\n");
-        return;
+        return -1;
     }
     if (w->prepared && w->buffer->complete(kIODirectionInOut) != kIOReturnSuccess) {
         wiredLost = true;
         IOLog("TVKGPU: unwiring failed, retaining buffer until reboot\n");
-        return;
+        return -1;
     }
     if (w->command) w->command->release();
     if (w->buffer) w->buffer->release();
     IOFree(w, sizeof(Wired) + w->size / TVK_PAGE_SIZE * sizeof(uint64_t));
+    return 0;
 }
 class TVKGPUClient;
 // A retained service owns the quarantine for the rest of this boot.
@@ -169,6 +170,7 @@ class TVKGPU : public IOService, public Apertures {
     bool alone();
     static int safe(void *);
     static gpu_system *wire(void *, uint32_t);
+    void drop(Wired *);
     static gpu_system *wireUser(void *, uint64_t, uint32_t);
     static void logRefusal(void *, const char *, uint64_t);
     Wired *newWired(uint32_t);
@@ -293,6 +295,12 @@ bool TVKGPU::pin(Wired *w, uint32_t bytes) {
     return true;
 }
 
+// Give up on a buffer the core never saw. If its pages had to be kept, tell the
+// core, so programs stop being offered system memory.
+void TVKGPU::drop(Wired *w) {
+    if (unwire(w)) g->system_lost = 1;
+}
+
 gpu_system *TVKGPU::wire(void *ctx, uint32_t bytes) {
     auto s = static_cast<TVKGPU *>(static_cast<Apertures *>(ctx));
     auto w = s->newWired(bytes);
@@ -301,12 +309,12 @@ gpu_system *TVKGPU::wire(void *ctx, uint32_t bytes) {
         kIODirectionInOut | kIOMemoryKernelUserShared, bytes, TVK_PAGE_SIZE);
     w->buffer = buffer;
     if (!buffer || buffer->getLength() != bytes || !buffer->getBytesNoCopy()) {
-        unwire(w);
+        s->drop(w);
         return nullptr;
     }
     bzero(buffer->getBytesNoCopy(), bytes);
     if (!s->pin(w, bytes)) {
-        unwire(w);
+        s->drop(w);
         return nullptr;
     }
     return w;
@@ -328,12 +336,12 @@ gpu_system *TVKGPU::wireUser(void *ctx, uint64_t address, uint32_t bytes) {
     if (!w->buffer || w->buffer->getLength() != bytes ||
         w->buffer->prepare(kIODirectionInOut) != kIOReturnSuccess) {
         WIRELOG("TVKGPU: cannot wire import at 0x%llx: descriptor failed\n", address);
-        unwire(w);
+        s->drop(w);
         return nullptr;
     }
     w->prepared = true;
     if (!s->pin(w, bytes)) {
-        unwire(w);
+        s->drop(w);
         return nullptr;
     }
     return w;
@@ -350,12 +358,14 @@ bool TVKGPU::identity() {
     return cmd != 0xffff && (cmd & 2) && barRange->getLength() >= 0x1000000;
 }
 bool TVKGPU::alone() {
-    // Only the two firmware display nubs are peers in the original capture.
+    // The two firmware display nubs, and TVKAccel, which announces the GPU to macOS
+    // without touching it (experimental, not in this repo). Anything else could be
+    // a second driver on the chip.
     auto it = pci->getChildIterator(gIOServicePlane);
     if (!it) return false;
     bool ok = true;
     while (auto peer = it->getNextObject()) {
-        if (peer != this && !peer->metaCast("IONDRVDevice")) { ok = false; break; }
+        if (peer != this && !peer->metaCast("IONDRVDevice") && !peer->metaCast("TVKAccel")) { ok = false; break; }
     }
     ok = ok && it->isValid();
     it->release();
@@ -720,8 +730,7 @@ bool TVKGPU::start(IOService *provider) {
         int sys = arg("tvksys");
         if (ok && sys && level == 3) {
             auto probe = sys > 0 && sys <= 256 ? wire(io.ctx, TVK_PAGE_SIZE) : nullptr;
-            if (probe) {
-                unwire(probe);
+            if (probe && !unwire(probe)) {
                 gpu_enable_system(g, sys, wire, unwire);
                 // Root only: with console programs allowed there is no import at all.
                 if (arg("tvkimport") == 1 && !allowConsole) {

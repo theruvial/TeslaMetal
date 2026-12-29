@@ -171,6 +171,8 @@ static int system_alloc(struct gpu *g, uint64_t size, uint32_t align, uint32_t f
     const int user = address != 0; /* the caller's own pages rather than new ones */
     if (!(user ? g->wire_user != 0 : g->wire != 0))
         return deny(g, user ? "import is not enabled" : "system memory is not enabled", address);
+    if (g->system_lost)
+        return deny(g, "earlier pages could not be released", address);
     if (size > g->core.system_limit)
         return deny(g, "request exceeds the system memory limit", address);
     if (g->pending && gpu_drain(g))
@@ -201,7 +203,7 @@ static int system_alloc(struct gpu *g, uint64_t size, uint32_t align, uint32_t f
         uint64_t a = s->dma[i];
         const char *rule = page_rule(a, user);
         if (rule) {
-            g->unwire(s);
+            if (g->unwire(s)) g->system_lost = 1;
             return deny(g, rule, a);
         }
         if (i >= 2 && i + 1 < size / PG && a != s->dma[i-1] + PG) s->scatter = 1;
@@ -240,7 +242,8 @@ static void system_release(struct gpu *g, uint64_t cookie)
         if (gpu_wait(g, idle[i], ~0u, 0)) return;
     if (unhealthy(g)) { gpu_fault(g, INV); return; }
     *slot = s->next;
-    g->unwire(s);
+    /* system_limit also shapes the page table, so it must not change here. */
+    if (g->unwire(s)) g->system_lost = 1;
 }
 
 int gpu_alloc(void *ctx, uint32_t client, uint64_t size, uint32_t align,

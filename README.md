@@ -12,10 +12,19 @@ The kernel extension checks requests and memory pages. It does **not** check the
 
 - Vulkan in a window and full screen for our test programs. The GPU can draw straight into a window surface. The window resized without errors.
 - Metal drawing for programs you start with our library. It supports buffers, textures, samplers, depth, stencil, blending, indexed and instanced drawing, and copies. It can now fill a buffer and wait before showing the next frame. The wait is capped at one second.
-- The driver now knows both screen layouts seen at startup. With the lid closed, 1.3.1 failed to start the chip. **1.3.3** starts it.
-- The test tool can read the chip's clocks. The memory import check passed 10 times out of 10.
+- The driver knows both screen layouts seen at startup. With the lid closed, 1.3.1 failed to start the chip. 1.3.3 and later start it.
+- The test tool can read the chip's clocks. The memory import check passed 10 times out of 10 on 1.3.3.
 
-We measured the spinning cube on the same MacBook7,1 with 1.3.3 on 2026-12-28, without a frame limit.
+## Which version this is
+
+This is kext **1.3.5** with its Vulkan driver (2026-12-28). `metal/`, `translator/` and `check/` are unchanged since the 1.3.3 update.
+
+- **1.3.4** passed the chip, memory, Metal and drawing tests on the test Mac. Two test windows were resized and closed by hand with no crash and no chip errors.
+- **1.3.5** has only been reported running together with an experimental add-on that isn't in this repo, and with newer Metal code. Eight Metal tests passed. It hasn't been reported running on its own, resizing, or in a long run.
+- This published copy itself hasn't been built or run on the Mac.
+- The Vulkan cube now keeps drawing while you drag its window's corner. That fix has only passed checks on a PC. **It hasn't run on the Mac.**
+
+We measured the spinning cube on the same MacBook7,1 with the older 1.3.3 on 2026-12-28, without a frame limit.
 
 | Test | Frames per second |
 |---|---|
@@ -30,12 +39,10 @@ The four-minute direct run at 1280x800 handed 21,347 frames to macOS with no err
 
 - The macOS desktop doesn't use the driver. WindowServer's sandbox blocks it from opening the driver. Normal apps don't use it automatically.
 - Metal falls back to copying with `TVK_PRESENT=direct`. Metal compute and most of the larger Metal interface are missing. Color targets are RGBA8 and BGRA8 only.
-- The seven basic Metal tests passed on 1.3.3. All 190 Metal drawing checks passed on 1.2.0. We haven't repeated those 190 checks on 1.3.3.
+- The seven basic Metal tests passed on 1.3.3. All 190 Metal drawing checks passed on 1.2.0.
 - Sleep and other machines are untested. Keep the Mac awake. The memory addresses come from this one machine.
-- Treat the new memory and display code as experimental. An offline review of 1.3.3 (by an AI assistant, not on the Mac) left these open:
-  - With direct presentation, a program that passes its own Vulkan memory callbacks can crash when its window closes or resizes. Two of the seven swapchain images get their memory late, and a failed frame can bring a picture back too early.
-  - After a rare failure to release memory, the driver stops handing out system memory but still reports it as available.
-  - The test-machine swap script can leave the installed files half replaced if it's interrupted.
+- Treat the new memory and display code as experimental. AI reviews of 1.3.3 and of the fixes after it (not run on the Mac) found problems with direct presentation, memory release and the swap script. Most of those were changed in 1.3.4. The last round of changes hasn't been reviewed again, and the kext's part of it has no test of its own.
+- Still open: a failed close or unmap isn't retried.
 
 ## How it fits together
 
@@ -69,7 +76,7 @@ bash build-on-mac.sh live
 
 The kernel extension has no Apple developer signature. Loading it requires weaker System Integrity Protection settings. macOS may also ask for approval in Security & Privacy. **Keep a recovery boot entry with `tvkoff=1`.**
 
-Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.3 for a first install or upgrade 1.2.0. Check the loaded version after a restart.
+Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.5 for a first install or upgrade 1.3.3. Check the loaded version after a restart.
 
 The driver leaves the chip alone unless you set a level. By default only root can open it. The demos check for root too.
 
