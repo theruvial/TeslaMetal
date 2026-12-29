@@ -55,21 +55,26 @@ static int pipelineKey(Digest *key,TVFunction *v,TVFunction *f,const TVKRender *
     CC_SHA256_Final(key->b,&ctx);
     return dir;
 }
-static BOOL pipelinePair(VkPipelineCache cache,VkGraphicsPipelineCreateInfo ci,TVRenderState *p){
-    if(vkCreateGraphicsPipelines(gpu,cache,1,&ci,NULL,&p->pipeline))return NO;
+static BOOL pipelinePair(VkPipelineCache cache,VkGraphicsPipelineCreateInfo ci,TVRenderState *p,
+                         VkResult *failResult,const char **failStep){
+    VkResult result=vkCreateGraphicsPipelines(gpu,cache,1,&ci,NULL,&p->pipeline);
+    if(result){*failResult=result;*failStep="graphics pipeline";return NO;}
     VkPipelineRasterizationStateCreateInfo wire=*ci.pRasterizationState;
     wire.polygonMode=VK_POLYGON_MODE_LINE;ci.pRasterizationState=&wire;
-    if(!vkCreateGraphicsPipelines(gpu,cache,1,&ci,NULL,&p->wire))return YES;
+    result=vkCreateGraphicsPipelines(gpu,cache,1,&ci,NULL,&p->wire);
+    if(!result)return YES;
+    *failResult=result;*failStep="wireframe pipeline";
     vkDestroyPipeline(gpu,p->pipeline,NULL);p->pipeline=VK_NULL_HANDLE;
     return NO;
 }
-static BOOL compilePair(int dir,Digest key,VkGraphicsPipelineCreateInfo ci,TVRenderState *p){
-    if(dir<0)return pipelinePair(shaderCache,ci,p);
+static BOOL compilePair(int dir,Digest key,VkGraphicsPipelineCreateInfo ci,TVRenderState *p,
+                        VkResult *failResult,const char **failStep){
+    if(dir<0)return pipelinePair(shaderCache,ci,p,failResult,failStep);
     // Try the process cache first. Never serialize its unrelated shaders.
     if(shaderCache){
         VkGraphicsPipelineCreateInfo quick=ci;
         quick.flags|=VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
-        if(pipelinePair(shaderCache,quick,p))return YES;
+        if(pipelinePair(shaderCache,quick,p,failResult,failStep))return YES;
     }
     size_t n=0;
     void *bytes=cacheRead(dir,key,&n);
@@ -79,8 +84,8 @@ static BOOL compilePair(int dir,Digest key,VkGraphicsPipelineCreateInfo ci,TVRen
     VkPipelineCache local;
     VkResult result=vkCreatePipelineCache(gpu,&init,NULL,&local);
     free(bytes);
-    if(result)return pipelinePair(shaderCache,ci,p);
-    BOOL ok=pipelinePair(local,ci,p);
+    if(result)return pipelinePair(shaderCache,ci,p,failResult,failStep);
+    BOOL ok=pipelinePair(local,ci,p,failResult,failStep);
     if(ok){
         if(shaderCache)vkMergePipelineCaches(gpu,shaderCache,1,&local);
         size_t size=0;
@@ -92,5 +97,5 @@ static BOOL compilePair(int dir,Digest key,VkGraphicsPipelineCreateInfo ci,TVRen
         }
     }
     vkDestroyPipelineCache(gpu,local,NULL);
-    return ok||(n&&pipelinePair(shaderCache,ci,p));
+    return ok||(n&&pipelinePair(shaderCache,ci,p,failResult,failStep));
 }

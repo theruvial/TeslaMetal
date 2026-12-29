@@ -9,13 +9,13 @@ tools = Path(os.environ.get('CLANG_BIN', 'C:/Program Files/LLVM/bin'))
 with tempfile.TemporaryDirectory(dir=here) as folder:
     tmp = Path(folder)
     env = dict(os.environ, TMP=folder, TEMP=folder)
-    for stem in ('flat', 'color', 'cube', 'texture', 'fill'):
+    for stem in ('flat', 'color', 'cube', 'texture', 'fill', 'constants'):
         target = tmp / (stem+'.air')
         subprocess.run([tools/'llvm-as.exe', stem+'.ll', '-o', target],
                        cwd=here, env=env, check=True)
         if target.read_bytes() != (here / target.name).read_bytes():
             raise SystemExit(f'{stem} bitcode changed, check LLVM version and source')
-    print('AIR regeneration matches all five binaries')
+    print('AIR regeneration matches all six binaries')
     exe = tmp/'reference.exe'
     subprocess.run([tools/'clang.exe','-std=c11','-O2',here/'oracle_test.c','-o',exe],
                    cwd=tmp,env=env,check=True)

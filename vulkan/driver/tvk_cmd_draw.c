@@ -7,6 +7,7 @@
 #include "tvk_private.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "util/bitscan.h"
@@ -889,9 +890,10 @@ tvk_emit_linkage(struct tvk_cmd_buffer *cmd, const struct tvk_gfx_prog *vp,
 }
 
 static void
-tvk_emit_programs(struct tvk_cmd_buffer *cmd, bool points)
+tvk_emit_programs(struct tvk_cmd_buffer *cmd, bool points,
+                  const struct tvk_shader *vs, const struct tvk_shader *fs)
 {
-   const struct tvk_shader *vs = cmd->gfx.vs, *gs = cmd->gfx.gs, *fs = cmd->gfx.fs;
+   const struct tvk_shader *gs = cmd->gfx.gs;
    uint32_t *p;
 
    tvk_cmd_1(cmd, S3D, NV50_3D_CODE_CB_FLUSH, 0);
@@ -1065,8 +1067,36 @@ tvk_emit_textures(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, const
    }
 }
 
+/* Metal calls this after writing all push ranges. The BDA texture stays
+ * in the slot map, so submission still references every BDA allocation. */
+__attribute__((visibility("default"))) void
+tvk_MetalDirectBindings1(VkCommandBuffer buffer, const struct tvk_direct_list *lists)
+{
+   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, buffer);
+   for (unsigned s = 0; s < 2; s++) {
+      unsigned n = MIN2(lists[s].count, TVK_DIRECT_MAX);
+      cmd->gfx.direct[s].count = n;
+      memcpy(cmd->gfx.direct[s].items, lists[s].items, n * sizeof(struct tvk_direct));
+   }
+}
+
+static const struct tvk_shader *
+tvk_select_constants(const struct tvk_shader *sh, const struct tvk_direct_list *list,
+                     uint64_t *addresses)
+{
+   if (!sh->fast)
+      return sh;
+   for (unsigned i = 0; i < sh->fast->constant_count; i++) {
+      addresses[i] = tvk_constant_address(list, sh->fast->constants[i]);
+      if (!addresses[i])
+         return sh;
+   }
+   return sh->fast;
+}
+
 static void
-tvk_emit_resources(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, unsigned stage)
+tvk_emit_resources(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, unsigned stage,
+                   const uint64_t *addresses)
 {
    struct tvk_device *dev = container_of(cmd->vk.base.device, struct tvk_device, vk);
    const struct tvk_desc_state *ds = &cmd->gfx.d;
@@ -1102,10 +1132,23 @@ tvk_emit_resources(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, unsi
                 ((ubo0 + j) << 12) | ((1 + j) << 8) | prog | NV50_3D_SET_PROGRAM_CB_VALID);
    }
 
+   for (unsigned i = 0; i < sh->constant_count; i++) {
+      unsigned j = sh->ubo_count + i;
+      uint32_t size = align(sh->constants[i].end + (addresses[i] & 255), 256);
+      p = tvk_cmd_mthd(cmd, S3D, NV50_3D_CB_DEF_ADDRESS_HIGH, 3);
+      p[0] = addresses[i] >> 32;
+      p[1] = addresses[i] & ~255u;
+      p[2] = ((ubo0 + j) << 16) | (size & 0xffff);
+      tvk_cmd_1(cmd, S3D, NV50_3D_SET_PROGRAM_CB,
+                ((ubo0 + j) << 12) | ((1 + j) << 8) | prog | NV50_3D_SET_PROGRAM_CB_VALID);
+   }
+
    /* constantes de empuje → c0 */
    tvk_cmd_1(cmd, S3D, NV50_3D_CB_ADDR, (0 << (8 - 2)) | pcb);
-   p = tvk_cmd_mthd_ni(cmd, S3D, NV50_3D_CB_DATA(0), TVK_MAX_PUSH / 4);
+   p = tvk_cmd_mthd_ni(cmd, S3D, NV50_3D_CB_DATA(0), TVK_MAX_PUSH / 4 + sh->constant_count);
    memcpy(p, ds->push, TVK_MAX_PUSH);
+   for (unsigned i = 0; i < sh->constant_count; i++)
+      p[TVK_MAX_PUSH / 4 + i] = addresses[i] & 255;
    tvk_cmd_1(cmd, S3D, NV50_3D_SET_PROGRAM_CB,
              (pcb << 12) | (0 << 8) | prog | NV50_3D_SET_PROGRAM_CB_VALID);
 
@@ -1131,11 +1174,17 @@ tvk_flush_gfx(struct tvk_cmd_buffer *cmd)
                           : dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ||
                             dyn->rs.polygon_mode == VK_POLYGON_MODE_POINT;
 
-   tvk_emit_programs(cmd, points);
-   tvk_emit_resources(cmd, cmd->gfx.vs, 0);
+   uint64_t vertex[TVK_MAX_UBOS], fragment[TVK_MAX_UBOS];
+   const struct tvk_shader *vs = tvk_select_constants(cmd->gfx.vs, &cmd->gfx.direct[0], vertex);
+   const struct tvk_shader *fs = tvk_select_constants(cmd->gfx.fs, &cmd->gfx.direct[1], fragment);
+   if ((cmd->gfx.direct[0].count || cmd->gfx.direct[1].count) && getenv("TVK_DEBUG_SHADER"))
+      fprintf(stderr, "tesla: draw direct slots VS %u FS %u\n", vs->constant_count, fs->constant_count);
+   cmd->gfx.direct[0].count = cmd->gfx.direct[1].count = 0;
+   tvk_emit_programs(cmd, points, vs, fs);
+   tvk_emit_resources(cmd, vs, 0, vertex);
    if (gs)
-      tvk_emit_resources(cmd, gs, 1);
-   tvk_emit_resources(cmd, cmd->gfx.fs, 2);
+      tvk_emit_resources(cmd, gs, 1, NULL);
+   tvk_emit_resources(cmd, fs, 2, fragment);
    if (cmd->gfx.vs->tex_count || cmd->gfx.fs->tex_count || (gs && (gs->tex_count || gs->smp_count)) ||
        cmd->gfx.vs->smp_count || cmd->gfx.fs->smp_count) {
       tvk_cmd_1(cmd, S3D, NV50_3D_TIC_FLUSH, 0);

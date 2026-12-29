@@ -20,6 +20,8 @@ fi
 rm -f build/*TVKMetal*.dylib build/libtvk_m2v.dylib build/tvk-metal-*
 arch=(-arch x86_64 -mmacosx-version-min=12.0 -march=core2)
 common=("${arch[@]}" -O2 -fobjc-arc -fblocks -Wall -Wextra -Wno-unused-function -Wl,-rpath,@loader_path)
+# TVK_WATCH=1 adds a time and memory report every five seconds (metal/Watch.inc).
+[[ -z "${TVK_WATCH:-}" ]] || common+=(-DTVK_WATCH)
 inc=(-Ivulkan/mesa/include -Itranslator/crates/tvk-m2v -Imetal -Ivulkan/driver -Ivulkan/big)
 # The translator keeps its own dynamic library because of its licence (GPL/LGPL).
 clang "${arch[@]}" -dynamiclib -Wl,-force_load,translator/libtvk_m2v.a \
@@ -38,7 +40,7 @@ clang "${common[@]}" "${inc[@]}" -dynamiclib metal/Insert.m build/libTVKMetal.dy
     -install_name @rpath/libTVKMetalInsert.dylib -framework Foundation -framework Metal \
     -o build/libTVKMetalInsert.dylib
 # Included in TVKMetal.m and tests.m. Catch incomplete source bundles before the probes.
-for part in Heap HeapAllocation Events EventCommands Queue Pass Blend Texture Stencil PipelineCache tests/compositor tests/round2; do
+for part in Heap HeapAllocation Events EventCommands Queue Pass Blend Texture Stencil PipelineCache Watch tests/compositor tests/round2; do
     test -r "metal/$part.inc" || { echo "missing metal/$part.inc" >&2; exit 1; }
 done
 bash metal/tests/build.sh

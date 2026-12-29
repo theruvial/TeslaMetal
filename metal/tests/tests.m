@@ -286,15 +286,87 @@ static int desktop_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
     return !IOSurfaceUnlock(s,kIOSurfaceLockReadOnly,NULL) && ok;
 }
 
+// Another process reads a shared picture as soon as it hears that the work was
+// committed, without waiting for this command. Screenshots of the desktop had
+// black bands from the top when the picture was stored later (2026-12-29).
+static int handoff_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
+{
+    enum {W=1280,H=800};
+    NSDictionary *props=@{(__bridge NSString *)kIOSurfaceWidth:@(W),(__bridge NSString *)kIOSurfaceHeight:@(H),
+        (__bridge NSString *)kIOSurfaceBytesPerElement:@4,(__bridge NSString *)kIOSurfacePixelFormat:@((uint32_t)'BGRA')};
+    int ok=1;
+    for (int round=0;round<8 && ok;round++) @autoreleasepool {
+        IOSurfaceRef s=IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        if (!s) return 0;
+        MTLTextureDescriptor *desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+            width:W height:H mipmapped:NO];
+        desc.storageMode=MTLStorageModeShared;
+        desc.usage=MTLTextureUsageRenderTarget;
+        id<MTLTexture> t=[d newTextureWithDescriptor:desc iosurface:s plane:0];
+        id<MTLCommandBuffer> cmd=[q commandBuffer];
+        id<MTLRenderCommandEncoder> e=t?[cmd renderCommandEncoderWithDescriptor:pass(t,nil)]:nil;
+        if (!e) {CFRelease(s);return 0;}
+        [e endEncoding];
+        [cmd commit];
+        unsigned empty=0;
+        if (IOSurfaceLock(s,kIOSurfaceLockReadOnly,NULL)) ok=0;
+        else {
+            const uint8_t *p=IOSurfaceGetBaseAddress(s);
+            for (int y=0;y<H;y++) empty+=!*(const uint32_t *)(p+y*IOSurfaceGetBytesPerRow(s));
+            IOSurfaceUnlock(s,kIOSurfaceLockReadOnly,NULL);
+        }
+        [cmd waitUntilCompleted];
+        if (cmd.error || empty) {fprintf(stderr,"handoff round %d: %u of %d rows empty\n",round,empty,H);ok=0;}
+        CFRelease(s);
+    }
+    return ok;
+}
+
 #include "compositor.inc"
 #include "round2.inc"
+
+// One pass. Change the low address bits, cross a slot boundary, then rebind.
+static int constants_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
+{
+    struct point v[]={
+        {{-1,-1,.5,1},{1,1,1,1}},{{3,-1,.5,1},{1,1,1,1}},{{-1,3,.5,1},{1,1,1,1}}
+    };
+    float data[72]={0}, other[]={0,0,1,1};
+    data[4]=data[7]=1;
+    data[69]=data[71]=1;
+    id<MTLBuffer> vb=shared(d,v,sizeof v), a=shared(d,data,sizeof data), b=shared(d,other,sizeof other);
+    id<MTLTexture> t=image2d(d,MTLPixelFormatRGBA8Unorm,4,1,MTLTextureUsageRenderTarget);
+    MTLRenderPipelineDescriptor *pd=pipeline_descriptor(d,t.pixelFormat,0,0,0);
+    pd.fragmentFunction=shader(d,@"metal/tests/constants.air",@"constants_f");
+    if (!vb || !a || !b || !t || !pd.fragmentFunction) return 0;
+    NSError *error=nil;
+    id<MTLRenderPipelineState> p=[d newRenderPipelineStateWithDescriptor:pd error:&error];
+    if (!p) {fprintf(stderr,"%s\n",error.localizedDescription.UTF8String);return 0;}
+    id<MTLCommandBuffer> cmd=[q commandBuffer];
+    id<MTLRenderCommandEncoder> e=[cmd renderCommandEncoderWithDescriptor:pass(t,nil)];
+    [e setRenderPipelineState:p];
+    [e setViewport:(MTLViewport){0,0,4,1,0,1}];
+    [e setVertexBuffer:vb offset:0 atIndex:0];
+    const unsigned offsets[]={16,272,0,16};
+    for (unsigned i=0;i<4;i++) {
+        [e setScissorRect:(MTLScissorRect){i,0,1,1}];
+        [e setFragmentBuffer:i==2?b:a offset:offsets[i] atIndex:1];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    }
+    [e endEncoding];
+    if (!submit(cmd)) return 0;
+    uint8_t pixels[16]={0};
+    [t getBytes:pixels bytesPerRow:16 fromRegion:MTLRegionMake2D(0,0,4,1) mipmapLevel:0];
+    const uint8_t want[]={255,0,0,255, 0,255,0,255, 0,0,255,255, 255,0,0,255};
+    return !memcmp(pixels,want,sizeof want);
+}
 
 /* An optional probe name stops the run after it, so each GPU step can be run alone. */
 int main(int argc,char **argv)
 {
     @autoreleasepool {
         const struct {const char *name;int (*run)(id<MTLDevice>,id<MTLCommandQueue>);} extra[]={
-            {"heaps",heaps_probe},{"events",events_probe},{"commands",commands_probe},
+            {"constants",constants_probe},{"handoff",handoff_probe},{"heaps",heaps_probe},{"events",events_probe},{"commands",commands_probe},
             {"passes",passes_probe},{"blits",blits_probe},
             {"views",views_probe},{"faces",faces_probe},{"alpha",alpha_probe},
             {"stencil",stencil_probe},{"samplers",samplers_probe},{"formats",formats_probe}
@@ -327,7 +399,7 @@ int main(int argc,char **argv)
         if (argc>1) {
             for (last=DEVICE;last<=BLEND && strcmp(argv[1],names[last]);last++) {}
             if (argc>2 || last>BLEND) {
-                fprintf(stderr,"usage: tvk-metal-tests [planes|device|buffer_copy|clear|triangle|cube|texture|blend|desktop|flight|heaps|events|commands|passes|blits|views|faces|alpha|stencil|samplers|formats]\n");
+                fprintf(stderr,"usage: tvk-metal-tests [constants|planes|device|buffer_copy|clear|triangle|cube|texture|blend|desktop|flight|heaps|events|commands|passes|blits|views|faces|alpha|stencil|samplers|formats]\n");
                 return 2;
             }
         }
