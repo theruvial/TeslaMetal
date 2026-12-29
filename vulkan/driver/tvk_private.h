@@ -6,6 +6,7 @@
  */
 #ifndef TVK_PRIVATE_H
 #define TVK_PRIVATE_H
+#include "tvk_constants.h"
 
 #include <sys/types.h>
 
@@ -194,6 +195,18 @@ struct tvk_queue {
    struct vk_queue vk;
 };
 
+/* Rangos de los segmentos de codigo: los reparte y los libera tvk_shader.c */
+#define TVK_CODE_MAX_RANGES 64
+struct tvk_code_range {
+   uint32_t base;
+   uint32_t size;
+};
+struct tvk_code_pending {
+   uint32_t seg;
+   uint32_t base;
+   uint32_t size;
+};
+
 struct tvk_device {
    struct vk_device vk;
    struct vk_device_dispatch_table cmd_dispatch;   /* para reproducir los secundarios */
@@ -226,7 +239,11 @@ struct tvk_device {
    uint32_t ring_used;
 
    simple_mtx_t code_lock;
-   uint32_t code_used[3];    /* reparto simple de cada segmento VP/FP/GP (sin liberar todavía) */
+   uint32_t code_used[3];    /* fin del reparto por bumping de cada segmento VP/FP/GP */
+   struct tvk_code_range code_free[3][TVK_CODE_MAX_RANGES];
+   uint32_t code_free_count[3];
+   struct tvk_code_pending code_pending[TVK_CODE_MAX_RANGES];
+   uint32_t code_pending_count;   /* devueltos, libres solo con la cola vacia */
    simple_mtx_t txc_lock;
    /* BOs compartidos (exportados o importados): GEM da el mismo handle a cada importación en este fd, así que se
     * cuentan y solo se cierra con la última memoria (handle → número de memorias) */
@@ -435,13 +452,18 @@ struct tvk_gfx_prog {
 
 struct tvk_shader {
    struct vk_shader vk;
+   struct tvk_shader *fast;
    uint32_t *code;
    uint32_t code_size;
    uint32_t code_base;     /* dentro de su segmento (VP, FP; el cálculo va en el FP) */
+   uint32_t code_alloc_size;  /* tamano alineado reservado en el segmento */
+   bool code_in_seg;          /* code_base es nuestro hasta destruir el shader */
    void *reloc;            /* saltos absolutos del codegen (RelocInfo): para recolocar al cargar de la caché */
    uint32_t reloc_size;
    /* desde aquí, datos sin punteros: se guardan tal cual en la caché */
    uint32_t max_gpr;
+   uint8_t constant_count;
+   struct tvk_constant constants[TVK_MAX_UBOS];
    uint32_t smem_size;
    uint32_t tls_space;
    uint16_t block[3];
@@ -652,6 +674,7 @@ struct tvk_cmd_buffer {
 
    struct {
       struct tvk_shader *vs, *gs, *fs;
+      struct tvk_direct_list direct[2];
       uint32_t dirty;
       struct tvk_desc_state d;
       struct {

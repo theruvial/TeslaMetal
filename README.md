@@ -18,11 +18,12 @@ The kernel extension checks requests and memory pages. It does **not** check the
 
 ## Which version this is
 
-This is kext **1.3.6** with its Vulkan driver, and the newer Metal layer and translator (2026-12-28).
+This is kext **1.3.6** with its Vulkan driver, and the newer Metal layer and translator (2026-12-29).
 
 - **1.3.4** passed the chip, memory, import, Metal and live window tests on the test Mac. Two test windows were resized and closed by hand with no crash and no chip errors.
 - On **1.3.5**, the Metal layer passed 21 of 21 checks on the test Mac. The raw, import and live window tests haven't been run again since 1.3.4.
 - **1.3.6** lets the kext start next to one more object from the unpublished add-on. It loads and runs on the test Mac, but the 21 Metal checks haven't been run on it.
+- Newer changes: `commit` now waits until shared pictures are stored, drawing shaders read small constants directly, and freed shader code space is used again. In the private tree, with the unpublished add-on, 23 of 23 layer tests passed on the test Mac. Freeing shader space under pressure hasn't run on it.
 - This published copy itself hasn't been built or run on the Mac. It passed the checks that run on a PC.
 - The Vulkan cube now keeps drawing while you drag its window's corner. That fix has only passed checks on a PC. **It hasn't run on the Mac.**
 
@@ -39,7 +40,7 @@ The four-minute direct run at 1280x800 handed 21,347 frames to macOS with no err
 
 ## Limits and untested work
 
-- You don't get a desktop drawn by this code. In experiments with an add-on that isn't in this repo, WindowServer used the chip but its frames didn't reach the screen. Normal apps don't use the driver automatically.
+- You don't get a desktop drawn by this repo. In experiments with an add-on that isn't in it, the chip drew macOS's login screen, at about 112 ms of chip time per frame. That was checked in screenshots, not by looking at the display. A logged-in desktop is untested. Normal apps don't use the driver automatically.
 - Metal falls back to copying with `TVK_PRESENT=direct`. Metal compute and much of the larger Metal interface are missing.
 - A larger set of 190 Metal drawing checks last passed on 1.2.0. The Metal speed below was measured with the older Metal layer.
 - Sleep and other machines are untested. Keep the Mac awake. The memory addresses come from this one machine.
@@ -52,6 +53,8 @@ The four-minute direct run at 1280x800 handed 21,347 frames to macOS with no err
 2. `vulkan/driver/` and `vulkan/mesa/`: the Vulkan driver, a macOS port of tesla-vulkan with Mesa's shader compiler.
 3. `translator/`: turns compiled Metal shaders into SPIR-V, based on metal2vulkan.
 4. `metal/`: the Metal layer on top of Vulkan. `TVKMetalCreateDevice()` returns a device, and `libTVKMetalInsert.dylib` hands it to a program you start with `DYLD_INSERT_LIBRARIES`.
+
+[translator/BRIDGE.md](translator/BRIDGE.md) explains how the Metal layer, translator and driver talk to each other. Build with `TVK_WATCH=1` to log where frame time goes.
 
 ## Building
 

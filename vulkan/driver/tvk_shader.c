@@ -426,7 +426,7 @@ tvk_usa_global(nir_shader *nir)
 
 /* Palabra de 32 bits en la dirección a (alineada a 4) con la textura RGBA32UI de la memoria global */
 static nir_def *
-tvk_global_palabra(nir_builder *b, unsigned unit, nir_def *a)
+tvk_global_block(nir_builder *b, unsigned unit, nir_def *a)
 {
    nir_tex_instr *tex = nir_tex_instr_create(b->shader, 1);
    tex->op = nir_texop_txf;
@@ -438,7 +438,134 @@ tvk_global_palabra(nir_builder *b, unsigned unit, nir_def *a)
    tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_ushr_imm(b, a, 4));
    nir_def_init(&tex->instr, &tex->def, 4, 32);
    nir_builder_instr_insert(b, &tex->instr);
-   return nir_vector_extract(b, &tex->def, nir_iand_imm(b, nir_ushr_imm(b, a, 2), 3));
+   return &tex->def;
+}
+
+static nir_def *
+tvk_global_palabra(nir_builder *b, unsigned unit, nir_def *a)
+{
+   return nir_vector_extract(b, tvk_global_block(b, unit, a), nir_iand_imm(b, nir_ushr_imm(b, a, 2), 3));
+}
+
+/* For the size report: reads of buffer memory by size, known alignment and loop. */
+static __thread struct { unsigned n, words, aligned, looped; } tvk_loads;
+static void
+tvk_count_load(const nir_intrinsic_instr *intr, unsigned bytes, unsigned mul)
+{
+   bool loop = false;
+   for (const nir_cf_node *n = &intr->instr.block->cf_node; n; n = n->parent)
+      loop |= n->type == nir_cf_node_loop;
+   tvk_loads.n++;
+   tvk_loads.words += DIV_ROUND_UP(bytes, 4);
+   tvk_loads.aligned += mul >= 16;
+   tvk_loads.looped += loop;
+}
+
+/* The fetch path uses just the low address word. Follow only operations
+ * that preserve that word, plus literal byte offsets. Never guess an index. */
+static nir_intrinsic_instr *
+tvk_address_word(nir_def *addr, uint32_t *delta, uint32_t *component)
+{
+   nir_scalar s = nir_scalar_chase_movs(nir_get_scalar(addr, 0));
+   *delta = 0;
+   while (nir_scalar_is_alu(s)) {
+      nir_op op = nir_scalar_as_alu(s)->op;
+      if (op == nir_op_iadd) {
+         nir_scalar x = nir_scalar_chase_alu_src(s, 0);
+         nir_scalar y = nir_scalar_chase_alu_src(s, 1);
+         if (!nir_scalar_is_const(x) && !nir_scalar_is_const(y))
+            return NULL;
+         *delta += (uint32_t)nir_scalar_as_uint(nir_scalar_is_const(x) ? x : y);
+         s = nir_scalar_is_const(x) ? y : x;
+      } else if (op == nir_op_pack_64_2x32_split || op == nir_op_pack_64_2x32 ||
+                 op == nir_op_u2u64 || op == nir_op_u2u32 ||
+                 op == nir_op_unpack_64_2x32_split_x) {
+         s = nir_scalar_chase_alu_src(s, 0);
+      } else {
+         return NULL;
+      }
+      if (s.def->bit_size < 32)
+         return NULL;
+   }
+   *component = s.comp * (s.def->bit_size / 8);
+   return nir_scalar_as_intrinsic(s);
+}
+
+static bool
+tvk_global_read(nir_intrinsic_instr *in)
+{
+   return in && (in->intrinsic == nir_intrinsic_load_global ||
+                 in->intrinsic == nir_intrinsic_load_global_constant) &&
+          !(nir_intrinsic_access(in) & ACCESS_VOLATILE);
+}
+
+struct tvk_promotion {
+   struct tvk_shader *shader;
+   bool table;
+};
+
+static bool
+tvk_promote_constant(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   struct tvk_promotion *pass = data;
+   struct tvk_shader *sh = pass->shader;
+   if (!tvk_global_read(in) || in->def.bit_size != 32 || in->def.num_components > 4)
+      return false;
+
+   unsigned n = in->def.num_components;
+   uint32_t offset, component;
+   nir_intrinsic_instr *root = tvk_address_word(in->src[0].ssa, &offset, &component);
+   struct tvk_constant key = { .field = TVK_DIRECT_PUSH };
+   if (pass->table != tvk_global_read(root))
+      return false;
+   if (pass->table) {
+      if (root->def.bit_size < 32)
+         return false;
+      uint32_t field;
+      root = tvk_address_word(root->src[0].ssa, &field, &key.push);
+      key.field = field + component;
+      if (key.field >= 65536)
+         return false;
+   } else {
+      key.push = component;
+   }
+   if (!root || root->def.bit_size < 32 || root->intrinsic != nir_intrinsic_load_push_constant ||
+       !nir_src_is_const(root->src[0]))
+      return false;
+   key.push += nir_intrinsic_base(root) + nir_src_as_uint(root->src[0]);
+   /* The translator adds the guest bias to Metal addresses. Stage constants
+    * and argument tables are already physical. Check the kind at draw time. */
+   key.bias = offset & 0x80000000u;
+   offset -= key.bias;
+   if (key.push > TVK_MAX_PUSH - 8 || (offset & 3) || offset > 65536 - 4*n)
+      return false;
+   key.end = offset + 4*n;
+   unsigned j = 0;
+   while (j < sh->constant_count) {
+      struct tvk_constant *old = &sh->constants[j];
+      if (old->push == key.push && old->field == key.field && old->bias == key.bias) {
+         old->end = MAX2(old->end, key.end);
+         break;
+      }
+      j++;
+   }
+   if (j == sh->constant_count) {
+      if (sh->ubo_count + j >= TVK_MAX_UBOS)
+         return false;
+      sh->constants[sh->constant_count++] = key;
+   }
+
+   b->cursor = nir_before_instr(&in->instr);
+   /* Private tail of c0. The driver writes the low eight address bits. */
+   nir_def *low = nir_load_ubo(b, 1, 32, nir_imm_int(b, 0),
+      nir_imm_int(b, TVK_MAX_PUSH + 4*j), .align_mul = 4,
+      .range_base = TVK_MAX_PUSH + 4*j, .range = 4);
+   nir_def *v = nir_load_ubo(b, n, 32, nir_imm_int(b, 1 + sh->ubo_count + j),
+      nir_iadd_imm(b, low, offset), .align_mul = 4,
+      .range_base = offset, .range = MIN2(65536 - offset, 252 + 4*n));
+   nir_def_rewrite_uses(&in->def, v);
+   nir_instr_remove(&in->instr);
+   return true;
 }
 
 /* Memoria global (bufferDeviceAddress). En cálculo, accesos a la ranura g[] que cubre los 4 GiB bajos con los 32
@@ -462,6 +589,22 @@ tvk_lower_global_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          break;
       }
       nir_def *comp[NIR_MAX_VEC_COMPONENTS];
+      const unsigned mul = nir_intrinsic_align_mul(intr), low = nir_intrinsic_align_offset(intr) & 15;
+      tvk_count_load(intr, nc * bs / 8, mul);
+      /* One fetch brings 16 bytes. Where the address says which block a word is in, fetch each block once
+       * instead of once per word: WindowServer's full-screen colour shader spent 250 ms a frame on
+       * fetches of its constants (2026-12-29). Rounding down here also lets CSE join separate loads. */
+      if (bs == 32 && mul >= 16 && !(low & 3)) {
+         nir_def *start = nir_iadd_imm(b, a, -(int64_t)low), *block = NULL;
+         for (unsigned c = 0; c < nc; c++) {
+            const unsigned at = low + c * 4;
+            if (!block || !(at & 15))
+               block = tvk_global_block(b, map->global, nir_iadd_imm(b, start, at & ~15u));
+            comp[c] = nir_channel(b, block, (at >> 2) & 3);
+         }
+         r = nir_vec(b, comp, nc);
+         break;
+      }
       for (unsigned c = 0; c < nc; c++) {
          nir_def *ac = nir_iadd_imm(b, a, c * bs / 8);
          if (bs == 64) {
@@ -1461,7 +1604,7 @@ tvk_lower_helper_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
 
 static void
-tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo, bool robust_img)
+tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo, bool robust_img, bool fast)
 {
    /* robustImageAccess: el hardware no comprueba los límites de las superficies (g[] o TIC); cada acceso a una
     * imagen se compara con su tamaño (las lecturas de fuera dan 0, las escrituras se descartan) */
@@ -1546,10 +1689,50 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo,
    }
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
             nir_address_format_64bit_global);
+   if (fast) {
+      /* Expose literal offsets in small loops before replacing global reads. */
+      bool progress;
+      do {
+         progress = false;
+         NIR_PASS(progress, nir, nir_opt_copy_prop);
+         NIR_PASS(progress, nir, nir_opt_algebraic);
+         NIR_PASS(progress, nir, nir_opt_constant_folding);
+         NIR_PASS(progress, nir, nir_opt_dce);
+         NIR_PASS(progress, nir, nir_opt_loop_unroll);
+      } while (progress);
+      /* Match consumers before replacing any 32-bit table words. */
+      struct tvk_promotion pass = { map->sh, true };
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_promote_constant,
+               nir_metadata_control_flow, &pass);
+      NIR_PASS(_, nir, nir_opt_dce);
+      pass.table = false;
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_promote_constant,
+               nir_metadata_control_flow, &pass);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
+   memset(&tvk_loads, 0, sizeof(tvk_loads));
    if (map->global >= 0)
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_global_instr, nir_metadata_none, (void *)map);
    /* enteros de 64 bits → pares de 32 (quedan los pack/unpack, las constantes y las cargas de 64 bits) */
    NIR_PASS(_, nir, nir_lower_int64);
+   /* The fetches that replaced buffer reads: join equal ones, and take those whose address does not change
+    * out of loops. The default filter only moves what the loop would run anyway. */
+   if (nir->info.stage != MESA_SHADER_COMPUTE && map->global >= 0) {
+      bool progress;
+      do {
+         progress = false;
+         NIR_PASS(progress, nir, nir_opt_copy_prop);
+         NIR_PASS(progress, nir, nir_opt_remove_phis);
+         NIR_PASS(progress, nir, nir_opt_algebraic);
+         NIR_PASS(progress, nir, nir_opt_constant_folding);
+         NIR_PASS(progress, nir, nir_opt_cse);
+         NIR_PASS(progress, nir, nir_opt_dce);
+         NIR_PASS(progress, nir, nir_opt_dead_cf);
+         NIR_PASS(progress, nir, nir_opt_loop_unroll);
+      } while (progress);
+      NIR_PASS(_, nir, nir_opt_licm, NULL);
+      NIR_PASS(_, nir, nir_opt_cse);
+   }
    /* bitfieldReverse y bitCount: las opciones de nv50 piden bajarlos, pero lo hace nir_lower_alu y el codegen no
     * la llama (en OpenGL no hacían falta: Tesla es GL 3.3) */
    NIR_PASS(_, nir, nir_lower_alu);
@@ -1880,11 +2063,24 @@ tvk_assign_slots(struct nv50_ir_prog_info_out *info)
 
 /* ---- Objeto vk_shader ---- */
 
+static unsigned tvk_code_segment(mesa_shader_stage stage);
+
 static void
 tvk_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
                    const VkAllocationCallbacks *pAllocator)
 {
    struct tvk_shader *sh = container_of(vk_shader, struct tvk_shader, vk);
+   if (sh->fast)
+      tvk_shader_destroy(vk_dev, &sh->fast->vk, pAllocator);
+   if (sh->code_in_seg) {
+      struct tvk_device *dev = container_of(vk_dev, struct tvk_device, vk);
+      unsigned seg = tvk_code_segment(sh->vk.stage);
+      simple_mtx_lock(&dev->code_lock);
+      if (dev->code_pending_count < TVK_CODE_MAX_RANGES)
+         dev->code_pending[dev->code_pending_count++] =
+            (struct tvk_code_pending) { seg, sh->code_base, sh->code_alloc_size };
+      simple_mtx_unlock(&dev->code_lock);
+   }
    free(sh->code);
    free(sh->reloc);
    vk_shader_free(vk_dev, pAllocator, &sh->vk);
@@ -1898,6 +2094,7 @@ tvk_reloc_size(const void *reloc)
    return reloc ? 16 + ((const uint32_t *)reloc)[3] * 20 : 0;
 }
 
+_Static_assert(offsetof(struct tvk_shader, vk) == 0, "vk_shader_zalloc initializes the first field");
 #define TVK_SHADER_DATA_OFFSET offsetof(struct tvk_shader, max_gpr)
 
 /* Para la caché: el código final (las correcciones de interpolación no cambian) y su recolocación, que
@@ -1914,7 +2111,9 @@ tvk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader
    blob_write_bytes(blob, sh->reloc, sh->reloc_size);
    blob_write_bytes(blob, (const char *)sh + TVK_SHADER_DATA_OFFSET,
                     sizeof(*sh) - TVK_SHADER_DATA_OFFSET);
-   return !blob->out_of_memory;
+   blob_write_uint32(blob, sh->fast != NULL);
+   return !blob->out_of_memory &&
+          (!sh->fast || tvk_shader_serialize(vk_dev, &sh->fast->vk, blob));
 }
 
 static const struct vk_shader_ops tvk_shader_ops = {
@@ -1926,7 +2125,7 @@ static VkResult tvk_alloc_code(struct tvk_device *dev, struct tvk_shader *sh);
 static VkResult tvk_write_code(struct tvk_device *dev, struct tvk_shader *sh);
 
 static VkResult
-tvk_deserialize(struct vk_device *vk_dev, struct blob_reader *blob, uint32_t binary_version,
+tvk_read_shader(struct vk_device *vk_dev, struct blob_reader *blob, bool fast,
                 const VkAllocationCallbacks *pAllocator, struct vk_shader **shader_out)
 {
    struct tvk_device *dev = container_of(vk_dev, struct tvk_device, vk);
@@ -1943,7 +2142,11 @@ tvk_deserialize(struct vk_device *vk_dev, struct blob_reader *blob, uint32_t bin
    sh->reloc_size = blob_read_uint32(blob);
    const void *reloc = blob_read_bytes(blob, sh->reloc_size);
    blob_copy_bytes(blob, (char *)sh + TVK_SHADER_DATA_OFFSET, sizeof(*sh) - TVK_SHADER_DATA_OFFSET);
-   if (blob->overrun || !sh->code_size || (sh->reloc_size && tvk_reloc_size(reloc) != sh->reloc_size)) {
+   uint32_t extra = blob_read_uint32(blob);
+   if (extra > 1 || (extra && stage != MESA_SHADER_VERTEX && stage != MESA_SHADER_FRAGMENT) ||
+       (fast && extra) || !!sh->constant_count != fast ||
+       sh->constant_count + sh->ubo_count > TVK_MAX_UBOS ||
+       blob->overrun || !sh->code_size || (sh->reloc_size && tvk_reloc_size(reloc) != sh->reloc_size)) {
       vk_shader_free(&dev->vk, pAllocator, &sh->vk);
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
    }
@@ -1972,6 +2175,18 @@ tvk_deserialize(struct vk_device *vk_dev, struct blob_reader *blob, uint32_t bin
       tvk_shader_destroy(&dev->vk, &sh->vk, pAllocator);
       return result;
    }
+   if (extra) {
+      struct vk_shader *child;
+      result = tvk_read_shader(vk_dev, blob, true, pAllocator, &child);
+      if (result != VK_SUCCESS || child->stage != stage) {
+         if (result == VK_SUCCESS)
+            tvk_shader_destroy(vk_dev, child, pAllocator);
+         tvk_shader_destroy(vk_dev, &sh->vk, pAllocator);
+         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+      }
+      sh->fast = container_of(child, struct tvk_shader, vk);
+      sh->vk.scratch_size = MAX2(sh->vk.scratch_size, child->scratch_size);
+   }
    if (getenv("TVK_DEBUG_CACHE"))
       fprintf(stderr, "tesla: shader %s de la caché (%u bytes en 0x%x)\n", mesa_shader_stage_name(stage),
               sh->code_size, sh->code_base);
@@ -1986,21 +2201,129 @@ tvk_code_segment(mesa_shader_stage stage)
           stage == MESA_SHADER_GEOMETRY ? TVK_CODE_SEG_GP : TVK_CODE_SEG_FP;
 }
 
-/* Reserva sitio en el segmento de su etapa (el cálculo va en el de FP) */
+static VkResult
+tvk_deserialize(struct vk_device *dev, struct blob_reader *blob, uint32_t binary_version,
+                const VkAllocationCallbacks *allocator, struct vk_shader **out)
+{
+   return tvk_read_shader(dev, blob, false, allocator, out);
+}
+
+/* ---- Reparto de los segmentos de codigo ----
+ * Cada shader reserva su sitio al crearse (tvk_alloc_code) y lo devuelve al
+ * destruirse, pero el chip puede estar ejecutandolo todavia: el rango va a
+ * la lista de pendientes y solo pasa a la de libres cuando la cola esta
+ * vacia (tvk_device_wait_idle), nunca antes. Si una lista se llena, el
+ * rango se pierde, que es el comportamiento de antes. */
+
+/* Mete [base, base+size) en la lista ordenada, juntando vecinos. */
+static bool
+tvk_code_range_add(struct tvk_code_range *list, uint32_t *count,
+                   uint32_t base, uint32_t size)
+{
+   uint32_t n = *count, i = 0;
+   while (i < n && list[i].base + list[i].size < base)
+      i++;
+   while (i < n && list[i].base <= base + size) {
+      uint32_t end = base + size;
+      if (list[i].base + list[i].size > end)
+         end = list[i].base + list[i].size;
+      if (list[i].base < base)
+         base = list[i].base;
+      size = end - base;
+      memmove(&list[i], &list[i + 1], (n - i - 1) * sizeof(*list));
+      n--;
+   }
+   if (i > 0 && list[i - 1].base + list[i - 1].size >= base) {
+      uint32_t end = base + size;
+      if (list[i - 1].base + list[i - 1].size > end)
+         end = list[i - 1].base + list[i - 1].size;
+      list[i - 1].size = end - list[i - 1].base;
+      *count = n;
+      return true;
+   }
+   if (n >= TVK_CODE_MAX_RANGES)
+      return false;
+   memmove(&list[i + 1], &list[i], (n - i) * sizeof(*list));
+   list[i].base = base;
+   list[i].size = size;
+   *count = n + 1;
+   return true;
+}
+
+/* Saca el primer hueco donde quepa size (first-fit). */
+static bool
+tvk_code_range_take(struct tvk_code_range *list, uint32_t *count,
+                    uint32_t size, uint32_t *base_out)
+{
+   uint32_t n = *count;
+   for (uint32_t i = 0; i < n; i++) {
+      if (list[i].size < size)
+         continue;
+      *base_out = list[i].base;
+      if (list[i].size == size) {
+         memmove(&list[i], &list[i + 1], (n - i - 1) * sizeof(*list));
+         *count = n - 1;
+      } else {
+         list[i].base += size;
+         list[i].size -= size;
+      }
+      return true;
+   }
+   return false;
+}
+
+/* Con code_lock: primero un hueco libre, luego el final del segmento. */
+static bool
+tvk_code_take_locked(struct tvk_device *dev, unsigned seg, uint32_t size,
+                     uint32_t *base_out)
+{
+   if (tvk_code_range_take(dev->code_free[seg], &dev->code_free_count[seg],
+                           size, base_out))
+      return true;
+   if (dev->code_used[seg] + size <= TVK_CODE_SEG_SIZE(seg)) {
+      *base_out = dev->code_used[seg];
+      dev->code_used[seg] += size;
+      return true;
+   }
+   return false;
+}
+
+/* Con code_lock: los pendientes ya son seguros y pasan a libres. */
+static void
+tvk_code_flush_pending(struct tvk_device *dev)
+{
+   for (uint32_t i = 0; i < dev->code_pending_count; i++) {
+      struct tvk_code_pending *pend = &dev->code_pending[i];
+      tvk_code_range_add(dev->code_free[pend->seg],
+                         &dev->code_free_count[pend->seg],
+                         pend->base, pend->size);
+   }
+   dev->code_pending_count = 0;
+}
+
+/* Compute shares the fragment program segment. */
 static VkResult
 tvk_alloc_code(struct tvk_device *dev, struct tvk_shader *sh)
 {
    unsigned seg = tvk_code_segment(sh->vk.stage);
    uint32_t size = align(sh->code_size, 0x40);
+   uint32_t base = 0;
 
    simple_mtx_lock(&dev->code_lock);
-   if (dev->code_used[seg] + size > TVK_CODE_SEG_SIZE(seg)) {
-      simple_mtx_unlock(&dev->code_lock);
-      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "sin sitio para el código de shaders");
-   }
-   sh->code_base = dev->code_used[seg];
-   dev->code_used[seg] += size;
+   bool ok = tvk_code_take_locked(dev, seg, size, &base);
    simple_mtx_unlock(&dev->code_lock);
+   if (!ok && dev->code_pending_count && !tvk_device_wait_idle(dev)) {
+      /* La cola esta vacia: ningun pendiente se esta ejecutando ya. */
+      simple_mtx_lock(&dev->code_lock);
+      tvk_code_flush_pending(dev);
+      ok = tvk_code_take_locked(dev, seg, size, &base);
+      simple_mtx_unlock(&dev->code_lock);
+   }
+   if (!ok)
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "sin sitio para el código de shaders");
+   sh->code_base = base;
+   sh->code_alloc_size = size;
+   sh->code_in_seg = true;
    return VK_SUCCESS;
 }
 
@@ -2063,7 +2386,7 @@ tvk_measure(nir_shader *nir)
 }
 
 static VkResult
-tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
+tvk_compile_variant(struct tvk_device *dev, struct vk_shader_compile_info *info, bool fast,
                    const struct vk_graphics_pipeline_state *state,
                    const VkAllocationCallbacks *pAllocator, struct vk_shader **out)
 {
@@ -2105,7 +2428,12 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
    tvk_lower_nir(nir, &map, nulos || (info->robustness &&
                  info->robustness->storage_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT),
                  nulos || (info->robustness &&
-                 info->robustness->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT));
+                 info->robustness->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT), fast);
+   if (fast && !sh->constant_count) {
+      ralloc_free(nir);
+      vk_shader_free(&dev->vk, pAllocator, &sh->vk);
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
 
    if (stage == MESA_SHADER_COMPUTE) {
       sh->block[0] = nir->info.workgroup_size[0];
@@ -2148,8 +2476,10 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
       pi.prop.cp.inputOffset = 0x14;
    po.driverPriv = &sh->gfx;
 
-   if (getenv("TVK_DEBUG_SHADER"))
+   if (getenv("TVK_DEBUG_SHADER")) {
+      fprintf(stderr, "tesla: %u direct constant slots\n", sh->constant_count);
       nir_print_shader(nir, stderr);
+   }
 
    /* las salidas de XFB: se miran después de compilar (hacen falta los registros) */
    nir_xfb_info *xfb = NULL;
@@ -2173,6 +2503,9 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
       tvk_report("tvk: %s shader, %u instructions, optimizer %d: %lld ms, result %d, %u bytes, %u registers, %u spill",
                  mesa_shader_stage_name(stage), instrs, pi.optLevel, (long long)took, ret,
                  ret ? 0 : po.bin.codeSize, po.bin.maxGPR + 1, po.bin.tlsSpace);
+   if (ret || took > 200)
+      tvk_report("tvk: buffer reads %u, words %u, aligned to 16 %u, in loops %u",
+                 tvk_loads.n, tvk_loads.words, tvk_loads.aligned, tvk_loads.looped);
    if (ret || took > 200)
       tvk_report("tvk: size before lowering %u blocks %u instructions %u textures %u loops, after %u %u %u %u",
                  first.blocks, first.instrs, first.tex, first.loops, last.blocks, last.instrs, last.tex, last.loops);
@@ -2248,6 +2581,30 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
 
    *out = &sh->vk;
    return VK_SUCCESS;
+}
+
+/* Always keep the ordinary shader. No draw may trigger compilation. */
+static VkResult
+tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
+                   const struct vk_graphics_pipeline_state *state,
+                   const VkAllocationCallbacks *allocator, struct vk_shader **out)
+{
+   struct vk_shader_compile_info alt = *info;
+   mesa_shader_stage stage = info->nir->info.stage;
+   alt.nir = (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_FRAGMENT) &&
+             tvk_usa_global(info->nir) ? nir_shader_clone(NULL, info->nir) : NULL;
+   VkResult result = tvk_compile_variant(dev, info, false, state, allocator, out);
+   if (result != VK_SUCCESS || !alt.nir) {
+      ralloc_free(alt.nir);
+      return result;
+   }
+   struct vk_shader *child;
+   if (tvk_compile_variant(dev, &alt, true, state, allocator, &child) == VK_SUCCESS) {
+      struct tvk_shader *sh = container_of(*out, struct tvk_shader, vk);
+      sh->fast = container_of(child, struct tvk_shader, vk);
+      sh->vk.scratch_size = MAX2(sh->vk.scratch_size, child->scratch_size);
+   }
+   return result;
 }
 
 static VkResult

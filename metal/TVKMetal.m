@@ -15,12 +15,19 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan_core.h>
 #include "tvk_layer.h"
+#include "tvk_constants.h"
+static void (*directBindings)(VkCommandBuffer,const struct tvk_direct_list *);
 #include "probe_check.h"
 #pragma clang diagnostic ignored "-Wprotocol"
 #pragma clang diagnostic ignored "-Wobjc-protocol-property-synthesis"
 
 #define INSTANCE(X) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceMemoryProperties) X(GetPhysicalDeviceProperties) X(CreateDevice) X(GetDeviceProcAddr) \
  X(GetPhysicalDeviceFormatProperties)
+#ifdef TVK_WATCH
+#define WATCHED(X) X(CreateQueryPool) X(DestroyQueryPool) X(CmdResetQueryPool) X(CmdWriteTimestamp) X(GetQueryPoolResults)
+#else
+#define WATCHED(X)
+#endif
 #define DEVICE(X) X(GetDeviceQueue) X(CreateCommandPool) X(DestroyCommandPool) X(AllocateCommandBuffers) \
  X(BeginCommandBuffer) X(EndCommandBuffer) X(QueueSubmit) X(CreateFence) X(DestroyFence) X(WaitForFences) X(GetFenceStatus) X(CmdPipelineBarrier) \
  X(CreateBuffer) X(GetBufferMemoryRequirements) X(AllocateMemory) X(BindBufferMemory) X(MapMemory) \
@@ -35,7 +42,7 @@
  X(CmdBindVertexBuffers) X(CmdBindIndexBuffer) X(CmdDraw) X(CmdDrawIndexed) X(CmdSetViewport) \
  X(CmdSetScissor) X(CmdSetCullMode) X(CmdSetFrontFace) X(CmdSetDepthTestEnable) X(CmdSetDepthWriteEnable) \
  X(CmdSetStencilOp) X(CmdSetStencilTestEnable) X(CmdSetStencilReference) X(CmdSetStencilCompareMask) X(CmdSetStencilWriteMask) \
- X(CmdSetDepthCompareOp) X(CmdSetPrimitiveTopology) X(CmdSetPrimitiveRestartEnable) X(CmdSetBlendConstants)
+ X(CmdSetDepthCompareOp) X(CmdSetPrimitiveTopology) X(CmdSetPrimitiveRestartEnable) X(CmdSetBlendConstants) WATCHED(X)
 #define DECL(x) static PFN_vk##x vk##x;
 DECL(CreateInstance) INSTANCE(DECL) DEVICE(DECL)
 static VkPhysicalDeviceMemoryProperties memory;
@@ -68,6 +75,9 @@ static BOOL start(void) {
     NSString *dir=[[NSString stringWithUTF8String:info.dli_fname] stringByDeletingLastPathComponent];
     void *lib=dlopen([[dir stringByAppendingPathComponent:@"libvulkan_tesla.dylib"] fileSystemRepresentation],RTLD_LOCAL|RTLD_NOW);
     INIT(lib)
+    // Optional private ABI. Older drivers keep the normal address fetches.
+    if(!getenv("TVK_NO_FAST_CONSTANTS"))
+        directBindings=(__typeof__(directBindings))dlsym(lib,"tvk_MetalDirectBindings1");
     PFN_vkGetInstanceProcAddr lookup=(PFN_vkGetInstanceProcAddr)dlsym(lib,"vk_icdGetInstanceProcAddr");
     INIT(lookup)
     VkInstance instance=NULL;
@@ -152,6 +162,7 @@ void TVKMetalSetPublicDevice(id<MTLDevice> d){face=d;}
     if(len){void *zero=calloc(1,len);[call setReturnValue:zero];free(zero);}
 }
 @end
+#include "Watch.inc"
 static BOOL allocate(VkMemoryRequirements r,VkDeviceMemory *m,BOOL mapped,BOOL address,VkMemoryPropertyFlags prefer) {
     // Tiled images each require their own kind. Buffers need a coherent mapping.
     uint32_t type=0;
@@ -161,8 +172,10 @@ static BOOL allocate(VkMemoryRequirements r,VkDeviceMemory *m,BOOL mapped,BOOL a
     while(type<memory.memoryTypeCount&&(!(r.memoryTypeBits&(1u<<type))||
           (memory.memoryTypes[type].propertyFlags&need)!=need))type++;
     VkMemoryAllocateFlagsInfo flags={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,.flags=VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
-    return type<memory.memoryTypeCount&&!vkAllocateMemory(gpu,&(VkMemoryAllocateInfo){.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+    BOOL ok=type<memory.memoryTypeCount&&!vkAllocateMemory(gpu,&(VkMemoryAllocateInfo){.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .pNext=address?&flags:NULL,.memoryTypeIndex=type,.allocationSize=r.size},NULL,m);
+    if(ok)watchMemory(*m,r.size,!mapped?0:prefer?2:1);
+    return ok;
 }
 #include "Heap.inc"
 @interface TVBuffer:TVResource<MTLBuffer>{
@@ -177,7 +190,7 @@ static BOOL allocate(VkMemoryRequirements r,VkDeviceMemory *m,BOOL mapped,BOOL a
 - (void)dealloc{
     if(map)vkUnmapMemory(gpu,mem);
     if(buf)vkDestroyBuffer(gpu,buf,NULL);
-    if(mem)vkFreeMemory(gpu,mem,NULL);
+    if(mem){watchMemory(mem,0,0);vkFreeMemory(gpu,mem,NULL);}
 }
 @end
 // A readback buffer only receives copies. That is the one use for which the
@@ -215,12 +228,16 @@ static TVBuffer *buffer(NSUInteger n,const void *data){return allocateBuffer(n,d
     NSMutableArray *inlineData;
     TVBuffer *table; NSUInteger tableUsed; // room for shader fields that do not fit the push block
     CFTimeInterval submitting,started,stopped;
+#ifdef TVK_WATCH
+    double watchBorn,watchUp,watchRan,watchRead;
+    MTLScissorRect watchCut; NSMutableArray *watchDraws; VkQueryPool watchPool; double watchSent,watchDone,watchCpu;
+#endif
     NSError *failure;
     MTLCommandBufferStatus state;
     TVQueue *owner;
     VkFence fence;
     uint64_t ticket;
-    BOOL finished,scheduledDone; NSMutableArray *parts;
+    BOOL finished,scheduledDone,stored; NSMutableArray *parts;
 }
 - (instancetype)initWithUsage:(VkCommandBufferUsageFlags)usage;
 - (void)commitRecording;
@@ -341,17 +358,36 @@ static BOOL transferAt(TVCommand *c,TVTexture *t,MTLOrigin o,MTLSize s,TVBuffer 
 static BOOL transfer(TVCommand *c,TVTexture *t,MTLOrigin o,MTLSize s,TVBuffer *b,NSUInteger offset,NSUInteger row,BOOL upload){
     return transferAt(c,t,o,s,b,offset,row,upload,0,0);
 }
-static BOOL stagePixels(TVTexture *t,void *ptr,NSUInteger row,MTLRegion r,NSUInteger level,NSUInteger slice,BOOL upload) {
-    if(!ptr||!region(t,r.origin,r.size,level,slice)||row<t->texel*r.size.width||row>UINT32_MAX){problem(@"invalid 2D texture region");return NO;}
+static int stageStrip(TVTexture *t,void *ptr,NSUInteger row,MTLRegion r,NSUInteger level,NSUInteger slice,BOOL upload) {
+    if(!ptr||!region(t,r.origin,r.size,level,slice)||row<t->texel*r.size.width||row>UINT32_MAX){problem(@"invalid 2D texture region");return 0;}
     NSUInteger pitch=r.size.width*t->texel;
     TVBuffer *b=allocateBuffer(pitch*r.size.height,NULL,!upload);
+    if(!b)return -1;
     TVCommand *c=[TVCommand new];
-    if(!b||!c)return NO;
+    if(!c)return 0;
     if(upload)tvRows(b->map,pitch,ptr,row,pitch,r.size.height);
-    if(!transferAt(c,t,r.origin,r.size,b,0,pitch,upload,level,slice))return NO;
+    if(!transferAt(c,t,r.origin,r.size,b,0,pitch,upload,level,slice))return 0;
     [c commit];
-    if(c->failure)return NO;
+    if(c->failure)return 0;
     if(!upload)tvRows(ptr,row,b->map,pitch,pitch,r.size.height);
+    return 1;
+}
+// Uploads go in strips of at most 1 MiB, smaller when even that does not fit. One
+// 4 MiB block for a whole screen was not free after a few screenshots, although
+// half of the chip's 31 MiB was (2026-12-29).
+static BOOL stagePixels(TVTexture *t,void *ptr,NSUInteger row,MTLRegion r,NSUInteger level,NSUInteger slice,BOOL upload) {
+    NSUInteger pitch=r.size.width*t->texel,rows=r.size.height;
+    if(upload&&pitch)rows=MAX(1,MIN(rows,(1u<<20)/pitch));
+    if(!rows||r.size.depth>1)return stageStrip(t,ptr,row,r,level,slice,upload)==1;
+    for(NSUInteger y=0;y<r.size.height;){
+        MTLRegion part=r;
+        part.origin.y+=y;part.size.height=MIN(rows,r.size.height-y);
+        int done=0;
+        @autoreleasepool{done=stageStrip(t,(char *)ptr+(ptr?y*row:0),row,part,level,slice,upload);}
+        if(done<0&&rows>16){rows/=2;continue;}
+        if(done!=1)return NO;
+        y+=part.size.height;
+    }
     return YES;
 }
 // The surface is authoritative between submissions. Never hold a surface lock
@@ -440,7 +476,7 @@ static TVTexture *lend(TVTexture *b);
     copy=nil;
     if(view)vkDestroyImageView(gpu,view,NULL);
     if(image)vkDestroyImage(gpu,image,NULL);
-    if(mem)vkFreeMemory(gpu,mem,NULL);
+    if(mem){watchMemory(mem,0,0);vkFreeMemory(gpu,mem,NULL);}
     if(timed){cost.release+=CACurrentMediaTime()-start;cost.released++;}
 }
 @end
@@ -621,6 +657,45 @@ static TVSampler *samplerState(MTLSamplerDescriptor *d){
     VkShaderModule vs,fs; VkFormat colors[8],depth; uint32_t colorCount,alphaMask; VkPipeline wire;
 }
 @end
+#ifdef TVK_WATCH
+static void watchScissor(TVCommand *c,MTLScissorRect s){c->watchCut=s;}
+static void watchDraw(TVCommand *c,TVTexture *t,TVPipeline *p,NSUInteger n){
+    if(!c->watchDraws)c->watchDraws=[NSMutableArray array];
+    // Mark 0 before the first draw, then one after each: when all of it was finished on the chip.
+    if(c->watchPool&&!c->watchDraws.count)vkCmdWriteTimestamp(c->cb,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,c->watchPool,0);
+    [c->watchDraws addObject:[NSString stringWithFormat:@"%lux%lu cut %lu,%lu %lux%lu n%lu pipe %04x",(unsigned long)t->w,(unsigned long)t->h,
+        (unsigned long)c->watchCut.x,(unsigned long)c->watchCut.y,(unsigned long)c->watchCut.width,(unsigned long)c->watchCut.height,
+        (unsigned long)n,(unsigned)((uintptr_t)(__bridge void *)p>>4)&0xffff]];
+}
+static void watchMark(TVCommand *c){
+    if(c->watchPool&&c->watchDraws.count<255)vkCmdWriteTimestamp(c->cb,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,c->watchPool,(uint32_t)c->watchDraws.count);
+}
+static void watchList(TVCommand *c){
+    static unsigned seen;
+    if(seen++%8>1)return;
+    NSUInteger count=c->watchDraws.count;
+    uint64_t t[255]={0};
+    uint32_t q=count?(uint32_t)MIN(count+1,255):0;
+    VkResult got=c->watchPool&&q?vkGetQueryPoolResults(gpu,c->watchPool,0,q,sizeof t,t,8,VK_QUERY_RESULT_64_BIT):VK_NOT_READY;
+    NSLog(@"TVKMetal frame %u: %lu draws, submit call %.1f ms, wait %.1f ms, processor time in both %.1f ms, chip times %d, first to last draw %.2f ms",
+        seen,(unsigned long)count,1e3*(c->watchSent-c->watchUp),1e3*(c->watchDone-c->watchSent),1e3*c->watchCpu,got,q?(t[q-1]-t[0])/1e6:0);
+    // The slowest steps, as a share of the whole: the chip's clock unit is not trusted.
+    if(got||q<2)return;
+    double all=t[q-1]-t[0];
+    NSMutableArray *order=[NSMutableArray array];
+    for(uint32_t k=0;k+1<q;k++)[order addObject:@[@(t[k+1]-t[k]),@(k)]];
+    [order sortUsingComparator:^(NSArray *a,NSArray *b){return [b[0] compare:a[0]];}];
+    for(NSUInteger k=0;k<order.count&&k<14;k++){
+        NSUInteger at=[order[k][1] unsignedIntegerValue];
+        NSLog(@"TVKMetal frame %u: %.1f%% step %lu: %@",seen,100*[order[k][0] doubleValue]/all,(unsigned long)at,c->watchDraws[at]);
+    }
+    NSLog(@"TVKMetal frame %u: last step %@",seen,c->watchDraws.lastObject);
+}
+#else
+#define watchScissor(c,s) ((void)0)
+#define watchDraw(c,t,p,n) ((void)0)
+#define watchMark(c) ((void)0)
+#endif
 @implementation TVPipeline
 - (void)dealloc{
     for(size_t k=0;k<ninner;k++)if(inner[k])vkDestroySampler(gpu,inner[k],NULL);
@@ -762,7 +837,12 @@ static TVRenderState *renderState(MTLRenderPipelineDescriptor *d,NSError **error
         .dynamicStateCount=sizeof(dyn)/sizeof(*dyn),.pDynamicStates=dyn}};
     Digest key={0};
     int dir=pipelineKey(&key,v,f,&r,p->depth,formats,blends);
-    if(!compilePair(dir,key,ci,p))return refuse(error,@"graphics or wireframe pipeline");
+#ifdef TVK_WATCH
+    NSLog(@"TVKMetal made pipe %04x: %@ / %@, label %@",(unsigned)((uintptr_t)(__bridge void *)p>>4)&0xffff,d.vertexFunction.name,d.fragmentFunction.name,d.label);
+#endif
+    VkResult pipeResult=VK_SUCCESS;const char *pipeStep=NULL;
+    if(!compilePair(dir,key,ci,p,&pipeResult,&pipeStep))return refuse(error,[NSString stringWithFormat:
+        @"graphics or wireframe pipeline: %s failed with VkResult %d",pipeStep?pipeStep:"pipeline",(int)pipeResult]);
     double done=CACurrentMediaTime();
     if(done-begun>0.2)NSLog(@"TVKMetal slow pipeline: translate %.0f ms, compile %.0f ms",(translated-begun)*1e3,(done-translated)*1e3);
     return p;
@@ -854,11 +934,14 @@ static BOOL bindResources(TVEncoder *e,VkImage *targets,TVTexture *depthTarget){
     uint8_t bytes[128]={0};
     // Each stage may have a table for what does not fit the push block. It is written
     // once per draw and never reused inside a command buffer, as the chip reads it later.
+    struct tvk_direct_list direct[2]={0};
+    uint32_t tablePush[2]={0};
     char *tables[2]={0};uint64_t tableAddress[2]={0};uint32_t tableSize[2]={0};
     for(size_t k=0;k<o->npush;k++){
         TVKPush a=o->push[k];
         if(a.kind!=TVK_TABLE)continue;
         unsigned f=a.stages==VK_SHADER_STAGE_FRAGMENT_BIT;
+        tablePush[f]=a.offset;
         NSUInteger need=(a.minimum+15)&~15u;
         if(!c->table||c->tableUsed+need>c->table->size){
             c->table=buffer(need>65536?need:65536,NULL);c->tableUsed=0;
@@ -928,6 +1011,16 @@ static BOOL bindResources(TVEncoder *e,VkImage *targets,TVTexture *depthTarget){
         default:return NO;
         }
         if(a.size>8)return NO;
+        if(directBindings&&a.size==8&&direct[f].count<TVK_DIRECT_MAX&&
+           (a.kind==TVK_ADDRESS||a.kind==TVK_CONSTANTS||a.kind==TVK_ZEROS||a.kind==TVK_TABLE)){
+            uint32_t bias=a.kind==TVK_ADDRESS?0x80000000u:0;
+            NSUInteger length=a.kind==TVK_TABLE?tableSize[f]:
+                a.kind==TVK_CONSTANTS?p->constants[f]->size:a.kind==TVK_ZEROS?zeros->size:
+                b?b->size-s->offset[i]:4096;
+            direct[f].items[direct[f].count++]=(struct tvk_direct){
+                far?tablePush[f]:at,far?at:TVK_DIRECT_PUSH,bias,
+                length>65536?65536:(uint32_t)length,value+bias};
+        }
         memcpy((far?tables[f]:(char *)bytes)+at,&value,a.size);
     }
     // No partially-bound descriptor arrays on Tesla.
@@ -959,6 +1052,7 @@ static BOOL bindResources(TVEncoder *e,VkImage *targets,TVTexture *depthTarget){
         TVKRange a=o->ranges[k];
         vkCmdPushConstants(c->cb,p->layout,a.stages,a.offset,a.size,bytes+a.offset);
     }
+    if(directBindings)directBindings(c->cb,direct);
     return YES;
 }
 @interface TVRender:TVEncoder<MTLRenderCommandEncoder>{
@@ -1019,6 +1113,7 @@ SLOTS(Fragment,fragment)
 - (void)setScissorRect:(MTLScissorRect)s{
     VALIDATE(s.x<=target->w&&s.y<=target->h&&s.width<=target->w-s.x&&s.height<=target->h-s.y);
     vkCmdSetScissor(cmd->cb,0,1,&(VkRect2D){{s.x,s.y},{s.width,s.height}});
+    watchScissor(cmd,s);
 }
 - (void)setViewports:(const MTLViewport *)v count:(NSUInteger)n{
     VALIDATE(n==1&&v);[self setViewport:v[0]];
@@ -1039,6 +1134,7 @@ SLOTS(Fragment,fragment)
     VALIDATE(ps&&type>=MTLPrimitiveTypeTriangle&&type<=MTLPrimitiveTypeTriangleStrip&&first<=UINT32_MAX&&
         n<=UINT32_MAX&&instances<=UINT32_MAX&&initial<=UINT32_MAX&&base>=INT32_MIN&&base<=INT32_MAX);
     if(!n||!instances)return;
+    watchDraw(cmd,target,ps,n);
     vkCmdSetPrimitiveTopology(cmd->cb,type==MTLPrimitiveTypeTriangle?VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
     vkCmdSetPrimitiveRestartEnable(cmd->cb,ib&&type==MTLPrimitiveTypeTriangleStrip);
     for(size_t k=0;k<ps->out->nvb;k++){
@@ -1056,6 +1152,7 @@ SLOTS(Fragment,fragment)
         vkCmdBindIndexBuffer(cmd->cb,ib->buf,off,stride==2?VK_INDEX_TYPE_UINT16:VK_INDEX_TYPE_UINT32);
         vkCmdDrawIndexed(cmd->cb,n,instances,0,base,initial);
     }else vkCmdDraw(cmd->cb,n,instances,first,initial);
+    watchMark(cmd);
 }
 #define DRAW drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n
 - (void)DRAW{[self drawPrimitives:t vertexStart:s vertexCount:n instanceCount:1];}
@@ -1346,6 +1443,9 @@ static TVTexture *attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAtt
 - (instancetype)init{return [self initWithUsage:VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT];}
 - (instancetype)initWithUsage:(VkCommandBufferUsageFlags)usage{
     self=[super init];if(!self)return nil;
+#ifdef TVK_WATCH
+    watchBorn=CACurrentMediaTime();
+#endif
     keep=[NSMutableArray array];handlers=[NSMutableArray array];scheduled=[NSMutableArray array];presents=[NSMutableArray array];
     if(tvResult(VK_SUCCESS))return refuse(NULL,@"Vulkan device lost");
     if(tvResult(vkCreateCommandPool(gpu,&(VkCommandPoolCreateInfo){.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO},NULL,&pool))||
@@ -1353,9 +1453,17 @@ static TVTexture *attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAtt
           .commandPool=pool,.commandBufferCount=1},&cb))||
        tvResult(vkBeginCommandBuffer(cb,&(VkCommandBufferBeginInfo){.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
           .flags=usage})))return refuse(NULL,tvResult(VK_SUCCESS)?@"Vulkan device lost":@"Vulkan command allocation");
+#ifdef TVK_WATCH
+    if(!vkCreateQueryPool(gpu,&(VkQueryPoolCreateInfo){.sType=VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,.queryType=VK_QUERY_TYPE_TIMESTAMP,
+        .queryCount=255},NULL,&watchPool))vkCmdResetQueryPool(cb,watchPool,0,255);
+#endif
     return self;
 }
 - (void)releasePools{
+#ifdef TVK_WATCH
+    if(watchPool)vkDestroyQueryPool(gpu,watchPool,NULL);
+    watchPool=NULL;
+#endif
     if(pool)vkDestroyCommandPool(gpu,pool,NULL);
     if(descriptors)vkDestroyDescriptorPool(gpu,descriptors,NULL);
     for(unsigned i=0;i<nfull;i++)vkDestroyDescriptorPool(gpu,full[i],NULL);
@@ -1420,15 +1528,42 @@ static TVTexture *attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAtt
     submitting=CACurrentMediaTime();
     [self submitParts];
     if(!self.error&&!syncSurfaces(surfaces,NO))[self fail:@"IOSurface upload failed"];
+#ifdef TVK_WATCH
+    watchUp=CACurrentMediaTime();
+    watchCpu=-(double)clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)/1e9;
+#endif
     [self submitGPU];
+#ifdef TVK_WATCH
+    watchSent=CACurrentMediaTime();watchCpu+=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)/1e9;
+#endif
     [self didSubmit];
 }
-- (void)completePublic{
+// The chip is done and shared pictures hold the result. Always runs once, also
+// after a failure, because commit waits for it.
+- (void)storePublic{
     double start=presents.count?CACurrentMediaTime():0;
+#ifdef TVK_WATCH
+    double cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)/1e9;
+#endif
     [self checkResult:tvFinish(&fence)];
+#ifdef TVK_WATCH
+    watchDone=CACurrentMediaTime();watchCpu+=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)/1e9-cpu;
+#endif
     @synchronized(self){if(started)stopped=CACurrentMediaTime();}
+#ifdef TVK_WATCH
+    watchRan=CACurrentMediaTime();
+#endif
     if(!self.error&&!syncSurfaces(writes,YES))[self fail:@"IOSurface readback failed"];
+#ifdef TVK_WATCH
+    watchRead=CACurrentMediaTime();
+#endif
     if(presents.count)timing.submit+=CACurrentMediaTime()-start;
+    [gate lock];
+    stored=YES;
+    [gate broadcast];
+    [gate unlock];
+}
+- (void)completePublic{
     [gate lock];
     callbackThread=[NSThread currentThread];
     scheduledDone=YES;
@@ -1437,6 +1572,10 @@ static TVTexture *attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAtt
     if(!self.error)for(TVDrawable *d in presents)if(![d publish])[self fail:@"present failed"];
     @synchronized(self){state=failure?MTLCommandBufferStatusError:MTLCommandBufferStatusCompleted;}
     for(MTLCommandBufferHandler block in handlers)block(self);
+#ifdef TVK_WATCH
+    watchList(self);
+    watchFrame(submitting-watchBorn,watchUp-submitting,watchRan-watchUp,watchRead-watchRan,CACurrentMediaTime()-watchRead);
+#endif
     [self releaseRecording];
     [gate lock];
     callbackThread=nil;
@@ -1469,7 +1608,7 @@ static TVTexture *attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAtt
         for(MTLCommandBufferHandler block in handlers)block(self);
         [self releaseRecording];
         [gate lock];
-        finished=scheduledDone=YES;
+        finished=scheduledDone=stored=YES;
         [gate broadcast];
         [gate unlock];
         return;
@@ -1485,6 +1624,7 @@ static TVTexture *attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAtt
         double start=CACurrentMediaTime();
         [self submitPublic];
         timing.submit+=CACurrentMediaTime()-start;
+        [self storePublic];
         [self completePublic];
         return;
     }
@@ -1492,11 +1632,15 @@ static TVTexture *attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAtt
     // tickets. Both blocks retain self, including its pools and resource list.
     dispatch_async(submissions,^{@autoreleasepool{
         [self submitPublic];
-        dispatch_block_t finish=^{@autoreleasepool{[self completePublic];}};
-        // Two wrappers can alias the same IOSurface. Serialize stored output
-        // through its callbacks before allowing the next external refresh.
-        if(self->writes.count)dispatch_sync(completions,finish);
-        else dispatch_async(completions,finish);
+        // Two wrappers can alias the same IOSurface: store this one before the
+        // next submission refreshes it. Not on the completion queue, where a
+        // callback may be waiting for a lock that a caller of commit holds.
+        BOOL early=self->writes.count!=0;
+        if(early)[self storePublic];
+        dispatch_async(completions,^{@autoreleasepool{
+            if(!early)[self storePublic];
+            [self completePublic];
+        }});
     }});
     [gate unlock];
 }

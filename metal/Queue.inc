@@ -11,20 +11,38 @@
         @synchronized(self){state=MTLCommandBufferStatusEnqueued;}
     }
 }
+// Another process may read a shared picture as soon as commit returns: a
+// screenshot, or our kext copying the frame to the screen. Apple's drivers make
+// that reader wait for the chip. Ours cannot, so the picture is stored first.
+- (void)waitForStore{
+    [gate lock];
+    while(!stored&&callbackThread!=[NSThread currentThread])[gate wait];
+    [gate unlock];
+}
 - (void)commit{
     if(!owner){[self commitRecording];return;}
+    BOOL shares=writes.count!=0;
+    for(TVBoundary *part in parts)shares|=part->outputs.count!=0;
+    if([self commitInOrder]&&shares)[self waitForStore];
+}
+// NO when an earlier command in the queue is not committed yet, so waiting for
+// this one could last for ever.
+- (BOOL)commitInOrder{
     @synchronized(owner){
-        if(committed){problem(@"duplicate commit");return;}
+        if(committed){problem(@"duplicate commit");return NO;}
         if(!queued)[self enqueue];
         [self commitRecording];
-        if(owner->draining)return;
+        if(owner->draining){
+            for(TVCommand *c in owner->pending){if(!c->committed)return NO;if(c==self)break;}
+            return YES;
+        }
         owner->draining=YES;
     }
     for(;;){
         TVCommand *next;
         @synchronized(owner){
             next=owner->pending.firstObject;
-            if(!next||!next->committed){owner->draining=NO;return;}
+            if(!next||!next->committed){owner->draining=NO;return ![owner->pending containsObject:self];}
             [owner->pending removeObjectAtIndex:0];
         }
         [next admitRecording];
