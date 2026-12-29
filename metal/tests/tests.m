@@ -322,6 +322,140 @@ static int handoff_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
     return ok;
 }
 
+@protocol TVImportProbe
+- (BOOL)hasSurfaceImport;
+@end
+static id<MTLTexture> store_target(id<MTLDevice> d,int pitch)
+{
+    NSDictionary *props=@{(__bridge NSString *)kIOSurfaceWidth:@64,(__bridge NSString *)kIOSurfaceHeight:@16,
+        (__bridge NSString *)kIOSurfaceBytesPerElement:@4,(__bridge NSString *)kIOSurfaceBytesPerRow:@(pitch),
+        (__bridge NSString *)kIOSurfacePixelFormat:@((uint32_t)'BGRA')};
+    IOSurfaceRef s=IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    if (!s) return nil;
+    MTLTextureDescriptor *desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        width:64 height:16 mipmapped:NO];
+    desc.storageMode=MTLStorageModeShared;desc.usage=MTLTextureUsageRenderTarget;
+    id<MTLTexture> t=[d newTextureWithDescriptor:desc iosurface:s plane:0];
+    CFRelease(s);
+    return t;
+}
+static int clear_shared(id<MTLCommandQueue> q,id<MTLTexture> t,int imported)
+{
+    if (!t) return 0;
+    id<MTLCommandBuffer> cmd=[q commandBuffer];
+    id<MTLRenderCommandEncoder> e=[cmd renderCommandEncoderWithDescriptor:pass(t,nil)];
+    if (!e) return 0;
+    [e endEncoding];[cmd commit];
+    IOSurfaceRef s=t.iosurface;
+    if (IOSurfaceLock(s,kIOSurfaceLockReadOnly,NULL)) return 0;
+    size_t row=IOSurfaceGetBytesPerRow(s);
+    const uint8_t *p=IOSurfaceGetBaseAddress(s);
+    int ok=1;
+    for (unsigned y=0;y<16;y++)for (unsigned x=0;x<64;x++)
+        if (memcmp(p+y*row+x*4,(uint8_t[]){255,0,0,255},4)) ok=0;
+    if (IOSurfaceUnlock(s,kIOSurfaceLockReadOnly,NULL)) ok=0;
+    [cmd waitUntilCompleted];
+    return ok&&!cmd.error&&[(id<TVImportProbe>)t hasSurfaceImport]==imported;
+}
+static int readback_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
+{
+    const char *off=getenv("TVK_NO_SURFACE_IMPORT");
+    int direct=!off||strcmp(off,"1")!=0;
+    id<MTLTexture> t[9];
+    for (int i=0;i<9;i++) {
+        if (i==8&&!clear_shared(q,t[0],direct)) return 0;
+        t[i]=store_target(d,256);
+        if (!clear_shared(q,t[i],direct)) return 0;
+    }
+    // Touching zero should evict one when the ninth import arrives.
+    if ([(id<TVImportProbe>)t[1] hasSurfaceImport]||
+        [(id<TVImportProbe>)t[0] hasSurfaceImport]!=direct) return 0;
+    // The signal ends a segment. The last segment has no destinations.
+    id<MTLEvent> event=[d newEvent];
+    id<MTLCommandBuffer> split=[q commandBuffer];
+    id<MTLRenderCommandEncoder> draw=[split renderCommandEncoderWithDescriptor:pass(t[1],nil)];
+    if (!event||!draw) return 0;
+    [draw endEncoding];[split encodeSignalEvent:event value:1];[split commit];
+    if ([(id<TVImportProbe>)t[1] hasSurfaceImport]!=direct) return 0;
+    [split waitUntilCompleted];
+    if (split.error) return 0;
+    id<MTLTexture> padded=store_target(d,65536);
+    if (!clear_shared(q,padded,0)||!clear_shared(q,padded,0)) return 0;
+    // The queued command is the last owner before submission. Drop even
+    // the encoder and autoreleased descriptor before letting it run.
+    id<MTLCommandBuffer> head=[q commandBuffer],busy=[q commandBufferWithUnretainedReferences];
+    [head enqueue];
+    @autoreleasepool {
+        id<MTLRenderCommandEncoder> e=[busy renderCommandEncoderWithDescriptor:pass(t[0],nil)];
+        if (!e) return 0;
+        [e endEncoding];[busy commit];t[0]=nil;
+    }
+    [head commit];[busy waitUntilCompleted];
+    return !busy.error&&clear_shared(q,t[1],direct);
+}
+
+static int check_reduced(id<MTLDevice> d,id<MTLCommandQueue> q,IOSurfaceRef s,unsigned plane,
+                         MTLPixelFormat format,unsigned side,unsigned channels)
+{
+    MTLTextureDescriptor *desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+        width:side height:side mipmapped:NO];
+    desc.storageMode=MTLStorageModeShared;desc.usage=MTLTextureUsageShaderRead;
+    id<MTLTexture> t=[d newTextureWithDescriptor:desc iosurface:s plane:plane];
+    if (!t||t.width!=side||t.height!=side||t.iosurfacePlane!=plane) return 0;
+    uint8_t corner[256],last[]={3,4,5,6},got[4]={0};
+    for (unsigned i=0;i<64;i++)for (unsigned k=0;k<channels;k++)
+        corner[i*channels+k]=(i%2?100:20)+10*k;
+    MTLRegion end=MTLRegionMake2D(side-1,side-1,1,1);
+    [t replaceRegion:end mipmapLevel:0 withBytes:last bytesPerRow:channels];
+    [t getBytes:got bytesPerRow:channels fromRegion:end mipmapLevel:0];
+    if (memcmp(got,last,channels)) return 0;
+    [t replaceRegion:MTLRegionMake2D(0,0,8,8) mipmapLevel:0 withBytes:corner bytesPerRow:8*channels];
+    id<MTLTexture> out=image2d(d,MTLPixelFormatRGBA8Unorm,2,2,MTLTextureUsageRenderTarget);
+    id<MTLRenderPipelineState> p=pipeline(d,MTLPixelFormatRGBA8Unorm,0,1,0);
+    id<MTLSamplerState> sampler=[d newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
+    struct point points[]={{{-1,-1,0,1},{0,0,0,1}},{{3,-1,0,1},{0,0,0,1}},{{-1,3,0,1},{0,0,0,1}}};
+    id<MTLBuffer> vertices=shared(d,points,sizeof points);
+    if (!p||!out||!vertices||!sampler) return 0;
+    id<MTLCommandBuffer> cmd=[q commandBuffer];
+    id<MTLRenderCommandEncoder> e=[cmd renderCommandEncoderWithDescriptor:pass(out,nil)];
+    if (!e) return 0;
+    [e setRenderPipelineState:p];[e setVertexBuffer:vertices offset:0 atIndex:0];
+    [e setViewport:(MTLViewport){0,0,2,2,0,1}];
+    [e setFragmentTexture:t atIndex:0];[e setFragmentSamplerState:sampler atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[e endEncoding];
+    if (!submit(cmd)) return 0;
+    [out getBytes:got bytesPerRow:4 fromRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0];
+    uint8_t expected[]={channels==4?80:60,channels>=2?70:0,channels==4?60:0,channels==4?90:255};
+    if (memcmp(got,expected,4)) return 0;
+    id<MTLCommandBuffer> bad=[q commandBuffer];
+    id<MTLBlitCommandEncoder> blit=[bad blitCommandEncoder];
+    [blit copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+        sourceSize:MTLSizeMake(1,1,1) toBuffer:vertices destinationOffset:0 destinationBytesPerRow:4 destinationBytesPerImage:4];
+    [blit endEncoding];[bad commit];[bad waitUntilCompleted];
+    return bad.error!=nil;
+}
+static int reduced_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
+{
+    NSDictionary *y=@{@"IOSurfacePlaneWidth":@6016,@"IOSurfacePlaneHeight":@6016,@"IOSurfacePlaneBytesPerElement":@1,
+        @"IOSurfacePlaneBytesPerRow":@6016,@"IOSurfacePlaneOffset":@0,@"IOSurfacePlaneSize":@(6016*6016)};
+    NSDictionary *uv=@{@"IOSurfacePlaneWidth":@3008,@"IOSurfacePlaneHeight":@3008,@"IOSurfacePlaneBytesPerElement":@2,
+        @"IOSurfacePlaneBytesPerRow":@6016,@"IOSurfacePlaneOffset":@(6016*6016),@"IOSurfacePlaneSize":@(6016*3008)};
+    NSDictionary *props=@{(__bridge NSString *)kIOSurfaceWidth:@6016,(__bridge NSString *)kIOSurfaceHeight:@6016,
+        (__bridge NSString *)kIOSurfacePixelFormat:@((uint32_t)'420v'),@"IOSurfaceAllocSize":@(6016*9024),
+        @"IOSurfacePlaneInfo":@[y,uv]};
+    IOSurfaceRef s=IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    if (!s) return 0;
+    int ok=check_reduced(d,q,s,0,MTLPixelFormatR8Unorm,6016,1)&&check_reduced(d,q,s,1,MTLPixelFormatRG8Unorm,3008,2);
+    CFRelease(s);
+    props=@{(__bridge NSString *)kIOSurfaceWidth:@2560,(__bridge NSString *)kIOSurfaceHeight:@2560,
+        (__bridge NSString *)kIOSurfaceBytesPerElement:@4,(__bridge NSString *)kIOSurfacePixelFormat:@((uint32_t)'BGRA')};
+    s=IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    if (!s) return 0;
+    ok=ok&&check_reduced(d,q,s,0,MTLPixelFormatBGRA8Unorm,2560,4);
+    CFRelease(s);
+    return ok;
+}
+
 #include "compositor.inc"
 #include "round2.inc"
 
@@ -366,6 +500,7 @@ int main(int argc,char **argv)
 {
     @autoreleasepool {
         const struct {const char *name;int (*run)(id<MTLDevice>,id<MTLCommandQueue>);} extra[]={
+            {"readback",readback_probe},{"reduced",reduced_probe},
             {"constants",constants_probe},{"handoff",handoff_probe},{"heaps",heaps_probe},{"events",events_probe},{"commands",commands_probe},
             {"passes",passes_probe},{"blits",blits_probe},
             {"views",views_probe},{"faces",faces_probe},{"alpha",alpha_probe},

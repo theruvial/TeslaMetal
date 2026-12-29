@@ -18,12 +18,13 @@ The kernel extension checks requests and memory pages. It does **not** check the
 
 ## Which version this is
 
-This is kext **1.3.6** with its Vulkan driver, and the newer Metal layer and translator (2026-12-29).
+This is kext **1.3.9** with its Vulkan driver, and the newer Metal layer and translator (2026-12-29).
 
 - **1.3.4** passed the chip, memory, import, Metal and live window tests on the test Mac. Two test windows were resized and closed by hand with no crash and no chip errors.
 - On **1.3.5**, the Metal layer passed 21 of 21 checks on the test Mac. The raw, import and live window tests haven't been run again since 1.3.4.
 - **1.3.6** lets the kext start next to one more object from the add-on in `accel-driver/`. It loads and runs on the test Mac, but the 21 Metal checks haven't been run on it.
 - Newer changes: `commit` now waits until shared pictures are stored, drawing shaders read small constants directly, and freed shader code space is used again. In the private tree, with the add-on, 23 of 23 layer tests passed on the test Mac. Freeing shader space under pressure hasn't run on it.
+- **1.3.7** to **1.3.9** place pictures in scattered pages when no unbroken run is free, let WindowServer import its own memory (`tvkimport=2`) and allow up to 96 MiB of graphics memory ([how, and the risk](vulkan/ARENA.md)). In the private tree, on the test Mac, 1.3.7 passed 24 of 24 layer tests. 1.3.9 with 96 MiB passed screenshot and memory tests, but **the 24 layer tests haven't been run with 96 MiB**.
 - This published copy itself hasn't been built or run on the Mac. It passed the checks that run on a PC.
 - The Vulkan cube now keeps drawing while you drag its window's corner. That fix has only passed checks on a PC. **It hasn't run on the Mac.**
 
@@ -40,7 +41,7 @@ The four-minute direct run at 1280x800 handed 21,347 frames to macOS with no err
 
 ## Limits and untested work
 
-- You don't get a desktop from this repo yet. In experiments with the add-on in [accel-driver/](accel-driver/README.md), the chip drew macOS's login screen, at about 112 ms of chip time per frame. That was checked in screenshots, not by looking at the display. A logged-in desktop is untested. Normal apps don't use the driver automatically.
+- You don't get a desktop from this repo yet. In experiments with the add-on in [accel-driver/](accel-driver/README.md), the chip drew macOS's login screen, at about 112 ms of chip time per frame. That was checked in screenshots, not by looking at the display. **A logged-in desktop hasn't been run.** Normal apps don't use the driver automatically.
 - Metal falls back to copying with `TVK_PRESENT=direct`. Metal compute and much of the larger Metal interface are missing.
 - A larger set of 190 Metal drawing checks last passed on 1.2.0. The Metal speed below was measured with the older Metal layer.
 - Sleep and other machines are untested. Keep the Mac awake. The memory addresses come from this one machine.
@@ -82,7 +83,7 @@ bash build-on-mac.sh live
 
 The kernel extension has no Apple developer signature. Loading it requires weaker System Integrity Protection settings. macOS may also ask for approval in Security & Privacy. **Keep a recovery boot entry with `tvkoff=1`.**
 
-Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.6 for a first install or upgrade 1.3.5. Check the loaded version after a restart.
+Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.9 for a first install or upgrade 1.3.6. Check the loaded version after a restart.
 
 The driver leaves the chip alone unless you set a level. By default only root can open it. The demos check for root too.
 
@@ -91,12 +92,12 @@ The driver leaves the chip alone unless you set a level. By default only root ca
 | `tvkgpu=1` | Only read the chip's state |
 | `tvkgpu=2` | Also start and stop the chip |
 | `tvkgpu=3` | Also run programs on the chip |
-| `tvkmb=32` | Use 32 MiB of video memory instead of 16 |
+| `tvkmb=32` | Use 32 MiB of video memory instead of 16. Also takes 64 or 96, see [vulkan/ARENA.md](vulkan/ARENA.md) |
 | `tvksys=64` | Allow up to 64 MiB of system memory at level 3 if the memory check passes |
-| `tvkimport=1` | Let root give the GPU access to pages of the calling program. Needs level 3 and working `tvksys` |
-| `tvkdirect=1` | Let root map eligible buffers in the upper 16 MiB directly with `TVK_DIRECT=1`. Needs level 3 and `tvkmb=32` |
+| `tvkimport=1` | Let root give the GPU access to pages of the calling program. Needs level 3 and working `tvksys`. `tvkimport=2` also lets WindowServer import its own memory, with `tvkdesktop=1` |
+| `tvkdirect=1` | Let root map eligible buffers in the upper 16 MiB directly with `TVK_DIRECT=1`. Needs level 3 and `tvkmb` of 32 or more |
 | `tvkconsole=1` | Let local console users open ordinary clients and submit unchecked commands at level 3. Disables import and direct video memory mapping for everyone |
-| `tvkdesktop=1` | Let WindowServer (UID 88) open ordinary clients only. It can't import memory. This doesn't lift its sandbox |
+| `tvkdesktop=1` | Let WindowServer (UID 88) open ordinary clients only. It can't import memory unless `tvkimport=2`. This doesn't lift its sandbox |
 | `tvkoff=1` | Keep the driver off, whatever else is set |
 
 For the full tests use `tvkgpu=3 tvkmb=32 tvksys=64 tvkimport=1`. Leave the other switches off. Run these checks from the repo root. Stop at the first failure. Use a new output directory each time.

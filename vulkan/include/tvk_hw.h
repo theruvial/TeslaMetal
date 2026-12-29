@@ -5,10 +5,12 @@ extern "C" {
 #endif
 #include "tvk_core.h"
 #include "tvk_control.h"
-/* Only the upper edge varies. Both choices fit the original page table. */
+/* Only the upper edge varies. Only the largest arena needs the full table. */
 #define GPU_BASE 0x4000000u
 #define GPU_END 0x5000000u
-#define GPU_MAX_END 0x6000000u
+#define GPU_DIRECT_END 0x6000000u
+#define GPU_SHORT_END 0x8000000u
+#define GPU_MAX_END 0xa000000u
 #define GPU_PT (GPU_BASE+0x21000u)
 #define GPU_USER (GPU_BASE+0x100000u)
 #define GPU_INST (GPU_BASE+0x10000u)
@@ -21,6 +23,14 @@ extern "C" {
 #define GPU_PHYS 0xaf000000u
 #define GPU_SYS 0x10000000u
 #define GPU_FULL_PT 0x100000u
+/* Between the largest identity range and wired/imported VA. */
+#define GPU_SCATTER 0x0a000000u
+#define GPU_CHUNK 0x10000u
+#define GPU_SLOTS ((GPU_SYS - GPU_SCATTER) / GPU_CHUNK)
+struct gpu_chunk {
+ uint16_t first; /* physical page index, zero means free (full PT occupies index 0) */
+ uint16_t count; /* mapped pages in the entire buffer, only on its first slot */
+};
 struct gpu_system {
  struct gpu_system *next;
  uint64_t *dma;
@@ -44,11 +54,17 @@ struct gpu {
  struct tvk_core core;
  struct tvk_client clients[4];
  struct tvk_object objects[1024];
- uint32_t limit; /* exclusive stolen offset, immutable after initialization */
- uint32_t pages[(GPU_MAX_END-GPU_USER)/4096];
+ uint32_t limit, requested_limit; /* effective limit fixed before registration */
+ uint16_t pages[(GPU_MAX_END-GPU_USER)/TVK_PAGE_SIZE];
+ uint64_t occupied[(GPU_MAX_END-GPU_USER)/TVK_PAGE_SIZE/64];
  /* Direct grants survive allocator resets as permanently excluded pages. */
- uint8_t exposed[(GPU_MAX_END-GPU_END)/TVK_PAGE_SIZE];
+ uint64_t exposed[(GPU_DIRECT_END-GPU_END)/TVK_PAGE_SIZE/64];
  uint32_t prefer_direct;
+ uint32_t scatter_mode; /* 0 disabled, 1 fallback, 2 forced shuffle */
+ struct gpu_chunk chunks[GPU_SLOTS];
+ void (*log_arena)(void *,uint64_t size,uint32_t kind,uint32_t va,
+                   uint32_t free_pages,uint32_t longest);
+ uint32_t arena_refusals, scatter_logged;
  struct gpu_system *system;
  struct gpu_system *(*wire)(void *,uint32_t);
  int (*unwire)(struct gpu_system *); /* both kinds; nonzero when the pages had to be kept */
@@ -60,6 +76,9 @@ struct gpu {
  uint64_t ref,pending,deadline;
  uint32_t fence,first,shutdown;
 };
+static inline void gpu_expose(struct gpu *g, uint32_t index) {
+ g->exposed[index / 64] |= 1ull << (index % 64);
+}
 static inline uint32_t rd(struct gpu*g,uint32_t a){return g->io.rd(g->io.ctx,a);}
 static inline void wr(struct gpu*g,uint32_t a,uint32_t v){g->io.wr(g->io.ctx,a,v);}
 static inline uint32_t ld(struct gpu*g,uint32_t a){return g->io.load(g->io.ctx,a);}

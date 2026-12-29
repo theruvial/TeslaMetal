@@ -1179,14 +1179,19 @@ tvk_AllocateMemory(VkDevice device,
 #endif
 
 #ifdef __APPLE__
-   /* Our own TVK_PRESENT=direct only (1.3.0): wire the caller's pages instead of
-    * allocating. The extension is not advertised, so nobody else gets here. */
+   /* Private imports only. Metal dedicates the allocation to a readback
+    * buffer. Keep the presentation image opt-in independent. */
    const VkImportMemoryHostPointerInfoEXT *host =
       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
    if (host && host->handleType) {
       const uint64_t bytes = pAllocateInfo->allocationSize;
       int ret = -EINVAL;
-      if (tvk_direct_wanted() && domain == TVK_DOMAIN_SYSTEM && !mem->kind)
+      const VkMemoryDedicatedAllocateInfo *dedicated =
+         vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
+      struct tvk_buffer *dst = dedicated ? tvk_buffer_from_handle(dedicated->buffer) : NULL;
+      bool readback = dst && dst->vk.usage == VK_BUFFER_USAGE_TRANSFER_DST_BIT &&
+                      dst->vk.size == bytes && host->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+      if ((readback || tvk_direct_wanted()) && domain == TVK_DOMAIN_SYSTEM && !mem->kind)
          ret = tvk_bo_import_memory(dev->fd, host->pHostPointer, bytes, &mem->bo);
       if (ret) {
          vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);

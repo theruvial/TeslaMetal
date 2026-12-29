@@ -13,7 +13,7 @@ static inline uint32_t page_count(const struct gpu *g)
 {
     return (g->limit - GPU_USER) / PG;
 }
-#define TAIL 0xffffffffu
+#define TAIL UINT16_MAX
 #define DIR (GPU_INST + 0x200u) /* mcp77_mmu.vmm.pd_offset */
 #define PT_BYTES 0x40000u
 #define PDE_FLAGS 0x23u /* nv50_vmm_pde, small pages */
@@ -22,11 +22,11 @@ static inline uint32_t page_count(const struct gpu *g)
 
 _Static_assert(GPU_BASE >= 0x01000000 && GPU_MAX_END <= 0x0c000000, "provisional envelope");
 _Static_assert(GPU_USER >= GPU_BASE + 0x100000 && GPU_USER < GPU_END, "reserved prefix");
-_Static_assert(GPU_END <= GPU_MAX_END && GPU_MAX_END / PG <= PT_BYTES / 8, "PT coverage");
+_Static_assert(GPU_DIRECT_END <= GPU_SHORT_END && GPU_SHORT_END / PG == PT_BYTES / 8, "PT coverage");
 _Static_assert(GPU_PT >= GPU_BASE && GPU_PT + PT_BYTES <= GPU_USER, "isolated PT");
 _Static_assert((GPU_PT | GPU_USER | GPU_END | GPU_MAX_END) % PG == 0, "page alignment");
 _Static_assert(sizeof(((struct gpu *)0)->pages) >=
-               (GPU_MAX_END - GPU_USER) / PG * sizeof(uint32_t), "metadata");
+               (GPU_MAX_END - GPU_USER) / PG * sizeof(uint16_t), "metadata");
 
 static uint32_t leaf(struct gpu *g, uint32_t va)
 {
@@ -36,19 +36,25 @@ static uint32_t leaf(struct gpu *g, uint32_t va)
 /* nv50_vmm_valid. Stolen RAM is noncoherent aperture 3, valid bit 0,
  * read-only bit 3 and kind bits 40..46. Use uncompressed single pages.
  * Store valid last. The caller drains work before modifying live tables. */
-static void map_page(struct gpu *g, uint32_t va, uint32_t kind, int ro)
+static void map_stolen(struct gpu *g, uint32_t va, uint32_t offset, uint32_t kind, int ro)
 {
     st(g, leaf(g, va) + 4, kind << 8);
-    st(g, leaf(g, va), (GPU_PHYS + va) | 0x31u | (ro ? 8u : 0));
+    st(g, leaf(g, va), (GPU_PHYS + offset) | 0x31u | (ro ? 8u : 0));
+}
+
+static void map_page(struct gpu *g, uint32_t va, uint32_t kind, int ro)
+{
+    map_stolen(g, va, va, kind, ro);
 }
 
 int gpu_vm(struct gpu *g)
 {
-    if (g->system || g->s.lost || g->s.bound || g->pending)
+    if ((!g->core.system_limit && g->limit > GPU_SHORT_END) ||
+        g->system || g->s.lost || g->s.bound || g->pending)
         return -1;
     /* Never reset the allocator to discard outstanding references. */
-    for (uint32_t i = 0; i < page_count(g); i++)
-        if (g->pages[i])
+    for (uint32_t i = 0; i < page_count(g) / 64; i++)
+        if (g->occupied[i])
             return -1;
 
     zero_mem(g, DIR, 0x4000); /* 2048 PDEs covering 40-bit VA */
@@ -114,20 +120,55 @@ static int valid_storage(uint32_t domain, uint32_t kind)
     }
 }
 
-/* pages[] uses 0 for a hole, run length for a head and TAIL otherwise.
- * Skip each occupied page and its preceding short gap in a single pass. */
-static uint32_t find_run(const struct gpu *g, uint32_t count, uint32_t align, uint32_t start)
+/* Each word covers 256 KiB. All arena boundaries and the full PT are
+ * word aligned. Keep permanent grants separate from live reservations. */
+#define UPPER ((GPU_END - GPU_USER) / PG)
+#define DIRECT_STOP ((GPU_DIRECT_END - GPU_USER) / PG)
+_Static_assert((GPU_USER | GPU_END | GPU_DIRECT_END | GPU_SHORT_END | GPU_MAX_END |
+                GPU_FULL_PT) % (64 * PG) == 0, "whole bitmap words");
+static uint64_t busy(const struct gpu *g, uint32_t word)
 {
-    const uint32_t upper = (GPU_END - GPU_USER) / PG;
-    if (g->core.system_limit && start < GPU_FULL_PT / PG) start = GPU_FULL_PT / PG;
-    uint32_t run = 0;
-    for (uint32_t i = start; i < page_count(g); i++) {
-        if (g->pages[i] || (i >= upper && g->exposed[i - upper]))
-            run = 0;
-        else if (run || !((GPU_USER + i * PG) & (align - 1))) {
-            if (++run == count)
-                return i + 1 - run;
+    if (g->core.system_limit && word < GPU_FULL_PT / PG / 64) return UINT64_MAX;
+    uint64_t mask = g->occupied[word];
+    if (word >= UPPER / 64 && word < DIRECT_STOP / 64)
+        mask |= g->exposed[word - UPPER / 64];
+    return mask;
+}
+
+static void mark(struct gpu *g, uint32_t page, uint16_t value)
+{
+    uint64_t bit = 1ull << (page % 64);
+    if (value) g->occupied[page / 64] |= bit;
+    else g->occupied[page / 64] &= ~bit;
+    g->pages[page] = value;
+}
+
+/* Skip to the next transition. Never call ctz on zero. */
+static uint32_t next_bit(const struct gpu *g, uint32_t i, uint32_t end, int taken)
+{
+    while (i < end) {
+        uint64_t bits = busy(g, i / 64);
+        if (!taken) bits = ~bits;
+        bits &= UINT64_MAX << (i % 64);
+        if (bits) {
+            uint32_t found = (i & ~63u) + __builtin_ctzll(bits);
+            return found < end ? found : end;
         }
+        i = (i & ~63u) + 64;
+    }
+    return end;
+}
+
+static uint32_t find_run(const struct gpu *g, uint32_t count, uint32_t align,
+                         uint32_t start, uint32_t end)
+{
+    uint32_t mask = align / PG - 1;
+    while (start < end) {
+        uint32_t first = (next_bit(g, start, end, 0) + mask) & ~mask;
+        if (first >= end || count > end - first) break;
+        uint32_t stop = next_bit(g, first, first + count, 1);
+        if (stop - first >= count) return first;
+        start = stop + 1;
     }
     return page_count(g);
 }
@@ -214,7 +255,7 @@ static int system_alloc(struct gpu *g, uint64_t size, uint32_t align, uint32_t f
     *slot = s;
     for (uint32_t i = 0; i < size / PG; ++i) {
         uint32_t p = leaf(g, base + i * PG);
-        /* SYS_COH target 2, kind 0, no compression. */
+        /* SYS_COH target 2, kind 0, no compression. See CONTRACTS.md. */
         st(g, p + 4, (uint32_t)(s->dma[i] >> 32));
         st(g, p, (uint32_t)s->dma[i] | 0x21u | ((flags & TVK_BUF_GPU_READONLY) ? 8u : 0));
     }
@@ -246,6 +287,83 @@ static void system_release(struct gpu *g, uint64_t cookie)
     if (g->unwire(s)) g->system_lost = 1;
 }
 
+#define CHUNK_PAGES (GPU_CHUNK / PG)
+_Static_assert(GPU_MAX_END <= GPU_SCATTER && GPU_SYS <= GPU_FULL_PT / 8 * PG,
+               "scatter VA must fit below system mappings");
+_Static_assert(GPU_USER % GPU_CHUNK == 0 && GPU_SCATTER % GPU_CHUNK == 0 &&
+               CHUNK_PAGES == 16 && GPU_CHUNK >= TVK_MAX_ALIGN &&
+               (GPU_MAX_END - GPU_USER) / PG < UINT16_MAX,
+               "chunk alignment and index width");
+
+static int arena_result(struct gpu *g, uint64_t size, uint32_t kind, uint32_t va)
+{
+    if (g->log_arena && (va ? g->scatter_logged < 8 : g->arena_refusals < REFUSAL_LOG_MAX)) {
+        uint32_t total = 0, longest = 0, end = page_count(g);
+        for (uint32_t i = 0; i < end; ) {
+            uint32_t first = next_bit(g, i, end, 0);
+            uint32_t stop = next_bit(g, first, end, 1);
+            total += stop - first;
+            if (stop - first > longest) longest = stop - first;
+            i = stop + 1;
+        }
+        if (va) ++g->scatter_logged;
+        else ++g->arena_refusals;
+        g->log_arena(g->io.ctx, size, kind, va, total, longest);
+    }
+    return va ? 0 : -1;
+}
+
+static uint32_t chunks_for(uint32_t count)
+{
+    return (count + CHUNK_PAGES - 1) / CHUNK_PAGES;
+}
+
+/* Stage physical indices under the device lock. Until the drain succeeds
+ * neither pages[] nor the chip can see the selection. */
+static uint32_t scatter_alloc(struct gpu *g, uint32_t count, uint32_t kind, int ro)
+{
+    uint32_t need = chunks_for(count), run = 0, slot = 0;
+    for (; slot < GPU_SLOTS; ++slot) {
+        run = g->chunks[slot].first ? 0 : run + 1;
+        if (run == need) break;
+    }
+    if (slot == GPU_SLOTS) return 0;
+    slot = slot + 1 - need;
+    struct gpu_chunk *chunks = g->chunks + slot;
+    uint32_t found = 0;
+    for (uint32_t i = GPU_FULL_PT / PG; found < need && i + CHUNK_PAGES <= page_count(g);
+         i += CHUNK_PAGES) {
+        if (!(busy(g, i / 64) & (0xffffull << (i % 64))))
+            chunks[found++].first = (uint16_t)i;
+    }
+    if (found != need || (g->pending && gpu_drain(g))) {
+        if (found == need) gpu_fault(g, INV);
+        while (found) chunks[--found].first = 0;
+        return 0;
+    }
+    /* Deterministic pair swaps force discontinuities even in an empty pool. */
+    if (g->scatter_mode == 2) {
+        for (uint32_t i = 1; i < need; i += 2) {
+            uint16_t tmp = chunks[i].first;
+            chunks[i].first = chunks[i-1].first;
+            chunks[i-1].first = tmp;
+        }
+    }
+    chunks->count = (uint16_t)count;
+    uint32_t base = GPU_SCATTER + slot * GPU_CHUNK;
+    for (uint32_t i = 0; i < need; ++i) {
+        uint32_t first = chunks[i].first;
+        /* No physical head: a stolen offset cannot release this buffer. */
+        for (uint32_t j = 0; j < CHUNK_PAGES; ++j) mark(g, first + j, TAIL);
+        zero_mem(g, GPU_USER + first * PG, GPU_CHUNK);
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t page = chunks[i / CHUNK_PAGES].first + i % CHUNK_PAGES;
+        map_stolen(g, base + i * PG, GPU_USER + page * PG, kind, ro);
+    }
+    return gpu_tlb(g) ? 0 : base; /* Keep both reservations on device loss. */
+}
+
 int gpu_alloc(void *ctx, uint32_t client, uint64_t size, uint32_t align,
               uint32_t domain, uint32_t kind, uint32_t flags,
               uint64_t *cookie, uint64_t *va)
@@ -259,26 +377,32 @@ int gpu_alloc(void *ctx, uint32_t client, uint64_t size, uint32_t align,
         return -1;
     if (flags & TVK_BUF_SYSTEM)
         return domain == TVK_DOMAIN_GART ? system_alloc(g, size, align, flags, 0, cookie, va) : -1;
-    if (size > g->limit - GPU_USER) return -1;
+    if (size > g->limit - GPU_USER) return arena_result(g, size, kind, 0);
     uint32_t count = (uint32_t)size / PG;
     uint32_t first = page_count(g);
-    if (g->prefer_direct && !kind)
-        first = find_run(g, count, align, (GPU_END - GPU_USER) / PG);
-    if (first == page_count(g))
-        first = find_run(g, count, align, 0);
-    if (first == page_count(g))
-        return -1;
-    if (g->pending && gpu_drain(g))
-        return gpu_fault(g, INV);
+    if (g->prefer_direct && !kind && g->limit >= GPU_DIRECT_END)
+        first = find_run(g, count, align, UPPER, DIRECT_STOP);
+    int scatter = kind && g->core.system_limit && g->scatter_mode;
+    if (first == page_count(g) && !(scatter && g->scatter_mode == 2))
+        first = find_run(g, count, align, 0, page_count(g));
+    if (first == page_count(g)) {
+        uint32_t base = scatter ? scatter_alloc(g, count, kind, flags & TVK_BUF_GPU_READONLY) : 0;
+        *cookie = *va = base;
+        return arena_result(g, size, kind, base);
+    }
+    if (g->pending && gpu_drain(g)) {
+        gpu_fault(g, INV);
+        return arena_result(g, size, kind, 0);
+    }
 
     uint32_t addr = GPU_USER + first * PG;
     for (uint32_t i = 0; i < count; i++)
-        g->pages[first + i] = i ? TAIL : count;
+        mark(g, first + i, i ? TAIL : (uint16_t)count);
     zero_mem(g, addr, (uint32_t)size);
     for (uint32_t i = 0; i < count; i++)
         map_page(g, addr + i * PG, kind, flags & TVK_BUF_GPU_READONLY);
     if (gpu_tlb(g))
-        return -1; /* Retain the run if the GPU may have observed its PTEs. */
+        return arena_result(g, size, kind, 0); /* Retain the published run. */
     *cookie = *va = addr;
     return 0;
 }
@@ -300,13 +424,20 @@ void gpu_release(void *ctx, uint64_t cookie)
     struct gpu *g = ctx;
     if (g->s.lost || !g->s.up) return;
     if (cookie >= GPU_SYS) { system_release(g, cookie); return; }
-    if (cookie < GPU_USER || cookie >= g->limit || cookie % PG)
-        return;
     uint32_t addr = (uint32_t)cookie;
-    uint32_t first = (addr - GPU_USER) / PG;
-    uint32_t count = g->pages[first];
-    if (!count || count > page_count(g) - first)
-        return;
+    struct gpu_chunk *chunks = 0;
+    uint32_t count, first = 0;
+    if (addr >= GPU_SCATTER) {
+        if (!g->core.system_limit || addr % GPU_CHUNK) return;
+        chunks = &g->chunks[(addr - GPU_SCATTER) / GPU_CHUNK];
+        count = chunks->count;
+        if (!count) return;
+    } else {
+        if (addr < GPU_USER || addr >= g->limit || addr % PG) return;
+        first = (addr - GPU_USER) / PG;
+        count = g->pages[first];
+        if (!count || count > page_count(g) - first) return;
+    }
     /* A delayed CPU unmap can race later submissions mentioning other BOs.
      * gpu_drain waits for hardware without reentering tvk_completed. */
     if (g->pending && gpu_drain(g)) {
@@ -320,6 +451,13 @@ void gpu_release(void *ctx, uint64_t cookie)
     }
     if (gpu_tlb(g))
         return;
-    for (uint32_t i = 0; i < count; i++)
-        g->pages[first + i] = 0;
+    if (chunks) {
+        for (uint32_t i = 0; i < chunks_for(count); ++i) {
+            for (uint32_t j = 0; j < CHUNK_PAGES; ++j)
+                mark(g, chunks[i].first + j, 0);
+            chunks[i].first = chunks[i].count = 0;
+        }
+    } else {
+        for (uint32_t i = 0; i < count; i++) mark(g, first + i, 0);
+    }
 }

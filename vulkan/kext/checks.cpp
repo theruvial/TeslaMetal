@@ -31,6 +31,14 @@ int gpu_fault(gpu*g,uint32_t){g->s.lost=1;return -1;}
 #define HEADER(op,T) {TVK_MAGIC,TVK_ABI_VERSION,TVK_OP_##op,sizeof(T),0}
 static tvk_submit_req submit={HEADER(SUBMIT,tvk_submit_req)};
 extern "C" __declspec(dllexport) int check(){
+    uint64_t source[2]={0,0},copy[2]={};
+    uint32_t first=0;
+    auto original=scanout::wideSample(source,16,copy,nullptr);
+    source[1]=1ull<<56;
+    CHECK(scanout::wideSample(source,16,copy,&first)!=original && first==GPU_BASE+15);
+    source[0]=1;
+    first=0;
+    CHECK(scanout::wideSample(source,16,copy,&first)!=original && first==GPU_BASE);
     IOPCIDevice pci;
     regs[0]=0x0af000a2;
     regs[0x100e10/4]=GPU_PHYS>>12;
@@ -86,7 +94,13 @@ extern "C" __declspec(dllexport) int check(){
         a.scalarOutput=out; a.scalarOutputCount=2;
         return call(1);
     };
+    CHECK(device->scatter_mode==1 && device->log_arena);
     CHECK(mapping() && permit());
+    // Even a mistaken linear grant must never turn a scattered VA into a shadow.
+    device->objects[0].cookie=GPU_SCATTER;
+    CHECK(mapping()==kIOReturnBadArgument);
+    device->objects[0].cookie=GPU_USER;
+    CHECK(permit());
     failMapping=1;
     CHECK(mapping() && permit());
     failMapping=0;
@@ -140,8 +154,14 @@ extern "C" __declspec(dllexport) int check(){
     CHECK(!opens && !tasks && !allocated);
     // Unsupported widths must keep the old upper bound. A changing
     // last word in the extension must abort before *any* arena writes.
-    for (int attempt=0;attempt<2;++attempt) {
-        mbArg=attempt?32:33;
+    struct Case { int mb,sys,width; };
+    const Case cases[]={{33,0,16},{-1,0,16},{16,0,16},{32,0,32},{64,0,64},
+                        {96,0,32},{96,257,32},{96,1,96},{64,1,64},{128,0,16}};
+    for (auto test : cases) {
+        wideReads=wideWrites=0;
+        scatterArg=test.width>16?2:0;
+        mbArg=test.mb;
+        sysArg=test.sys;
         s=new TVKGPU;
         CHECK(s->probe(&pci,nullptr) && s->start(&pci));
         CHECK(!s->newUserClient(task,nullptr,0,&c));
@@ -151,32 +171,41 @@ extern "C" __declspec(dllexport) int check(){
         a.structureOutput=&info; a.structureOutputSize=sizeof(info);
         a.scalarOutputCount=1; a.scalarOutput=out;
         CHECK(!call() && !out[0]);
-        CHECK(info.vram_size==(attempt?31u:15u)*1048576u && info.gart_size==info.vram_size);
+        CHECK(info.vram_size==(test.width-1-(sysArg==1))*1048576u && info.gart_size==info.vram_size);
         query=tvk_hdr HEADER(CYCLE,tvk_hdr);
         a.structureOutput=nullptr; a.structureOutputSize=0;
         arenaWords[0]=0x12345678;
-        arenaWords[0x7fffff]=42;
-        if(attempt) {
-            mutateTail=1;
-            CHECK(!call() && out[0]==TVK_E_DEVICE && wideReads==1 && !wideWrites);
-            CHECK(arenaWords[0]==0x12345678 && arenaWords[0x7fffff]==43);
+        int count=test.width<<18;
+        arenaWords[count-1]=42;
+        auto started=up;
+        if(test.width>16) {
+            failSnapshot=true;
+            CHECK(!call() && out[0]==TVK_E_DEVICE && up==started && !wideWrites);
+            failSnapshot=false;
+            for(int edge=0;edge<2;++edge) {
+                mutateTail=edge?count:1;
+                CHECK(!call() && out[0]==TVK_E_DEVICE && up==started && !wideWrites);
+                CHECK(arenaWords[0]==0x12345679 && arenaWords[count-1]==42u+edge);
+            }
             mutateTail=0;
+            CHECK(wideReads==3);
         }
         CHECK(!call() && !out[0] && !arenaWords[0]);
-        // Retired upper pages must survive activation. Fresh allocations
-        // are cleared individually by gpu_alloc (memory-tests/test.py).
-        CHECK(arenaWords[0x7fffff]==(attempt?43u:42u));
+        CHECK(device->limit==GPU_BASE+count*4u);
+        CHECK(arenaWords[count-1]==(test.width>16?43u:0u));
+        CHECK(device->scatter_mode==(unsigned)scatterArg);
         auto aperture=static_cast<Apertures *>(s);
-        writeMem(aperture,0x5fffffc,101);
-        CHECK(arenaWords[0x7fffff]==(attempt?101u:42u));
-        writeMem(aperture,0x6000000,102);
-        CHECK(readMem(aperture,0x6000000)==~0u);
-        CHECK(wideWrites==attempt && wideReads==2*attempt);
+        writeMem(aperture,device->limit-4,101);
+        CHECK(arenaWords[count-1]==101);
+        writeMem(aperture,device->limit,102);
+        CHECK(readMem(aperture,device->limit)==~0u);
+        CHECK(wideWrites==(test.width>16) && wideReads==(test.width>16?4:0));
         CHECK(!c->clientClose());
         c->release();
         s->stop(&pci);s->release();
         CHECK(!opens && !tasks && !allocated);
     }
+    sysArg=0;
     // Neither an invalid switch nor the direct request authorizes a console
     // client. Recheck the privilege on an existing connection after logout.
     consoleArg=2; consoleOK=1; directArg=1; mbArg=32;
@@ -207,7 +236,9 @@ extern "C" __declspec(dllexport) int check(){
     // with no console right and no type 1. The parser mock separates
     // tvkdesktop from tvkdirect by k[4]; each arg alone must not enable
     // the other's path.
-    desktopArg=1; mbArg=32; consoleOK=0; sysArg=importArg=1;
+    // tvkimport=1 keeps import for root. 2 adds WindowServer, with tvkdesktop only.
+    for (importArg=1; importArg<=2; ++importArg) {
+    desktopArg=1; mbArg=32; consoleOK=0; sysArg=1;
     s=new TVKGPU;
     CHECK(s->start(&pci));
     uid=88;
@@ -216,7 +247,7 @@ extern "C" __declspec(dllexport) int check(){
     a={};
     CHECK(ws->externalMethod(0,&a,nullptr,nullptr,nullptr)==kIOReturnBadArgument);
     CHECK(s->newUserClient(task,nullptr,1,&c)==kIOReturnNotPrivileged);
-    // An import from WindowServer is refused before the chip is started.
+    // Refused before the chip is started, unless tvkimport=2.
     tvk_import_req take={HEADER(IMPORT,tvk_import_req),0x100000,4096};
     tvk_buffer_reply taken={};
     uint64_t code[1]={};
@@ -224,13 +255,15 @@ extern "C" __declspec(dllexport) int check(){
     a={};a.scalarOutput=code;a.scalarOutputCount=1;
     a.structureInput=&take;a.structureInputSize=sizeof(take);
     a.structureOutput=&taken;a.structureOutputSize=sizeof(taken);
-    CHECK(!ws->externalMethod(0,&a,nullptr,nullptr,nullptr) && code[0]==TVK_E_PERM && up==started);
+    CHECK(!ws->externalMethod(0,&a,nullptr,nullptr,nullptr));
+    CHECK((code[0]==TVK_E_PERM)==(importArg==1) && (importArg==2 || up==started));
     CHECK(!ws->clientClose());
     ws->release();
     uid=0;
     CHECK(s->newUserClient(task,nullptr,1,&c)==kIOReturnNotPrivileged);
     s->stop(&pci);s->release();
     CHECK(!opens && !tasks && !allocated);
+    }
     desktopArg=sysArg=importArg=0; directArg=1;
     s=new TVKGPU;
     CHECK(s->start(&pci));

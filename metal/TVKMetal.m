@@ -237,12 +237,14 @@ static TVBuffer *buffer(NSUInteger n,const void *data){return allocateBuffer(n,d
     TVQueue *owner;
     VkFence fence;
     uint64_t ticket;
+    BOOL delayedSchedule;
     BOOL finished,scheduledDone,stored; NSMutableArray *parts;
 }
 - (instancetype)initWithUsage:(VkCommandBufferUsageFlags)usage;
 - (void)commitRecording;
 - (void)admitRecording;
 - (BOOL)close;
+- (BOOL)closeRecording:(VkCommandBuffer)recording;
 - (BOOL)run;
 - (void)fail:(NSString *)why;
 @end
@@ -316,6 +318,9 @@ static uint32_t texelBytes(MTLPixelFormat f){
     TVTexture *base;
     BOOL isView; MTLTextureType kind; uint32_t level,levels,slice,slices;
     id backing; // Strong bridge keeps the IOSurface alive through completion.
+    uint32_t originalW,originalH,scale; // nonzero only for reduced planes
+    uint32_t lockedSeed;
+    BOOL direct;
     uint32_t plane; // of that surface
     uint32_t seed; BOOL seeded; // the surface's change count that `image` matches
     // For an image that owns itself: the recorded copy to the window picture, and that picture.
@@ -344,6 +349,9 @@ static BOOL trackSurface(TVCommand *c,TVTexture *t,BOOL write){
     return YES;
 }
 static BOOL transferAt(TVCommand *c,TVTexture *t,MTLOrigin o,MTLSize s,TVBuffer *b,NSUInteger offset,NSUInteger row,BOOL upload,NSUInteger l,NSUInteger a) {
+    if(c->owner&&[t isKindOfClass:[TVTexture class]]&&t->scale){
+        [c fail:@"buffer blit on reduced IOSurface"];return NO;
+    }
     if(!region(t,o,s,l,a)||![b isKindOfClass:[TVBuffer class]]||offset%t->texel||row%t->texel||row<s.width*t->texel||
        row>UINT32_MAX||offset>b->size||row*(s.height-1)+t->texel*s.width>b->size-offset)return NO;
     if(!trackSurface(c,t,upload))return NO;
@@ -358,18 +366,195 @@ static BOOL transferAt(TVCommand *c,TVTexture *t,MTLOrigin o,MTLSize s,TVBuffer 
 static BOOL transfer(TVCommand *c,TVTexture *t,MTLOrigin o,MTLSize s,TVBuffer *b,NSUInteger offset,NSUInteger row,BOOL upload){
     return transferAt(c,t,o,s,b,offset,row,upload,0,0);
 }
+// The command retains every destination through tvFinish, even in borrowed
+// mode. Slots refer to the texture by identity only. Dealloc drops its slot
+// before ARC releases backing. No idle slot owns a surface.
+typedef struct {
+    const void *owner;
+    void *address;
+    size_t bytes;
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    uint64_t used;
+    BOOL busy;
+} TVImport;
+static TVImport imports[8];
+static uint64_t importClock;
+static void dropImport(TVImport *i){
+    if(i->buffer)vkDestroyBuffer(gpu,i->buffer,NULL);
+    if(i->memory)vkFreeMemory(gpu,i->memory,NULL);
+    *i=(TVImport){0};
+}
+static void releaseImport(const void *owner,BOOL destroy){
+    @synchronized([TVBuffer class]){
+        for(unsigned n=0;n<8;n++)if(imports[n].owner==owner){
+            if(destroy)dropImport(&imports[n]);
+            else imports[n].busy=NO;
+        }
+    }
+}
+#ifdef TVK_WATCH
+typedef struct {
+    double allocation,fence,rows,locks;
+    unsigned created,reused,fallback;
+} TVReadCost;
+static _Thread_local TVReadCost readCost;
+// Output submissions and their waits run on the same thread. Aggregate
+// once per segment so a slow log sink does not become a per-frame cost.
+static void reportStores(double elapsed){
+    static double since;
+    static TVReadCost sum;
+    static unsigned count;
+    @synchronized([TVBuffer class]){
+        double now=CACurrentMediaTime();
+        sum.created+=readCost.created;sum.reused+=readCost.reused;sum.fallback+=readCost.fallback;
+        sum.allocation+=readCost.allocation;sum.fence+=elapsed+readCost.fence;
+        sum.rows+=readCost.rows;sum.locks+=readCost.locks;
+        count++;
+        if(!since||now-since>=5){
+            double ms=1000.0/count;
+            NSLog(@"TVKMetal stores %u segments new %u reused %u fallback %u ms each allocation %.3f submit-fence %.3f rows %.3f locks %.3f",
+                count,sum.created,sum.reused,sum.fallback,ms*sum.allocation,ms*sum.fence,ms*sum.rows,ms*sum.locks);
+            sum=(TVReadCost){0};count=0;since=now;
+        }
+    }
+    readCost=(TVReadCost){0};
+}
+#define READ_TIME(field,action) do{double before=CACurrentMediaTime();action;readCost.field+=CACurrentMediaTime()-before;}while(0)
+#define READ_COUNT(field) (++readCost.field)
+#else
+#define READ_TIME(field,action) do{action;}while(0)
+#define READ_COUNT(field) ((void)0)
+#endif
+static VkBuffer importDestination(const void *owner,void *address,size_t bytes){
+    @synchronized([TVBuffer class]){
+        size_t total=0;
+        TVImport *slot=NULL;
+        for(unsigned n=0;n<8;n++){
+            TVImport *i=&imports[n];
+            if(i->owner==owner){
+                if(i->busy)return NULL;
+                if(i->address==address&&i->bytes==bytes){
+                    i->used=++importClock;i->busy=YES;
+                    READ_COUNT(reused);
+                    return i->buffer;
+                }
+                dropImport(i);
+            }
+            if(!i->owner)slot=i;
+            total+=i->bytes;
+        }
+        while(!slot||total+bytes>(32u<<20)){
+            TVImport *old=NULL;
+            for(unsigned n=0;n<8;n++){
+                TVImport *i=&imports[n];
+                if(i->owner&&!i->busy&&(!old||i->used<old->used))old=i;
+            }
+            if(!old)return NULL;
+            total-=old->bytes;dropImport(old);slot=old;
+        }
+        VkExternalMemoryBufferCreateInfo external={.sType=VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+            .handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
+        if(vkCreateBuffer(gpu,&(VkBufferCreateInfo){.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .pNext=&external,.size=bytes,.usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT},NULL,&slot->buffer))return NULL;
+        VkMemoryRequirements r;
+        vkGetBufferMemoryRequirements(gpu,slot->buffer,&r);
+        uint32_t type=0;
+        VkMemoryPropertyFlags need=VK_MEMORY_PROPERTY_HOST_CACHED_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT|VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+        while(type<memory.memoryTypeCount&&(!(r.memoryTypeBits&(1u<<type))||
+              (memory.memoryTypes[type].propertyFlags&need)!=need))type++;
+        VkMemoryDedicatedAllocateInfo dedicated={.sType=VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,.buffer=slot->buffer};
+        VkImportMemoryHostPointerInfoEXT host={.sType=VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+            .pNext=&dedicated,.handleType=external.handleTypes,.pHostPointer=address};
+        if(type==memory.memoryTypeCount||r.size!=bytes||vkAllocateMemory(gpu,&(VkMemoryAllocateInfo){
+            .sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,.pNext=&host,.memoryTypeIndex=type,.allocationSize=bytes},
+            NULL,&slot->memory)||vkBindBufferMemory(gpu,slot->buffer,slot->memory,0)){
+            dropImport(slot);return NULL;
+        }
+        slot->owner=owner;slot->address=address;slot->bytes=bytes;slot->busy=YES;slot->used=++importClock;
+        READ_COUNT(created);
+        return slot->buffer;
+    }
+}
+// Acquire locks in surface ID order. Only one plane per surface can take
+// this route. Other planes are staged after all write locks are released.
+static void appendStores(TVCommand *c,VkCommandBuffer recording,NSArray *outputs){
+    const char *off=getenv("TVK_NO_SURFACE_IMPORT");
+    if(off&&!strcmp(off,"1"))return;
+    uint64_t next=0;
+    for(unsigned count=0;count<8;count++){
+        TVTexture *t=nil;
+        uint64_t best=UINT64_MAX;
+        for(TVTexture *candidate in outputs){
+            uint32_t key=IOSurfaceGetID((__bridge IOSurfaceRef)candidate->backing);
+            if(key>=next&&key<best){t=candidate;best=key;}
+        }
+        if(!t)return;
+        next=best+1;
+        IOSurfaceRef s=(__bridge IOSurfaceRef)t->backing;
+        int err;
+        READ_TIME(locks,err=IOSurfaceLock(s,0,NULL));
+        if(err)continue;
+        BOOL planar=IOSurfaceGetPlaneCount(s)>0;
+        void *base=planar?IOSurfaceGetBaseAddressOfPlane(s,t->plane):IOSurfaceGetBaseAddress(s);
+        size_t stride=planar?IOSurfaceGetBytesPerRowOfPlane(s,t->plane):IOSurfaceGetBytesPerRow(s);
+        size_t offset=(uintptr_t)base-(uintptr_t)IOSurfaceGetBaseAddress(s),size=IOSurfaceGetAllocSize(s);
+        size_t bytes=offset<size&&stride>=t->w*t->texel?tvImportSize((uintptr_t)base,stride,t->h,t->texel,size-offset):0;
+        VkBuffer dst=NULL;
+        if(bytes)READ_TIME(allocation,dst=importDestination((__bridge const void *)t,base,bytes));
+        if(!dst){
+            READ_TIME(locks,err=IOSurfaceUnlock(s,0,NULL));
+            if(err){[c fail:@"IOSurface unlock before staging"];return;}
+            continue;
+        }
+        t->direct=YES;t->seeded=NO;t->lockedSeed=IOSurfaceGetSeed(s);
+        VkBufferImageCopy copy={.bufferRowLength=stride/t->texel,.imageSubresource=plane(t,0,0),.imageExtent={t->w,t->h,1}};
+        barrier(recording);
+        vkCmdCopyImageToBuffer(recording,t->image,VK_IMAGE_LAYOUT_GENERAL,dst,1,&copy);
+    }
+}
+static BOOL surfacePixels(TVTexture *,void *,NSUInteger,MTLRegion,BOOL);
+static void finishStores(TVCommand *c,NSArray *outputs){
+    for(TVTexture *t in outputs)if(t->direct){
+        IOSurfaceRef s=(__bridge IOSurfaceRef)t->backing;
+        int err;
+        READ_TIME(locks,err=IOSurfaceUnlock(s,0,NULL));
+        if(err)[c fail:@"IOSurface unlock after frame fence"];
+        t->seed=IOSurfaceGetSeed(s);
+        t->seeded=!c.error&&t->seed-t->lockedSeed<=1;
+        releaseImport((__bridge const void *)t,NO);
+    }
+    for(TVTexture *t in outputs)@autoreleasepool{
+        if(!c.error&&!t->direct&&!surfacePixels(t,NULL,0,MTLRegionMake2D(0,0,t->w,t->h),YES))
+            [c fail:@"IOSurface readback failed"];
+        t->direct=NO;
+    }
+}
+static TVBuffer *spareReadback;
 static int stageStrip(TVTexture *t,void *ptr,NSUInteger row,MTLRegion r,NSUInteger level,NSUInteger slice,BOOL upload) {
     if(!ptr||!region(t,r.origin,r.size,level,slice)||row<t->texel*r.size.width||row>UINT32_MAX){problem(@"invalid 2D texture region");return 0;}
     NSUInteger pitch=r.size.width*t->texel;
-    TVBuffer *b=allocateBuffer(pitch*r.size.height,NULL,!upload);
+    TVBuffer *b=nil;
+    if(upload)b=allocateBuffer(pitch*r.size.height,NULL,NO);
+    else READ_TIME(allocation,{
+        @synchronized([TVBuffer class]){b=spareReadback;spareReadback=nil;}
+        if(!b||b->size<pitch*r.size.height){
+            b=nil;b=allocateBuffer(pitch*r.size.height,NULL,YES);
+        }
+    });
     if(!b)return -1;
     TVCommand *c=[TVCommand new];
     if(!c)return 0;
-    if(upload)tvRows(b->map,pitch,ptr,row,pitch,r.size.height);
+    if(upload&&t->scale)
+        tvAverage(b->map,ptr,row,t->originalW,t->originalH,t->texel,t->scale,r.origin.y,r.size.height);
+    else if(upload)tvRows(b->map,pitch,ptr,row,pitch,r.size.height);
     if(!transferAt(c,t,r.origin,r.size,b,0,pitch,upload,level,slice))return 0;
-    [c commit];
+    if(upload)[c commit];else READ_TIME(fence,[c commit]);
     if(c->failure)return 0;
-    if(!upload)tvRows(ptr,row,b->map,pitch,pitch,r.size.height);
+    if(!upload){
+        READ_TIME(rows,tvRows(ptr,row,b->map,pitch,pitch,r.size.height));
+        if(b->size<=(8u<<20))@synchronized([TVBuffer class]){spareReadback=b;}
+    }
     return 1;
 }
 // Uploads go in strips of at most 1 MiB, smaller when even that does not fit. One
@@ -383,7 +568,7 @@ static BOOL stagePixels(TVTexture *t,void *ptr,NSUInteger row,MTLRegion r,NSUInt
         MTLRegion part=r;
         part.origin.y+=y;part.size.height=MIN(rows,r.size.height-y);
         int done=0;
-        @autoreleasepool{done=stageStrip(t,(char *)ptr+(ptr?y*row:0),row,part,level,slice,upload);}
+        @autoreleasepool{done=stageStrip(t,(char *)ptr+(ptr&&!t->scale?y*row:0),row,part,level,slice,upload);}
         if(done<0&&rows>16){rows/=2;continue;}
         if(done!=1)return NO;
         y+=part.size.height;
@@ -395,14 +580,25 @@ static BOOL stagePixels(TVTexture *t,void *ptr,NSUInteger row,MTLRegion r,NSUInt
 static BOOL surfacePixels(TVTexture *t,void *ptr,NSUInteger row,MTLRegion r,BOOL write){
     IOSurfaceRef s=(__bridge IOSurfaceRef)t->backing;
     IOSurfaceLockOptions options=write?0:kIOSurfaceLockReadOnly;
-    if(IOSurfaceLock(s,options,NULL)!=0)return NO;
+    int err;
+    if(write&&!ptr){
+        READ_COUNT(fallback);
+        READ_TIME(locks,err=IOSurfaceLock(s,options,NULL));
+    }else err=IOSurfaceLock(s,options,NULL);
+    if(err)return NO;
     uint32_t inside=IOSurfaceGetSeed(s);
     // Nobody wrote since our copy matched: a desktop picture is not uploaded per frame.
     if(!ptr&&!write&&t->seeded&&t->seed==inside)return IOSurfaceUnlock(s,options,NULL)==0;
     BOOL planar=IOSurfaceGetPlaneCount(s)>0;
     size_t stride=planar?IOSurfaceGetBytesPerRowOfPlane(s,t->plane):IOSurfaceGetBytesPerRow(s);
     char *p=planar?IOSurfaceGetBaseAddressOfPlane(s,t->plane):IOSurfaceGetBaseAddress(s);
-    BOOL ok=p&&tvPackedLayout(t->w,t->h,t->texel,stride,IOSurfaceGetAllocSize(s));
+    size_t start=(uintptr_t)p-(uintptr_t)IOSurfaceGetBaseAddress(s),bytes=IOSurfaceGetAllocSize(s);
+    BOOL ok=p&&start<bytes&&tvPackedLayout(t.width,t.height,t->texel,stride,bytes-start);
+    if(ptr&&write){
+        TVTexture *root=t;
+        while(root->base)root=root->base;
+        root->seeded=NO;
+    }
     if(!ptr)t->seeded=NO;
     if(ok){
         if(!ptr)ok=stagePixels(t,p,stride,r,0,0,!write);
@@ -412,7 +608,9 @@ static BOOL surfacePixels(TVTexture *t,void *ptr,NSUInteger row,MTLRegion r,BOOL
             else tvRows(ptr,row,p,stride,t->texel*r.size.width,r.size.height);
         }
     }
-    if(IOSurfaceUnlock(s,options,NULL)!=0||!ok)return NO;
+    if(write&&!ptr)READ_TIME(locks,err=IOSurfaceUnlock(s,options,NULL));
+    else err=IOSurfaceUnlock(s,options,NULL);
+    if(err||!ok)return NO;
     if(!ptr){
         // Our own write moves the count by one at most. More means somebody else wrote too.
         uint32_t after=IOSurfaceGetSeed(s);
@@ -421,16 +619,20 @@ static BOOL surfacePixels(TVTexture *t,void *ptr,NSUInteger row,MTLRegion r,BOOL
     }
     return YES;
 }
-static BOOL syncSurfaces(NSArray *list,BOOL write){
+static BOOL uploadSurfaces(NSArray *list){
     // Reclaim temporary transfers one surface at a time on the small arena.
     for(TVTexture *t in list)@autoreleasepool{
-        if(!surfacePixels(t,NULL,0,MTLRegionMake2D(0,0,t->w,t->h),write))return NO;
+        if(!surfacePixels(t,NULL,0,MTLRegionMake2D(0,0,t->w,t->h),NO))return NO;
     }
     return YES;
 }
 static BOOL pixels(TVTexture *t,void *ptr,NSUInteger row,MTLRegion r,NSUInteger level,NSUInteger slice,BOOL upload){
     if(!t->backing)return stagePixels(t,ptr,row,r,level,slice,upload);
-    if(!ptr||!region(t,r.origin,r.size,level,slice)||row<t->texel*r.size.width||row>UINT32_MAX||
+    // CPU callers see the original plane, including regions beyond the GPU copy.
+    BOOL valid=t->scale?!level&&!slice&&!r.origin.z&&r.size.depth==1&&
+        span(r.origin.x,r.size.width,t->originalW)&&span(r.origin.y,r.size.height,t->originalH):
+        region(t,r.origin,r.size,level,slice);
+    if(!ptr||!valid||row<t->texel*r.size.width||row>UINT32_MAX||
        !surfacePixels(t,ptr,row,r,upload)){
         problem(@"invalid IOSurface region or access failure");return NO;
     }
@@ -448,10 +650,17 @@ static TVTexture *lend(TVTexture *b);
         levels:(NSRange)m slices:(NSRange)a{
     return subview(self,f,type,m,a,NO);
 }
+// Layer probes distinguish real imports from identical staged pixels.
+- (BOOL)hasSurfaceImport{
+    @synchronized([TVBuffer class]){
+        for(unsigned i=0;i<8;i++)if(imports[i].owner==(__bridge const void *)self)return YES;
+        return NO;
+    }
+}
 - (IOSurfaceRef)iosurface{return (__bridge IOSurfaceRef)backing;}
 - (NSUInteger)iosurfacePlane{return plane;}
-- (NSUInteger)width{return w;}
-- (NSUInteger)height{return h;}
+- (NSUInteger)width{return scale?originalW:w;}
+- (NSUInteger)height{return scale?originalH:h;}
 - (NSUInteger)depth{return 1;}
 - (NSUInteger)mipmapLevelCount{return levels;}
 - (NSUInteger)sampleCount{return 1;}
@@ -473,6 +682,7 @@ static TVTexture *lend(TVTexture *b);
 - (void)dealloc{
     if(base){if(isView&&view)vkDestroyImageView(gpu,view,NULL);return;}
     double start=CACurrentMediaTime();
+    if(backing)releaseImport((__bridge const void *)self,YES);
     copy=nil;
     if(view)vkDestroyImageView(gpu,view,NULL);
     if(image)vkDestroyImage(gpu,image,NULL);
@@ -483,6 +693,7 @@ static TVTexture *lend(TVTexture *b);
 static TVTexture *lend(TVTexture *b){
     TVTexture *t=[TVTexture new];
     t->base=b;t->backing=b->backing;t->image=b->image;t->view=b->view;t->mem=b->mem;t->w=b->w;t->h=b->h;t->texel=b->texel;
+    t->scale=b->scale;t->originalW=b->originalW;t->originalH=b->originalH;t->plane=b->plane;
     t->kind=b->kind;t->level=b->level;t->levels=b->levels;t->slice=b->slice;t->slices=b->slices;
     t->pixel=b->pixel;t->aspect=b->aspect;t->storage=b->storage;t->usage=b->usage;
     return t;
@@ -652,6 +863,7 @@ static TVSampler *samplerState(MTLSamplerDescriptor *d){
 @interface TVPipeline:TVObject{
 @public TVKPipe *pipe; const TVKOutput *out;
     VkPipelineLayout layout; VkPipeline pipeline; VkDescriptorSetLayout sets[2]; uint32_t count;
+    BOOL fullImage[2];
     TVBuffer *constants[2]; // vertex, fragment
     VkSampler inner[16]; size_t ninner; // samplers written inside the shaders
     VkShaderModule vs,fs; VkFormat colors[8],depth; uint32_t colorCount,alphaMask; VkPipeline wire;
@@ -720,6 +932,8 @@ static BOOL layoutFor(TVPipeline *p){
     const TVKOutput *o=p->out=tvk_m2v_output(p->pipe);
     if(!o||o->nbinding>64||o->nrange>3||o->nvb>16||o->nva>16||o->nspec>16)return NO;
     for(int f=0;f<2;f++){
+        TVKStage stage=f?o->fragment:o->vertex;
+        p->fullImage[f]=tvNeedsFullImage(stage.words,stage.bytes);
         size_t n=0;const void *data=tvk_m2v_constant_data(p->pipe,f?VK_SHADER_STAGE_FRAGMENT_BIT:VK_SHADER_STAGE_VERTEX_BIT,&n);
         if(!data)continue;
         p->constants[f]=buffer(n,data);
@@ -988,10 +1202,11 @@ static BOOL bindResources(TVEncoder *e,VkImage *targets,TVTexture *depthTarget){
         case TVK_BOUNDS:if(!b)break;value=s->offset[i]|((uint64_t)b->size<<32);break;
         case TVK_OFFSET:if(!b)LACKS(@"no buffer in slot %u",i);value=s->offset[i]%256;break;
         case TVK_LEVELS:value=t?t->levels:0;break;
-        case TVK_SIZE:value=t?t->w|(t->h<<16):0;break;
+        case TVK_SIZE:value=t?t.width|(t.height<<16):0;break;
         case TVK_TEXTURE:{
             unsigned slot=imageSlot(images_n[f]++,f);
             if(!t)LACKS(@"no texture in slot %u of stage %u",i,a.stages);
+            if(t->scale&&p->fullImage[f])LACKS(@"reduced IOSurface slot %u in stage with texel read or image size query",i);
             if(slot>=15||images[slot].imageView||!trackSurface(c,t,NO))LACKS(@"texture slot %u",i);
             // Color targets may be read back mid-pass: the caller orders that with memoryBarrier.
             if(depthTarget&&t->image==depthTarget->image){
@@ -1217,6 +1432,9 @@ SLOTS(Fragment,fragment)
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)o
      sourceSize:(MTLSize)n toTexture:(id<MTLTexture>)dst destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)d{
     TVTexture *a=(TVTexture *)src,*b=(TVTexture *)dst;
+    if(([a isKindOfClass:[TVTexture class]]&&a->scale)||([b isKindOfClass:[TVTexture class]]&&b->scale)){
+        [cmd fail:@"texture blit on reduced IOSurface"];return;
+    }
     VALIDATE(region(a,o,n,sl,ss)&&region(b,d,n,dl,ds)&&a->pixel==b->pixel&&
              a->image!=b->image&&trackSurface(cmd,a,NO)&&trackSurface(cmd,b,YES));
     [cmd->keep addObject:a];[cmd->keep addObject:b];barrier(cmd->cb);
@@ -1430,6 +1648,7 @@ static TVTexture *attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAtt
     TVTexture *t=(TVTexture *)a.texture;
     if(![t isKindOfClass:[TVTexture class]]||a.depthPlane||a.resolveTexture||
         a.loadAction>MTLLoadActionClear||(a.storeAction>MTLStoreActionStore&&a.storeAction!=MTLStoreActionUnknown))return nil;
+    if(t->scale)return refuse(NULL,@"render attachment on reduced IOSurface");
     t=subview(t,t->pixel,MTLTextureType2D,NSMakeRange(a.level,1),NSMakeRange(a.slice,1),YES);
     if(!t)return nil;
     *r=(VkRenderingAttachmentInfo){.sType=VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,.imageView=t->view,
@@ -1523,20 +1742,44 @@ static TVTexture *attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAtt
     @synchronized(device){[self checkResult:tvSubmit(cb,&fence)];}
 }
 #include "Queue.inc"
+// A scheduled handler may itself lock the destination. Preserve the
+// normal schedule on staged submissions, delay it only across direct locks.
+- (void)scheduleAfterSubmit:(NSArray *)outputs{
+    if(fence&&!started)for(TVTexture *t in outputs)if(t->direct){
+        @synchronized(self){started=submitting;}
+        delayedSchedule=YES;
+        return;
+    }
+    [self didSubmit];
+}
+- (void)completeStores:(NSArray *)outputs{
+    finishStores(self,outputs);
+    if(delayedSchedule){
+        delayedSchedule=NO;
+        if(presents.count)[self deliverScheduled];
+        else dispatch_async(completions,^{[self deliverScheduled];});
+    }
+}
 #include "EventCommands.inc"
 - (void)submitPublic{
     submitting=CACurrentMediaTime();
+#ifdef TVK_WATCH
+    readCost=(__typeof__(readCost)){0};
+#endif
     [self submitParts];
-    if(!self.error&&!syncSurfaces(surfaces,NO))[self fail:@"IOSurface upload failed"];
+    if(!self.error&&!uploadSurfaces(surfaces))[self fail:@"IOSurface upload failed"];
+#ifdef TVK_WATCH
+    watchCpu=-(double)clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)/1e9;
+#endif
+    if(writes.count&&!self.error){appendStores(self,cb,writes);if(!self.error)[self close];}
 #ifdef TVK_WATCH
     watchUp=CACurrentMediaTime();
-    watchCpu=-(double)clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)/1e9;
 #endif
     [self submitGPU];
 #ifdef TVK_WATCH
     watchSent=CACurrentMediaTime();watchCpu+=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)/1e9;
 #endif
-    [self didSubmit];
+    [self scheduleAfterSubmit:writes];
 }
 // The chip is done and shared pictures hold the result. Always runs once, also
 // after a failure, because commit waits for it.
@@ -1553,7 +1796,12 @@ static TVTexture *attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAtt
 #ifdef TVK_WATCH
     watchRan=CACurrentMediaTime();
 #endif
-    if(!self.error&&!syncSurfaces(writes,YES))[self fail:@"IOSurface readback failed"];
+    if(writes.count){
+        [self completeStores:writes];
+#ifdef TVK_WATCH
+        reportStores(watchDone-watchUp);
+#endif
+    }
 #ifdef TVK_WATCH
     watchRead=CACurrentMediaTime();
 #endif
@@ -1589,7 +1837,7 @@ static TVTexture *attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAtt
         if(committed){problem(@"duplicate commit");return;}
         committed=YES;
         if(encodingNow)[self fail:@"missing endEncoding"];
-        if(!failure)[self close];
+        if(!failure&&!writes.count)[self close];
         state=MTLCommandBufferStatusCommitted;
     }
     // Layout transitions, staging and presenter probes need their result now.
@@ -1644,11 +1892,12 @@ static TVTexture *attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAtt
     }});
     [gate unlock];
 }
-- (BOOL)close{
-    vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,
+- (BOOL)close{return [self closeRecording:cb];}
+- (BOOL)closeRecording:(VkCommandBuffer)recording{
+    vkCmdPipelineBarrier(recording,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,
         1,&(VkMemoryBarrier){.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT,
         .dstAccessMask=VK_ACCESS_HOST_READ_BIT},0,NULL,0,NULL);
-    VkResult result=tvResult(vkEndCommandBuffer(cb));
+    VkResult result=tvResult(vkEndCommandBuffer(recording));
     if(result)[self fail:result==VK_ERROR_DEVICE_LOST?@"Vulkan device lost":@"vkEndCommandBuffer"];
     return !failure;
 }
@@ -1760,7 +2009,20 @@ static BOOL stencilUsed(MTLStencilDescriptor *s){
         return refuse(NULL,[NSString stringWithFormat:@"IOSurface %zux%zu planes %zu element %zu code %x for format %lu %lux%lu plane %lu",
             s?IOSurfaceGetWidth(s):0,s?IOSurfaceGetHeight(s):0,s?IOSurfaceGetPlaneCount(s):0,s?IOSurfaceGetBytesPerElement(s):0,
             s?IOSurfaceGetPixelFormat(s):0,(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)plane]);
+    unsigned scale=1;
+    NSUInteger width=d.width,height=d.height;
+    if(d.arrayLength==1&&d.sampleCount==1&&d.depth==1&&d.storageMode!=MTLStorageModeMemoryless&&
+       (d.usage&MTLTextureUsageShaderRead)&&!(d.usage&~(MTLTextureUsageShaderRead|MTLTextureUsagePixelFormatView))&&
+       (d.pixelFormat==MTLPixelFormatR8Unorm||d.pixelFormat==MTLPixelFormatRG8Unorm||
+        d.pixelFormat==MTLPixelFormatBGRA8Unorm||d.pixelFormat==MTLPixelFormatBGRA8Unorm_sRGB))
+        scale=tvReduction(width,height,texel);
+    if(scale>1){
+        MTLTextureDescriptor *small=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:d.pixelFormat
+            width:(width+scale-1)/scale height:(height+scale-1)/scale mipmapped:NO];
+        small.storageMode=d.storageMode;small.usage=d.usage;d=small;
+    }
     TVTexture *t=texture(d);
+    if(t&&scale>1){t->scale=scale;t->originalW=width;t->originalH=height;}
     if(t){t->backing=(__bridge id)s;t->plane=(uint32_t)plane;}
     return t;
 }

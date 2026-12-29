@@ -33,12 +33,20 @@ enum {
 };
 static int directArg,consoleArg,consoleOK,directFlags,desktopArg;
 static int mbArg,mutateTail,wideReads,wideWrites;
+static int scatterArg=-1;
 static int sysArg,importArg,pciCommand=6;
 static int boot,off,denyOpen,uid,unmaps,failMapping,opens,tasks,allocated;
 static task_t kernel_task=&boot,task=&uid;
 static unsigned pos;
-alignas(16) static char pool[4000000];
+alignas(16) static char pool[8000000];
+static uint64_t snapshot[96u<<17];
+static bool failSnapshot;
 static void *IOMalloc(size_t n){
+    if(n >= (32u<<20)) {
+        if(failSnapshot || n>sizeof(snapshot)) return nullptr;
+        ++allocated;
+        return snapshot;
+    }
     pos+=(n+15)&~15ull;
     if(pos>=sizeof(pool)) __builtin_trap();
     ++allocated;
@@ -49,6 +57,11 @@ void *operator new(size_t n){return IOMalloc(n);}
 void operator delete(void *p) noexcept {IOFree(p,0);}
 // "tvkdirect" and "tvkdesktop" share k[3]=='d'; k[4] separates them.
 static bool PE_parse_boot_argn(const char *k,int *v,unsigned){
+    if(k[3]=='s' && k[4]=='c') {
+        if(scatterArg<0) return false;
+        *v=scatterArg;
+        return true;
+    }
     *v=k[3]=='g'?boot:k[3]=='o'?off:k[3]=='m'?mbArg:k[3]=='d'&&k[4]=='i'?directArg:
        k[3]=='d'&&k[4]=='e'?desktopArg:k[3]=='c'?consoleArg:
        k[3]=='s'&&k[4]=='y'?sysArg:k[3]=='i'&&k[4]=='m'?importArg:0;
@@ -63,10 +76,10 @@ static int kauth_cred_getuid(int v){return v;}
 static uint64_t mach_absolute_time(){static uint64_t t; return t+=73;}
 static void absolutetime_to_nanoseconds(uint64_t v,uint64_t *p){*p=v;}
 static void nanoseconds_to_absolutetime(uint64_t v,uint64_t *p){*p=v;}
-static uint32_t regs[0x400000],frontWords[0x650000/4],arenaWords[0x800000];
+alignas(8) static uint32_t regs[0x400000],frontWords[0x650000/4],arenaWords[96u<<18];
 static void IOSleep(int){
     frontWords[0x10000/4]++;
-    if(mutateTail) ++arenaWords[0x7fffff];
+    if(mutateTail) ++arenaWords[mutateTail-1];
 }
 static void IODelay(int){}
 struct IOLock {bool held=false;};
@@ -121,7 +134,7 @@ struct IODeviceMemory:OSObject {
     size_t n=sizeof(regs);
     size_t getLength(){return n;}
     IOMemoryMap *map(int flags){
-        if(p==arenaWords && n==0x2000000){
+        if(p==arenaWords && n>=0x2000000){
             if(flags & kIOMapReadOnly) ++wideReads;
             else ++wideWrites;
         }

@@ -25,7 +25,7 @@
 extern "C" {
 extern kern_return_t _start(kmod_info_t *, void *);
 extern kern_return_t _stop(kmod_info_t *, void *);
-KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.6", _start, _stop);
+KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.9", _start, _stop);
 __private_extern__ kmod_start_func_t *_realmain = nullptr;
 __private_extern__ kmod_stop_func_t *_antimain = nullptr;
 __private_extern__ int _kext_apple_cc = __APPLE_CC__;
@@ -37,6 +37,11 @@ __private_extern__ int _kext_apple_cc = __APPLE_CC__;
 static int arg(const char *key) {
     int v = 0;
     return PE_parse_boot_argn(key, &v, sizeof v) ? v : 0;
+}
+static void logArena(void *, uint64_t size, uint32_t kind, uint32_t va,
+                     uint32_t freePages, uint32_t longest) {
+    IOLog("TVKGPU: arena %s size=%llu kind=0x%x va=0x%x free_pages=%u longest_run=%u\n",
+          va ? "scattered" : "refused", size, kind, va, freePages, longest);
 }
 static int bootLevel() {
     int v = arg("tvkgpu");
@@ -164,6 +169,7 @@ class TVKGPU : public IOService, public Apertures {
     Shadow *shadows = nullptr;
     bool opened = false, online = false, observed = false, armed = false, pinned = false;
     bool allowConsole = false, allowDirect = false, allowDesktop = false, exposed = false;
+    bool desktopImport = false; // tvkimport=2: WindowServer may import too
     // Set only while a privileged import request of this very task is handled.
     task_t importTask = nullptr;
     bool identity();
@@ -211,7 +217,8 @@ class TVKGPUClient : public IOUserClient {
         if (!uid)
             return clientHasPrivilege(task, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
         // tvkdesktop=1 only: WindowServer (uid 88) needs no console right.
-        // Callers pass desktop=true solely for type 0 clients, never import.
+        // Callers pass desktop=true for type 0 clients, and for import only
+        // when tvkimport=2 asks for it. Import reaches its own pages alone.
         // Its own switch decides alone: tvkconsole does not let it in.
         if (uid == 88) return desktop;
         return console && clientHasPrivilege(task, kIOClientPrivilegeLocalUser) == kIOReturnSuccess;
@@ -406,7 +413,7 @@ int TVKGPU::safe(void *ctx) {
     if (!s->front) s->front = physical(0, 0x650000, false);
     // Every wider activation starts with a read-only mapping. Do not
     // clear a single page until both full-range samples agree.
-    const bool wide = d->limit == GPU_MAX_END;
+    const bool wide = d->limit > GPU_END;
     const uint32_t bytes = d->limit - GPU_BASE;
     if (wide && s->arena) {
         s->arena->release();
@@ -419,7 +426,10 @@ int TVKGPU::safe(void *ctx) {
         showDisplay(d);
         return refuse("display state", cause);
     }
-    uint64_t initial = scanout::sample(d);
+    auto copy = wide ? static_cast<uint64_t *>(IOMalloc(bytes)) : nullptr;
+    if (wide && !copy) return refuse("arena comparison allocation", bytes);
+    auto src = reinterpret_cast<const volatile uint64_t *>(s->arena->getVirtualAddress());
+    uint64_t initial = wide ? scanout::wideSample(src, bytes, copy, nullptr) : scanout::sample(d);
     uint64_t frame = picture(d);
     IOSleep(200);
     bool changed = frame != picture(d);
@@ -427,7 +437,15 @@ int TVKGPU::safe(void *ctx) {
         IOSleep(100);
         changed = frame != picture(d);
     }
-    if (initial != scanout::sample(d) || scanout::display(d, changed || s->observed) ||
+    uint32_t difference = 0;
+    uint64_t finalHash = wide ? scanout::wideSample(src, bytes, copy, &difference) : scanout::sample(d);
+    if (copy) IOFree(copy, bytes);
+    if (wide) {
+        IOLog("TVKGPU: arena [0x%x,0x%x) samples 0x%llx 0x%llx %s first_diff=0x%x\n",
+              GPU_BASE, d->limit, initial, finalHash, difference ? "refused" : "stable", difference);
+        if (difference) return -1;
+    }
+    if (initial != finalHash || scanout::display(d, changed || s->observed) ||
         !scanout::boundsOK(d) || !s->alone()) {
         return refuse("static desktop, unknown display base or changing arena", changed);
     }
@@ -449,6 +467,8 @@ uint64_t TVKGPU::transfer(Shadow *s, bool upload) {
         __sync_synchronize();
         return 0;
     }
+    if (s->grant.cookie < GPU_USER || s->grant.cookie >= g->limit ||
+        s->grant.size > g->limit - s->grant.cookie) return 0;
     bool writable = s->grant.access & TVK_ACCESS_WRITE;
     if (upload && !writable) return 0;
     auto data = static_cast<uint32_t *>(s->buffer->getBytesNoCopy());
@@ -565,6 +585,10 @@ IOReturn TVKGPU::addMap(uint32_t client, uint32_t type, task_t task, uint64_t *o
     s->next = shadows;
     shadows = s;
     bool write = m.access & TVK_ACCESS_WRITE;
+    if (m.cookie >= GPU_SCATTER && m.cookie < GPU_SYS) {
+        dropMap(client, type, false);
+        return kIOReturnBadArgument;
+    }
     if (m.cookie >= GPU_SYS) {
         for (auto e = g->system; e; e = e->next) {
             if (e->va != m.cookie || e->size != m.size || e->imported) continue;
@@ -582,7 +606,8 @@ IOReturn TVKGPU::addMap(uint32_t client, uint32_t type, task_t task, uint64_t *o
     }
     if (arena && m.size && !((m.cookie | m.size) & (TVK_PAGE_SIZE - 1)) &&
         m.cookie >= GPU_USER && m.cookie < g->limit && m.size <= g->limit - m.cookie) {
-        if (direct && allowDirect && m.cookie >= GPU_END) {
+        if (direct && allowDirect && m.cookie >= GPU_END &&
+            m.cookie + m.size <= GPU_DIRECT_END) {
             // The core has already rejected tiled, foreign, and duplicate
             // grants. Never expose a prefix page, even on a failed map.
             auto range = IODeviceMemory::withRange(GPU_PHYS + m.cookie, m.size);
@@ -597,7 +622,7 @@ IOReturn TVKGPU::addMap(uint32_t client, uint32_t type, task_t task, uint64_t *o
                     exposed = true;
                 }
                 for (uint64_t at = m.cookie; at < m.cookie + m.size; at += TVK_PAGE_SIZE)
-                    g->exposed[(at - GPU_END) / TVK_PAGE_SIZE] = 1;
+                    gpu_expose(g, (at - GPU_END) / TVK_PAGE_SIZE);
                 s->direct = true;
                 if (s->map->getAddress() && s->map->getLength() == m.size) {
                     out[0] = s->map->getAddress();
@@ -717,29 +742,44 @@ bool TVKGPU::start(IOService *provider) {
     if (g) {
         IOLockLock(lock);
         int mb = arg("tvkmb");
-        if (mb && mb != 16 && mb != 32)
+        if (mb && mb != 16 && mb != 32 && mb != 64 && mb != 96)
             IOLog("TVKGPU: unsupported tvkmb=%d, using 16 MiB\n", mb);
-        arenaEnd = mb == 32 ? GPU_MAX_END : GPU_END;
+        arenaEnd = mb == 96 ? GPU_MAX_END : mb == 64 ? GPU_SHORT_END :
+                   mb == 32 ? GPU_DIRECT_END : GPU_END;
         allowConsole = arg("tvkconsole") == 1;
-        allowDirect = !allowConsole && level == 3 && arenaEnd == GPU_MAX_END &&
+        allowDirect = !allowConsole && level == 3 && arenaEnd >= GPU_DIRECT_END &&
                       arg("tvkdirect") == 1;
         allowDesktop = arg("tvkdesktop") == 1;
         if (allowDesktop) IOLog("TVKGPU: tvkdesktop=1, WindowServer (uid 88) may open type 0 clients\n");
         if (allowConsole) IOLog("TVKGPU: console applications can submit unrestricted GPU commands\n");
         bool ok = !gpu_init_limit(g, &io, level, arenaEnd);
         if (ok) g->prepare_submit = prepare;
-        if (ok) g->log_refusal = logRefusal;
+        if (ok) {
+            g->log_refusal = logRefusal;
+            g->log_arena = logArena;
+            int mode = 1;
+            if (PE_parse_boot_argn("tvkscatter", &mode, sizeof mode)) {
+                if (mode >= 0 && mode <= 2) g->scatter_mode = mode;
+                else IOLog("TVKGPU: ignoring invalid tvkscatter=%d\n", mode);
+            }
+        }
         int sys = arg("tvksys");
         if (ok && sys && level == 3) {
             auto probe = sys > 0 && sys <= 256 ? wire(io.ctx, TVK_PAGE_SIZE) : nullptr;
             if (probe && !unwire(probe)) {
                 gpu_enable_system(g, sys, wire, unwire);
                 // Root only: with console programs allowed there is no import at all.
-                if (arg("tvkimport") == 1 && !allowConsole) {
+                int import = arg("tvkimport");
+                if ((import == 1 || import == 2) && !allowConsole) {
                     gpu_enable_import(g, wireUser);
-                    IOLog("TVKGPU: import of caller memory enabled\n");
+                    desktopImport = import == 2 && allowDesktop;
+                    IOLog("TVKGPU: import of caller memory enabled%s\n", desktopImport ? ", WindowServer included" : "");
                 }
             } else IOLog("TVKGPU: tvksys=%d refused, arena only\n", sys);
+        }
+        if (ok && arenaEnd != g->limit) {
+            arenaEnd = g->limit;
+            IOLog("TVKGPU: tvkmb=96 needs the full tvksys table, using 32 MiB\n");
         }
         IOLockUnlock(lock);
         if (ok) loop = IOWorkLoop::workLoop();
@@ -884,7 +924,7 @@ int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
     g->prefer_direct = direct;
     if (q->op == TVK_OP_IMPORT) {
         // Refuse here, before the chip is started and claimed for nothing.
-        if (!privileged(owner, false, false)) {
+        if (!privileged(owner, false, dev->desktopImport && !direct)) {
             bzero(out, m);
             dev->keepLost();
             return TVK_E_PERM;

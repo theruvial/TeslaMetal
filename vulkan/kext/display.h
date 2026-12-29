@@ -103,6 +103,21 @@ static inline unsigned display(gpu *d, bool observed) {
     unsigned e = surface(size, storage, first, 0, Stolen - 1, d->limit);
     return e ? e : surface(size, storage, second, 0, Stolen - 1, d->limit);
 }
+// Read every byte of the uncached aperture using aligned 64-bit loads.
+// On the second pass compare exactly, even if the diagnostic hashes collide.
+// MCP89 hosts are little endian. Report a byte offset from stolen base.
+static inline uint64_t wideSample(const volatile uint64_t *src, uint32_t bytes,
+                                  uint64_t *copy, uint32_t *difference) {
+    uint64_t hash = 14695981039346656037ull;
+    for (uint32_t i = 0; i < bytes / 8; ++i) {
+        uint64_t v = src[i];
+        hash = (hash ^ v) * 1099511628211ull;
+        if (!difference) copy[i] = v;
+        else if (!*difference && v != copy[i])
+            *difference = Arena + i * 8 + __builtin_ctzll(v ^ copy[i]) / 8;
+    }
+    return hash;
+}
 static inline uint64_t sample(gpu *d) {
     // Stream the entire arena without retaining a framebuffer copy.
     uint64_t hash = 14695981039346656037ull;

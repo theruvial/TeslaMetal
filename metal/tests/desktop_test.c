@@ -57,7 +57,45 @@ static void test_truncated_and_foreign_cache_headers_are_ignored(void){
     entry.h=device;entry.h.headerSize=0xffffffff;
     assert(!sameCacheDevice(&device,&entry,sizeof entry));
 }
+static void test_import_requires_whole_aligned_pages_and_valid_pitch(void){
+    assert(tvImportSize(4096,5120,800,4,4096000)==4096000);
+    assert(tvImportSize(4096,64,1,4,4096)==4096);
+    assert(!tvImportSize(4097,64,1,4,4096));
+    assert(!tvImportSize(4096,64,1,4,4095));
+    assert(!tvImportSize(4096,65,1,4,4096));
+    assert(!tvImportSize(4096,65536,1,4,65536));
+    assert(tvImportSize(4096,4096,2048,4,9u<<20)==8u<<20);
+    assert(!tvImportSize(4096,4096,2049,4,9u<<20));
+    unsigned char a[]={1,2,3,4,5,6},b[8]={0};
+    tvRows(b+1,2,a,2,2,3);
+    assert(!b[0]&&!b[7]&&!memcmp(a,b+1,6));
+}
+static void test_reduction_averages_channels_and_clips_partial_blocks(void){
+    assert(tvReduction(6016,6016,1)==4);
+    assert(tvReduction(3008,3008,2)==4);
+    assert(tvReduction(4096,4096,1)==2&&tvReduction(2048,2048,2)==2);
+    assert(tvReduction(2560,2560,1)==2&&tvReduction(1280,1280,2)==1);
+    assert(tvReduction(6016,6016,4)==8);
+    for(unsigned c=1;c<=4;c*=2){
+        unsigned char src[48],dst[17]={0};
+        memset(src,255,sizeof src);
+        for(unsigned y=0;y<3;y++)for(unsigned x=0;x<3;x++)for(unsigned k=0;k<c;k++)
+            src[y*16+x*c+k]=y*10+x+k;
+        tvAverage(dst,src,16,3,3,c,2,0,1);
+        tvAverage(dst+2*c,src,16,3,3,c,2,1,1);
+        for(unsigned k=0;k<c;k++)
+            assert(dst[k]==6+k&&dst[c+k]==7+k&&dst[2*c+k]==21+k&&dst[3*c+k]==22+k);
+        assert(!dst[4*c]);
+    }
+    uint32_t words[6]={0,0,0,0,0,(1u<<16)|87};
+    assert(!tvNeedsFullImage(words,sizeof words));
+    words[5]=(1u<<16)|95;assert(tvNeedsFullImage(words,sizeof words));
+    words[5]=(1u<<16)|103;assert(tvNeedsFullImage(words,sizeof words));
+    words[5]=0;assert(tvNeedsFullImage(words,sizeof words));
+}
 int main(void){
+    test_import_requires_whole_aligned_pages_and_valid_pitch();
+    test_reduction_averages_channels_and_clips_partial_blocks();
     test_truncated_and_foreign_cache_headers_are_ignored();
     test_sampler_ids_and_nearest_lod_ties();
     test_viewport_checks_both_edges_and_finite_coordinates();
