@@ -1,0 +1,106 @@
+// Parts copyright (c) 2026 NullMoth Systems. Changed for TeslaMetal, December 2026.
+// SPDX-License-Identifier: GPL-3.0-only
+// Discovery only. Adapted from NullMoth Systems' nvrm-accel.cpp (2026).
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+#include "re/IOGraphicsAccelerator2.h"
+#include "iofam/IOAccelEventMachineFast2.h"
+#include "iofam/IOAccelLegacyDisplayMachine.h"
+#include "iofam/IOAccelTask.h"
+#include "iofam/IOAccelMemoryMap.h"
+#include "Display.h"
+
+// Constant initialization, one line per call site even with concurrent opens.
+#define ONCE(...) do { static unsigned seen; \
+    if (!__atomic_exchange_n(&seen, 1u, __ATOMIC_RELAXED)) \
+        IOLog("TVKAccel %s: " __VA_ARGS__, __PRETTY_FUNCTION__); } while (0)
+#define TRACE() ONCE("called\n")
+
+class TVKEvents : public IOAccelEventMachineFast2 {
+    OSDeclareDefaultStructors(TVKEvents)
+public:
+    enum { count = 4096 }; // NullMoth's 16 KiB CPU stamp buffer
+    IOBufferMemoryDescriptor *storage = nullptr;
+    void writeStamp(int index, vendevtCommandRec *, unsigned value) override {
+        TRACE();
+        if (storage && unsigned(index) < count) {
+            auto words = static_cast<unsigned *>(storage->getBytesNoCopy());
+            if (words) __atomic_store_n(words + index, value, __ATOMIC_RELEASE);
+        }
+    }
+    void prepareBarrier(vendevtBarrierRec *) override { TRACE(); }
+    void completeBarrier(vendevtBarrierRec *) override { TRACE(); }
+    void writeBarrierElement(vendevtBarrierRec *, int, unsigned) override { TRACE(); }
+    bool checkGPUProgress() override { TRACE(); return true; } // no pending work
+    bool checkChannelProgress(int) override { TRACE(); return true; }
+    void *eventTimeout(int) override { TRACE(); return nullptr; }
+    void free() override {
+        TRACE();
+        auto saved = storage;
+        IOAccelEventMachineFast2::free();
+        if (saved) saved->release();
+    }
+};
+OSDefineMetaClassAndStructors(TVKEvents, IOAccelEventMachineFast2)
+
+class TVKDisplay : public IOAccelLegacyDisplayMachine {
+    OSDeclareDefaultStructors(TVKDisplay)
+    bool swept = false; // the family's start ran, so its stop must too
+public:
+    // Never sweep while booting: the family calls this from a framebuffer's
+    // probe (the 2026-12-28 panic came that way). The sweep and its teardown run
+    // only after root has connected the screen.
+    bool start(IOPCIDevice *pci) override {
+        TRACE();
+        if (!tvkLive() || swept) return pci != nullptr;
+        TVKSTEP("display machine: calling the family's start (framebuffer sweep)");
+        swept = IOAccelLegacyDisplayMachine::start(pci);
+        IOLog("TVKAccel display machine: sweep -> %d, framebuffers %u\n", swept, getFramebufferCount());
+        return swept;
+    }
+    void stop() override {
+        TRACE();
+        if (swept) IOAccelLegacyDisplayMachine::stop();
+        swept = false;
+    }
+    void found_framebuffer(IOFramebuffer *fb) override {
+        TRACE();
+        if (!tvkLive()) return;
+        TVKSTEP("display machine: calling the family's found_framebuffer");
+        IOAccelLegacyDisplayMachine::found_framebuffer(fb);
+        IOLog("TVKAccel display machine: found a framebuffer, count %u\n", getFramebufferCount());
+    }
+    bool displayModeWillChange() override { TRACE(); return tvkLive(); }
+    bool displayModeDidChange() override { TRACE(); return tvkLive(); }
+    bool initFramebufferResource(unsigned a, unsigned b, IOFramebuffer *fb, IOAccelResource2 *res) override {
+        TRACE();
+        return tvkLive() && IOAccelLegacyDisplayMachine::initFramebufferResource(a, b, fb, res);
+    }
+    bool initScanoutResource(unsigned a, unsigned b, IOFramebuffer *fb, IOAccelResource2 *res) override {
+        TRACE();
+        return tvkLive() && IOAccelLegacyDisplayMachine::initScanoutResource(a, b, fb, res);
+    }
+};
+OSDefineMetaClassAndStructors(TVKDisplay, IOAccelLegacyDisplayMachine)
+
+// Addresses for the family's bookkeeping only. The chip has its own page tables
+// (TVKGPU) and never sees these, but without one the family refuses to use a
+// surface at all: "failed to allocate GPU virtual address" (run 49, 2026-12-28).
+static IORangeAllocator *paperAddresses;
+
+class TVKTask : public IOAccelTask {
+    OSDeclareDefaultStructors(TVKTask)
+public:
+    unsigned long long allocate(const IOAccelMemoryMap *map) override {
+        TRACE();
+        IORangeScalar at = 0;
+        if (!tvkLive() || !map || !map->getLength() || !paperAddresses ||
+            !paperAddresses->allocate(map->getLength(), &at)) return 0;
+        return at;
+    }
+    void deallocate(const IOAccelMemoryMap *map, unsigned long long at) override {
+        TRACE();
+        if (at && map && paperAddresses) paperAddresses->deallocate(at, map->getLength());
+    }
+};
+OSDefineMetaClassAndStructors(TVKTask, IOAccelTask)

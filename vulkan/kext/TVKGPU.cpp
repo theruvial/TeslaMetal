@@ -359,7 +359,7 @@ bool TVKGPU::identity() {
 }
 bool TVKGPU::alone() {
     // The two firmware display nubs, and TVKAccel, which announces the GPU to macOS
-    // without touching it (experimental, not in this repo), with its TVKDeviceControl,
+    // without touching it (experimental, accel-driver/), with its TVKDeviceControl,
     // which only answers questions (refusing that one stopped every chip start on
     // 2026-12-28). Anything else could be a second driver on the chip.
     auto it = pci->getChildIterator(gIOServicePlane);

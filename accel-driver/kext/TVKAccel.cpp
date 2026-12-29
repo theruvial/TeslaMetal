@@ -1,0 +1,314 @@
+// Parts copyright (c) 2026 NullMoth Systems. Changed for TeslaMetal, December 2026.
+// SPDX-License-Identifier: GPL-3.0-only
+// Probe Metal discovery without giving the family a screen or GPU memory.
+// Adapted from NullMoth Systems' nvrm-accel.cpp (2026). GPL-3.0-only.
+#include <IOKit/IOLib.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IORangeAllocator.h>
+#include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/IOUserClient.h>
+#include <libkern/c++/OSString.h>
+#include <libkern/version.h>
+#include <pexpert/pexpert.h>
+#include <mach/kmod.h>
+#include <sys/proc.h>
+#include "../Gate.h"
+#include "Family.h"
+#include "Objects.h"
+#include "Parents.h"
+
+#if NM_ERA != 1200 || !defined(__x86_64__)
+#error Only the Monterey x86_64 tables were checked
+#endif
+
+static int argument(const char *name) {
+    int value = 0;
+    return PE_parse_boot_argn(name, &value, sizeof value) ? value : 0;
+}
+
+static bool parentsVerified;
+static TVKMode mode() {
+    if (!__atomic_load_n(&parentsVerified, __ATOMIC_ACQUIRE)) return TVKOff;
+    auto root = IORegistryEntry::getRegistryRoot();
+    auto value = root ? root->copyProperty("OS Build Version") : nullptr;
+    auto build = OSDynamicCast(OSString, value);
+    auto result = tvkMode(argument("tvkaccel"), argument("tvkaccelmetal"), argument("tvkoff"),
+                          version_major, version_minor, version_revision,
+                          build ? build->getCStringNoCopy() : nullptr);
+    if (value) value->release();
+    return result;
+}
+
+// libkmod invokes _realmain before IOKit can instantiate the matching class.
+// Checking in probe alone would already allow a too-small allocation.
+static kern_return_t validateParents(kmod_info_t *, void *) {
+    if (!parentsMatch()) return KERN_FAILURE;
+    __atomic_store_n(&parentsVerified, true, __ATOMIC_RELEASE);
+    IOLog("TVKAccel parent sizes match\n");
+    const int wanted = argument("tvkaccelpipe");
+    if (wanted) {
+        tvkPipeLevel = tvkPipe(mode(), wanted, pipeParentsMatch());
+        IOLog("TVKAccel tvkaccelpipe=%d, screen path level %d\n", wanted, tvkPipeLevel);
+    }
+    return KERN_SUCCESS;
+}
+
+extern "C" {
+extern kern_return_t _start(kmod_info_t *, void *);
+extern kern_return_t _stop(kmod_info_t *, void *);
+KMOD_EXPLICIT_DECL(org.thea.TVKAccel, "1.0.0", _start, _stop);
+__private_extern__ kmod_start_func_t *_realmain = validateParents;
+__private_extern__ kmod_stop_func_t *_antimain = nullptr;
+__private_extern__ int _kext_apple_cc = __APPLE_CC__;
+}
+
+class TVKAccel : public IOGraphicsAccelerator2 {
+    OSDeclareDefaultStructors(TVKAccel)
+    IOBufferMemoryDescriptor *stamps = nullptr;
+    // Keep NullMoth's allocator vector alive through family teardown. These
+    // describe address ranges only. TVKTask refuses every actual mapping.
+    IORangeAllocator *ranges[32] = {};
+    bool prepared = false;
+    bool published = false;
+    int desktop = 0;
+    IOAccelDisplayMachine *machine = nullptr; // owned by the family
+    IOService *card = nullptr;
+
+    OSObject *makeTask() {
+        auto t = OSTypeAlloc(TVKTask);
+        if (t && !t->init(this, 1, ranges)) {
+            t->release();
+            return nullptr;
+        }
+        return t;
+    }
+public:
+    IOService *probe(IOService *provider, SInt32 *score) override {
+        TRACE();
+        if (mode() == TVKOff || !OSDynamicCast(IOPCIDevice, provider)) {
+            ONCE("off or unsupported build/provider\n");
+            return nullptr;
+        }
+        return IOGraphicsAccelerator2::probe(provider, score);
+    }
+
+    bool start(IOService *provider) override {
+        TRACE();
+        const auto stage = mode();
+        if (stage == TVKOff || !OSDynamicCast(IOPCIDevice, provider) || stamps) return false;
+        constexpr unsigned bytes = TVKEvents::count * sizeof(unsigned);
+        stamps = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+            kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, 4096);
+        if (!stamps || stamps->prepare() != kIOReturnSuccess) return false;
+        prepared = true;
+        if (!stamps->getBytesNoCopy()) return false;
+        bzero(stamps->getBytesNoCopy(), bytes);
+        for (auto &range : ranges) {
+            // Match the kit's 40-bit space and exclude the first MiB.
+            range = IORangeAllocator::withRange(1ULL << 40, 4096);
+            if (!range || !range->allocateRange(0, 0x100000)) return false;
+        }
+        // Kept for good: maps can be given back after this object is gone.
+        if (!paperAddresses) {
+            paperAddresses = IORangeAllocator::withRange(1ULL << 40, 4096, 0, IORangeAllocator::kLocking);
+            if (!paperAddresses || !paperAddresses->allocateRange(0, 0x100000)) return false;
+        }
+        card = provider;
+        if (!IOGraphicsAccelerator2::start(provider)) {
+            ONCE("family start refused\n");
+            return false;
+        }
+        if (!setProperty("IOAccelRevision", 2ULL, 32) ||
+            (stage == TVKMetal &&
+             (!setProperty("MetalPluginClassName", "TVKAccelDevice") ||
+              !setProperty("MetalPluginName", "../../../Library/GPUBundles/TVKAccelMetal")))) {
+            removeProperty("MetalPluginClassName");
+            removeProperty("MetalPluginName");
+            IOGraphicsAccelerator2::stop(provider);
+            return false;
+        }
+        __atomic_store_n(&published, stage == TVKMetal, __ATOMIC_RELEASE);
+        if (stage == TVKMetal) { ONCE("register metal=1\n"); }
+        else { ONCE("register metal=0\n"); }
+        registerService();
+        return true;
+    }
+
+    // Tells WindowServer the pipes take frames. The two keys are the ones
+    // NullMoth publishes (nvrm-accel.cpp:1641).
+    void publishPipeCapabilities() {
+        auto caps = OSDictionary::withCapacity(2);
+        if (!caps) return;
+        caps->setObject("DisplayPipeSupported", kOSBooleanTrue);
+        caps->setObject("TransactionsSupported", kOSBooleanTrue);
+        setProperty("IOAccelDisplayPipeCapabilities", caps);
+        caps->release();
+    }
+
+    // The only way the screen gets connected: root asks for it on a running
+    // system. NullMoth re-runs the family's sweep the same way (nvrm-accel.cpp:712).
+    IOReturn connectScreen() {
+        auto pci = OSDynamicCast(IOPCIDevice, card);
+        if (!tvkPipeLevel || !machine || !pci) return kIOReturnUnsupported;
+        if (__atomic_exchange_n(&tvkConnected, 1, __ATOMIC_ACQ_REL)) return kIOReturnSuccess;
+        TVKSTEP("connect: starting the display machine");
+        if (!machine->start(pci)) {
+            __atomic_store_n(&tvkConnected, 0, __ATOMIC_RELEASE);
+            return kIOReturnError;
+        }
+        if (!machine->getFramebufferCount()) tvkOfferFramebuffers(card, machine);
+        if (tvkPipeLevel == 2) publishPipeCapabilities();
+        setProperty("TVKDeviceControl", tvkStartDeviceControl(card, tvkScreen));
+        setProperty("TVKPipe", true);
+        IOLog("TVKAccel screen connected, framebuffers %u\n", machine->getFramebufferCount());
+        return kIOReturnSuccess;
+    }
+
+    void stop(IOService *provider) override {
+        TRACE();
+        __atomic_store_n(&published, false, __ATOMIC_RELEASE);
+        IOGraphicsAccelerator2::stop(provider);
+    }
+
+    void free() override {
+        TRACE();
+        auto saved = stamps;
+        bool complete = prepared;
+        IORangeAllocator *held[32];
+        for (unsigned i = 0; i < 32; ++i) held[i] = ranges[i];
+        IOGraphicsAccelerator2::free();
+        if (complete) saved->complete();
+        if (saved) saved->release();
+        for (auto r : held) if (r) r->release();
+    }
+
+    IOReturn newUserClient(task_t task, void *security, UInt32 type, IOUserClient **out) override {
+        TRACE();
+        if (!out) return kIOReturnBadArgument;
+        *out = nullptr;
+        char name[33] = {};
+        proc_selfname(name, sizeof name);
+        if (!__atomic_load_n(&published, __ATOMIC_ACQUIRE) || !tvkProbe(name, __atomic_load_n(&desktop, __ATOMIC_ACQUIRE)))
+            return kIOReturnUnsupported;
+        return IOGraphicsAccelerator2::newUserClient(task, security, type, out);
+    }
+
+    // Root switches WindowServer on or off without a restart, and every boot
+    // begins with it off, so a broken session is one restart from working.
+    IOReturn setProperties(OSObject *props) override {
+        auto wanted = OSDynamicCast(OSDictionary, props);
+        auto value = wanted ? OSDynamicCast(OSBoolean, wanted->getObject("TVKDesktop")) : nullptr;
+        auto pipe = wanted ? OSDynamicCast(OSBoolean, wanted->getObject("TVKPipe")) : nullptr;
+        if (!value && !pipe) return kIOReturnUnsupported;
+        if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
+            return kIOReturnNotPrivileged;
+        // Connecting cannot be undone short of a restart, so false is refused.
+        if (pipe) return pipe->isTrue() ? connectScreen() : kIOReturnUnsupported;
+        __atomic_store_n(&desktop, value->isTrue() ? 1 : 0, __ATOMIC_RELEASE);
+        setProperty("TVKDesktop", value->isTrue());
+        IOLog("TVKAccel desktop=%d\n", value->isTrue());
+        return kIOReturnSuccess;
+    }
+
+    uint64_t getStampMemory(unsigned *n) override {
+        TRACE();
+        if (n) *n = prepared ? TVKEvents::count : 0;
+        return prepared ? reinterpret_cast<uint64_t>(stamps) : 0;
+    }
+    OSObject *newEventMachine() override {
+        TRACE();
+        if (!prepared) return nullptr;
+        auto events = OSTypeAlloc(TVKEvents);
+        if (events) { stamps->retain(); events->storage = stamps; }
+        return events;
+    }
+    OSObject *createKernelGPUTask() override { TRACE(); return makeTask(); }
+    OSObject *createUserGPUTask() override { TRACE(); return makeTask(); }
+    // The family reads this during start, a name pointer among other things, so an
+    // empty one is the bigger risk. Offsets are the ones NullMoth's driver writes;
+    // his compiled macOS 12 driver stores to the same ones (checked 2026-12-28).
+    // Sizes are lowered to what a 320M has.
+    void populateAccelConfig(IOAccelConfig *config) override {
+        TRACE();
+        auto p = reinterpret_cast<uint8_t *>(config);
+        if (!p || (reinterpret_cast<uintptr_t>(p) & 0xfff) + 0x70 > 0x1000) {
+            ONCE("config missing or crosses a page, left alone\n");
+            return;
+        }
+        for (unsigned i = 0; i < 0x70; i += 16)
+            IOLog("TVKAccel config+0x%02x %016llx %016llx\n", i,
+                  *reinterpret_cast<uint64_t *>(p + i), *reinterpret_cast<uint64_t *>(p + i + 8));
+        auto word = [p](unsigned at, uint32_t v) { *reinterpret_cast<uint32_t *>(p + at) = v; };
+        auto pair = [p](unsigned at, uint64_t v) { *reinterpret_cast<uint64_t *>(p + at) = v; };
+        pair(0x00, reinterpret_cast<uint64_t>("TVKAccelerator"));
+        word(0x08, 0x30844300);
+        word(0x0c, 15);
+        word(0x18, 8);
+        word(0x28, 1);          // framebuffers
+        word(0x30, 0x20002000); // largest texture, 8192 each way
+        word(0x34, 0x2000);
+        word(0x38, 0x2000);
+        p[0x44] = 0;
+        p[0x46] = 1;
+        p[0x47] = 1;
+        pair(0x48, 0x0000001F0000000Full);
+        pair(0x50, 0x7FFFFFFF0000001Full);
+        pair(0x58, 0x0000000C00000000ull);
+        word(0x64, 0x4b);
+    }
+    bool configureDevice(IOPCIDevice *pci) override { TRACE(); return pci != nullptr; }
+    void teardownDevice(IOPCIDevice *) override { TRACE(); }
+    bool configIsHeadless() override {
+        TRACE();
+        return tvkPipeLevel ? IOGraphicsAccelerator2::configIsHeadless() : true;
+    }
+    OSObject *newDisplayMachine() override {
+        TRACE();
+        auto made = OSTypeAlloc(TVKDisplay);
+        machine = made;
+        return made;
+    }
+
+    // With the screen path off, reject before the family's create helpers can
+    // try to initialize a pipe.
+    OSObject *createDisplayPipe(IOFramebuffer *fb, unsigned at) override {
+        TRACE();
+        if (!tvkLive()) return nullptr;
+        TVKSTEP("calling the family's createDisplayPipe");
+        return IOGraphicsAccelerator2::createDisplayPipe(fb, at);
+    }
+    OSObject *newDisplayPipe() override {
+        TRACE();
+        return tvkLive() ? OSTypeAlloc(TVKDisplayPipe) : nullptr;
+    }
+    OSObject *newGLContext() override { TRACE(); return nullptr; }
+    OSObject *newCLContext() override { TRACE(); return nullptr; }
+    OSObject *new2DContext() override { TRACE(); return tvkMake2DContext(); }
+    OSObject *newVideoContext() override { TRACE(); return nullptr; }
+    OSObject *newSurface() override { TRACE(); return tvkMakeSurface(); }
+    OSObject *newSysMemory() override {
+        TRACE();
+        if (!tvkLive()) return nullptr;
+        TVKSTEP("newSysMemory");
+        return OSTypeAlloc(TVKSysMemory);
+    }
+    OSObject *newVidMemory() override {
+        TRACE();
+        if (!tvkLive()) return nullptr;
+        TVKSTEP("newVidMemory");
+        return OSTypeAlloc(TVKVidMemory);
+    }
+    OSObject *newResource() override {
+        TRACE();
+        if (!tvkLive()) return nullptr;
+        TVKSTEP("newResource");
+        return OSTypeAlloc(TVKResource);
+    }
+    OSObject *newMemoryMap() override {
+        TRACE();
+        if (!tvkLive()) return nullptr;
+        TVKSTEP("newMemoryMap");
+        return OSTypeAlloc(TVKMemoryMap);
+    }
+};
+OSDefineMetaClassAndStructors(TVKAccel, IOGraphicsAccelerator2)

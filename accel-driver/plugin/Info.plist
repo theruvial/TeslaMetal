@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>org.thea.TVKAccelMetal.Device</string>
+    <key>CFBundleExecutable</key><string>TVKAccelMetal</string>
+    <key>CFBundlePackageType</key><string>BNDL</string>
+    <key>CFBundleVersion</key><string>1.0.0</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>NSPrincipalClass</key><string>TVKAccelDevice</string>
+</dict></plist>
