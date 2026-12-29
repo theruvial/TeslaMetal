@@ -14,12 +14,13 @@ static struct gpu_system *wire(void *ctx,uint32_t n) {
  run.dma=bus;
  return &run;
 }
-static void unwire(struct gpu_system *s) {
+static int unwire(struct gpu_system *s) {
  assert(s==&run && hw.wired && !hw.scheduled && !dev.s.lost);
  for (unsigned i=0;i<hw.wired/4096;i++)
    assert(!*phys(0x4180000+8*i) && !*phys(0x4180004+8*i));
  memset(hw.sys,0xdd,hw.wired);
  hw.wired=0;
+ return 0;
 }
 int main(int argc,char **argv) {
  setbuf(stdout,NULL);

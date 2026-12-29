@@ -114,7 +114,38 @@ int main(void) {
     # system clock. An incorrect extent or missing present must abort a run.
     body=loop[loop.index("        double epoch="):loop.index("        REQUIRE(!opt.capture")]
     body=body[:body.index("                for (int i=0;i<32")] + body[body.index("                now=CACurrentMediaTime();"):]
+    head='block:^(NSTimer *timer) {'
+    start=body.index('        NSTimer *drag=')
+    stop=body.index('forMode:NSEventTrackingRunLoopMode];',start)
+    tick=body[body.index(head,start)+len(head):body.index('}];',start)]
+    tick=tick.replace('(void)timer;','').replace('window.isVisible','1')
+    body=body[:start]+body[stop+len('forMode:NSEventTrackingRunLoopMode];'):]
+    body=body.replace('[drag invalidate];','')
     body=body.replace("@autoreleasepool","").replace("window.isVisible","1")
+    (tmp/'drag.c').write_text('''
+#include <assert.h>
+static struct { int swap; int width; } t;
+static struct { unsigned frames,dragged; } stats;
+static int window_width=640, resizes_fail;
+static int resize(void) { if(resizes_fail) return 0; t.swap=1; t.width=window_width; return 1; }
+/* As frame() does: an outdated swapchain is dropped and nothing is shown. */
+static void frame(double epoch) {
+    (void)epoch;
+    if (t.width!=window_width) { t.swap=0; return; }
+    stats.frames++;
+}
+static void drag_tick(double epoch) {''' + tick + '''}
+int main(void) {
+    resize();
+    for (int i=1;i<=50;i++) { window_width=640+i; drag_tick(0); assert(stats.frames==(unsigned)i); }
+    assert(stats.dragged==50);
+    /* No swapchain can be made (empty window): nothing is counted. */
+    t.swap=0; resizes_fail=1; drag_tick(0);
+    assert(stats.frames==50 && stats.dragged==50);
+}
+''')
+    run(cc,'-std=c11','drag.c','-o','drag.exe')
+    run(tmp/'drag.exe')
     body=body.replace("[window setContentSize:NSMakeSize(size.w,size.h)]","requested=size")
     body=body.replace("[app updateWindows];","").replace("[CATransaction flush];","")
     (tmp/'run.c').write_text("""

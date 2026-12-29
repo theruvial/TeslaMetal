@@ -20,7 +20,6 @@ struct slot {
    bool acquired;
    void *surface;   /* TVK_PRESENT=direct: the IOSurface that is this image's memory */
    uint64_t shown;  /* when it was last presented, counted in presents; 0 never */
-   bool lazy;       /* direct: reported at creation, backed on first need */
    bool quad;       /* direct: the ordinary slot; present copies for this one */
 };
 struct VkSwapchainKHR_T {
@@ -30,18 +29,11 @@ struct VkSwapchainKHR_T {
    uint64_t presents;
    struct slot slots[7];
    bool immediate, bgra, direct;
-   /* What a lazy backing needs, and how the acquire grace went. */
-   VkFormat format;
-   VkImageUsageFlags usage;
-   uint32_t waits, late_backed, quad_frames;
+   /* How the acquire grace went. */
+   uint32_t waits, quad_frames;
    uint64_t longest_wait;
    bool stuck;
 };
-
-/* Back one lazy direct slot with its surface and memory (below, with the
- * other allocation code). Declared here because the host check includes
- * this region without the allocation code and supplies its own. */
-VkResult tvk_wsi_back_slot(VkDevice d, VkSwapchainKHR sc, unsigned i);
 
 static VkResult
 surface_create(VkInstance instance, const void *object, bool view,
@@ -144,9 +136,9 @@ tvk_DestroySwapchainKHR(VkDevice d, VkSwapchainKHR sc, const VkAllocationCallbac
    if (sc->surface->active == sc) sc->surface->active = NULL;
    if (sc->direct && (sc->waits || sc->quad_frames))
       fprintf(stderr, "tvk: direct acquire: %u waits (longest %llu ms), "
-              "%u surfaces backed late, %u quad frames\n",
+              "%u quad frames\n",
               sc->waits, (unsigned long long)(sc->longest_wait / 1000000),
-              sc->late_backed, sc->quad_frames);
+              sc->quad_frames);
    for (unsigned i = 0; i < sc->count; ++i) {
       tvk_DestroyImage(d, sc->slots[i].image, a);
       /* Freeing an import releases the chip's mapping first, and waits. */
@@ -225,7 +217,7 @@ create_slot_image(VkDevice d, const VkSwapchainCreateInfoKHR *c,
 }
 
 /* Give a direct slot its IOSurface and the memory that imports it. A
- * failure leaves the slot empty, so a late backing can simply be refused. */
+ * failure leaves the slot without memory, for the caller to free. */
 static VkResult
 back_direct_slot(VkDevice d, const VkSwapchainCreateInfoKHR *c,
                  const VkAllocationCallbacks *a, struct slot *slot)
@@ -272,29 +264,20 @@ allocate_direct_slot(VkDevice d, const VkSwapchainCreateInfoKHR *c,
    return r ? r : back_direct_slot(d, c, a, slot);
 }
 
-/* The acquire path spends a surface that creation only reported. The
- * image exists; give it the surface and memory the first four got. */
-VkResult
-tvk_wsi_back_slot(VkDevice d, VkSwapchainKHR sc, unsigned i)
+static void
+free_slot(VkDevice d, struct slot *slot, const VkAllocationCallbacks *a)
 {
-   VkSwapchainCreateInfoKHR c = {
-      .imageFormat = sc->format, .imageExtent = sc->size,
-      .imageUsage = sc->usage,
-   };
-   VkResult r = back_direct_slot(d, &c, NULL, &sc->slots[i]);
-   if (!r) sc->slots[i].lazy = false;
-   return r;
+   tvk_DestroyImage(d, slot->image, a);
+   /* Freeing an import releases the chip's mapping first, and waits. */
+   tvk_FreeMemory(d, slot->memory, a);
+   tvk_surface_free(slot->surface);
+   *slot = (struct slot){0};
 }
 
 static void
 free_slots(VkDevice d, VkSwapchainKHR sc, const VkAllocationCallbacks *a)
 {
-   for (unsigned i = 0; i < sc->count; ++i) {
-      tvk_DestroyImage(d, sc->slots[i].image, a);
-      tvk_FreeMemory(d, sc->slots[i].memory, a);
-      tvk_surface_free(sc->slots[i].surface);
-      sc->slots[i] = (struct slot){0};
-   }
+   for (unsigned i = 0; i < sc->count; ++i) free_slot(d, &sc->slots[i], a);
 }
 
 VkResult
@@ -328,26 +311,24 @@ tvk_CreateSwapchainKHR(VkDevice d, const VkSwapchainCreateInfoKHR *c,
    sc->size = c->imageExtent;
    sc->immediate = c->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR;
    sc->bgra = bgra;
-   sc->format = c->imageFormat;
-   sc->usage = c->imageUsage;
    sc->count = c->minImageCount;
    if (bgra && tvk_direct_enabled()) {
-      /* Report seven images. The window server may hold every surface it
-       * has been shown, so four backed ones are not always enough: back
-       * four now, two on first need (their usage is transfer only, so no
-       * view of them can exist yet), and keep the last as an ordinary
+      /* The window server may hold every surface it has been shown, so four
+       * are not always enough. Take up to six, all with memory now: an image
+       * the app is told about must have memory, and memory taken later could
+       * not use the app's allocator (review, 2026-12-28). When the fifth or
+       * sixth does not fit, report fewer images. The last slot is an ordinary
        * image the quad path copies into. */
-      sc->count = 7;
       sc->direct = true;
-      for (unsigned i = 0; !r && i < 4; ++i)
-         r = allocate_direct_slot(d,c,a,&sc->slots[i]);
-      for (unsigned i = 4; !r && i < 6; ++i) {
-         r = create_slot_image(d,c,a,&sc->slots[i]);
-         sc->slots[i].lazy = !r;
-      }
-      if (!r) {
-         r = allocate_slot(d,c,a,&sc->slots[6]);
-         sc->slots[6].quad = !r;
+      sc->count = 7;
+      const unsigned need = MAX2(4, c->minImageCount - 1);
+      unsigned n = 0;
+      while (n < 6 && !(r = allocate_direct_slot(d,c,a,&sc->slots[n]))) ++n;
+      if (n >= need) {
+         if (n < 6) free_slot(d,&sc->slots[n],a);
+         r = allocate_slot(d,c,a,&sc->slots[n]);
+         sc->slots[n].quad = !r;
+         if (!r) sc->count = n + 1;
       }
       if (r) {
          free_slots(d,sc,a);
@@ -393,14 +374,12 @@ direct_slot(VkSwapchainKHR sc)
    return best;
 }
 
-/* A slot acquire can still spend without a surface changing hands: one
- * reported but not backed yet, or the ordinary quad slot. count if none. */
+/* The ordinary quad slot when it is free, or count. */
 static unsigned
-spare_slot(VkSwapchainKHR sc)
+quad_slot(VkSwapchainKHR sc)
 {
    for (unsigned i = 0; i < sc->count; ++i)
-      if ((sc->slots[i].lazy || sc->slots[i].quad) && !sc->slots[i].acquired)
-         return i;
+      if (sc->slots[i].quad && !sc->slots[i].acquired) return i;
    return sc->count;
 }
 
@@ -411,66 +390,42 @@ note_wait(VkSwapchainKHR sc, uint64_t start)
    if (waited > sc->longest_wait) sc->longest_wait = waited;
 }
 
-/* Choose the next direct image. The window server gives surfaces back in
- * its own time: wait a short grace for one to come back before spending a
- * surface that creation only reported, and take the quad slot when even
- * those are gone. A chain that has been stuck once does not pay the grace
- * again. Without a spare slot this is the old contract: one second is
- * already a fault, so never wait for ever. */
+/* Choose the next direct image. The window server gives surfaces back in its
+ * own time: wait a short grace for one before copying through the quad slot,
+ * and never more than half of what the caller allows. A chain that has been
+ * stuck once does not pay the grace again, and a poll never waits. With
+ * nothing free a bounded wait times out; an endless one gives up after ten
+ * seconds, so a dead window server cannot hang the program. */
 static VkResult
-direct_acquire(VkDevice d, VkSwapchainKHR sc, uint64_t timeout, unsigned *index)
+direct_acquire(VkSwapchainKHR sc, uint64_t timeout, unsigned *index)
 {
-   unsigned wanted = direct_slot(sc);
-   if (wanted != sc->count) {
-      *index = wanted;
-      return VK_SUCCESS;
-   }
-   /* A poll spends nothing: no wait, no surface, no fallback. */
-   if (!timeout) return VK_NOT_READY;
    const uint64_t start = os_time_get_nano();
-   if (!sc->stuck && spare_slot(sc) != sc->count) {
-      sc->waits++;
-      while ((wanted = direct_slot(sc)) == sc->count) {
-         if (os_time_get_nano() - start >= 100000000ull) break;
-         if (os_time_get_nano() - start >= timeout) {
-            note_wait(sc, start);
-            return VK_TIMEOUT;
-         }
-         usleep(250);
-      }
-      note_wait(sc, start);
-      if (wanted != sc->count) {
-         *index = wanted;
-         return VK_SUCCESS;
-      }
-      sc->stuck = true;
-   }
-   for (unsigned i = 0; i < sc->count; ++i) {
-      if (!sc->slots[i].lazy || sc->slots[i].acquired) continue;
-      if (tvk_wsi_back_slot(d, sc, i)) {
-         sc->slots[i].lazy = false; /* refused; do not spend a call on it again */
-         continue;
-      }
-      sc->late_backed++;
-      *index = i;
-      return VK_SUCCESS;
-   }
-   while (1) {
-      if ((wanted = direct_slot(sc)) != sc->count) {
-         *index = wanted;
-         return VK_SUCCESS;
-      }
-      for (unsigned i = 0; i < sc->count; ++i)
-         if (sc->slots[i].quad && !sc->slots[i].acquired) {
-            sc->quad_frames++;
-            *index = i;
-            return VK_SUCCESS;
-         }
+   const uint64_t grace = MIN2(timeout / 2, 100000000ull);
+   bool counted = false;
+   VkResult r = VK_SUCCESS;
+   while ((*index = direct_slot(sc)) == sc->count) {
       const uint64_t waited = os_time_get_nano() - start;
-      if (waited >= timeout) return VK_TIMEOUT;
-      if (waited > 1000000000ull) return VK_ERROR_SURFACE_LOST_KHR;
+      const unsigned quad = quad_slot(sc);
+      if (quad != sc->count && (sc->stuck || waited >= grace)) {
+         if (waited >= 100000000ull) sc->stuck = true;
+         sc->quad_frames++;
+         *index = quad;
+         break;
+      }
+      if (waited >= timeout) {
+         r = timeout ? VK_TIMEOUT : VK_NOT_READY;
+         break;
+      }
+      if (timeout == UINT64_MAX && waited >= 10000000000ull) {
+         r = VK_ERROR_SURFACE_LOST_KHR;
+         break;
+      }
+      if (!counted) sc->waits++;
+      counted = true;
       usleep(250);
    }
+   if (counted) note_wait(sc, start);
+   return r;
 }
 
 VkResult
@@ -487,7 +442,7 @@ tvk_AcquireNextImageKHR(VkDevice d, VkSwapchainKHR sc, uint64_t timeout,
       return VK_ERROR_OUT_OF_DATE_KHR;
    unsigned wanted = 0;
    if (sc->direct) {
-      VkResult ar = direct_acquire(d, sc, timeout, &wanted);
+      VkResult ar = direct_acquire(sc, timeout, &wanted);
       if (ar) return ar;
    }
    for (unsigned i = 0; i < sc->count; ++i) {
@@ -533,7 +488,8 @@ tvk_QueuePresentKHR(VkQueue q, const VkPresentInfoKHR *p)
          struct tvk_image *img = tvk_image_from_handle(slot->image);
          if (slot->surface) {
             r = tvk_layer_present_surface(sc->surface->layer,sc->size,slot->surface,sc->immediate);
-            slot->shown = ++sc->presents;
+            /* A refused frame was never on screen: it must not age the others. */
+            if (!r) slot->shown = ++sc->presents;
          } else
             r = tvk_layer_present(sc->surface->layer,sc->size,slot->map,img->level[0].pitch,sc->immediate,sc->bgra);
          slot->acquired = false;

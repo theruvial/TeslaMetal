@@ -107,7 +107,7 @@ int gpu_init_limit(struct gpu *g, const struct gpu_io *io, uint32_t level, uint3
 /* Reserve a full 512 MiB VA table only when DMA is available. */
 void gpu_enable_system(struct gpu *g, uint32_t mb,
                        struct gpu_system *(*wire)(void *,uint32_t),
-                       void (*unwire)(struct gpu_system *)) {
+                       int (*unwire)(struct gpu_system *)) {
     if (!mb || mb > 256 || g->s.level != 3 || g->s.up || g->core.system_limit ||
         !wire || !unwire) return;
     g->wire = wire;
@@ -163,7 +163,7 @@ int gpu_request(struct gpu *g, uint32_t client, const void *in, size_t n,
         if (rc) return rc;
         if (q->op == TVK_OP_SYSTEM) {
             if (g->s.lost || g->shutdown) return TVK_E_DEVICE;
-            ((struct tvk_system_reply *)out)->bytes = g->core.system_limit;
+            ((struct tvk_system_reply *)out)->bytes = g->system_lost ? 0 : g->core.system_limit;
             return TVK_OK;
         }
         if (q->op == TVK_OP_STATUS) {

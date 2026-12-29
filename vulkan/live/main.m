@@ -38,7 +38,7 @@ static VkSurfaceKHR surface;
 static VkFence fence;
 static int timing[2];
 static struct {
-    unsigned frames,samples,detail_samples,resizes,fps_limit;
+    unsigned frames,samples,detail_samples,resizes,dragged,fps_limit;
     double throttle;
     unsigned long long initial,final;
     double total,worst,record,submit,wait,copy,present,present_total,prepare,pace,commit,elapsed;
@@ -59,7 +59,7 @@ static void report(const char *error,int code,int line)
         "\"copy_ms\":%.6f,\"present_ms\":%.6f,\"copy_samples\":%u,"
         "\"present_total_ms\":%.6f,\"prepare_ms\":%.6f,\"pace_ms\":%.6f,"
         "\"commit_ms\":%.6f,\"detail_samples\":%u,\"elapsed_ms\":%.6f,\"fps\":%.4f,"
-        "\"fps_limit\":%u,\"throttle_ms\":%.6f,\"resizes\":%u,"
+        "\"fps_limit\":%u,\"throttle_ms\":%.6f,\"resizes\":%u,\"drag_frames\":%u,"
         "\"path\":\"%s\","
         "\"rss_start\":%llu,\"rss_end\":%llu,\"first_error\":",
         stats.frames,stats.frames?1000*stats.total/stats.frames:0,1000*stats.worst,
@@ -67,7 +67,7 @@ static void report(const char *error,int code,int line)
         1000*stats.present,stats.samples,1000*stats.present_total,1000*stats.prepare,
         1000*stats.pace,1000*stats.commit,stats.detail_samples,1000*stats.elapsed,
         stats.elapsed ? stats.frames/stats.elapsed : 0,
-        stats.fps_limit,1000*stats.throttle,stats.resizes,present_name,
+        stats.fps_limit,1000*stats.throttle,stats.resizes,stats.dragged,present_name,
         stats.initial,stats.final?stats.final:resident());
     if (error) printf("{\"operation\":\"%s\",\"code\":%d,\"line\":%d}",error,code,line);
     else printf("null");

@@ -16,6 +16,8 @@ with tempfile.TemporaryDirectory(dir=here) as folder:
                                   image[image.index("static uint32_t\nimage_type_bits"):image.index("static void\ntvk_image_memory_requirements")])
     (path/"slots.inc").write_text(source[source.index("struct VkSurfaceKHR_T"):source.index("static VkResult")])
     (path/"present.inc").write_text(source[source.index("VkResult\ntvk_GetPhysicalDeviceSurfaceCapabilitiesKHR"):source.index("void\ntvk_DestroySwapchainKHR")] + source[source.index("VkResult\ntvk_GetSwapchainImagesKHR"):])
+    (path/"alloc.inc").write_text(source[source.index("void\ntvk_DestroySwapchainKHR"):source.index("/* Prefer coherent cached RAM")] +
+                                 source[source.index("static VkResult\nallocate_slot"):source.index("VkResult\ntvk_GetSwapchainImagesKHR")])
     subprocess.run([tools/"clang.exe", "-std=c11", "-I", path, "-I", here,
                     "-I", here.parent/"mesa/include", here/"checks/wsi.c", "-o", "check.exe"],
                    cwd=folder, check=True, env=dict(os.environ,TMP=folder,TEMP=folder))

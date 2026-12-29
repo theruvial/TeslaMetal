@@ -152,6 +152,20 @@ int main(int argc,char **argv)
         resize();
         stats.initial=resident();
         double epoch=CACurrentMediaTime(), due=epoch, sample=10;
+        /* AppKit runs its own loop while a window edge is dragged, and the loop
+         * below stands still. Draw from a timer meanwhile: a drag is the hardest
+         * test of swapchain replacement (paused drags hid it, 2026-12-28). */
+        NSTimer *drag=[NSTimer timerWithTimeInterval:1.0/60 repeats:YES block:^(NSTimer *timer) {
+            (void)timer;
+            /* A new size makes frame() drop the swapchain without showing
+             * anything. Rebuild and draw in the same tick, or the window is
+             * blank every other tick. */
+            unsigned prior=stats.frames;
+            for (int i=0;i<2 && stats.frames==prior && window.isVisible;i++)
+                if (t.swap || resize()) frame(epoch);
+            stats.dragged+=stats.frames-prior;
+        }];
+        [[NSRunLoop currentRunLoop] addTimer:drag forMode:NSEventTrackingRunLoopMode];
         while (window.isVisible) {
             @autoreleasepool {
                 double now=CACurrentMediaTime();
@@ -202,6 +216,7 @@ int main(int argc,char **argv)
                 due=next_frame(due,now,opt.fps);
             }
         }
+        [drag invalidate];
         stats.elapsed=CACurrentMediaTime()-epoch;
         REQUIRE(!opt.resize || stats.resizes==N_RESIZES,"resize test incomplete");
         REQUIRE(!opt.capture,"no frame captured");

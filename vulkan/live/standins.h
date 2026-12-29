@@ -9,6 +9,16 @@ typedef struct { double width,height; } NSSize;
 - (void)setContentSize:(NSSize)size;
 @end
 enum { NSWindowStyleMaskResizable=8 };
+extern NSString *NSEventTrackingRunLoopMode;
+@interface NSTimer : NSObject
++ (instancetype)timerWithTimeInterval:(double)interval repeats:(BOOL)repeats
+    block:(void (^)(NSTimer *timer))block;
+- (void)invalidate;
+@end
+@interface NSRunLoop : NSObject
++ (instancetype)currentRunLoop;
+- (void)addTimer:(NSTimer *)timer forMode:(NSString *)mode;
+@end
 typedef struct { unsigned long long resident_size; } mach_task_basic_info_data_t;
 typedef unsigned mach_msg_type_number_t;
 typedef int *task_info_t;

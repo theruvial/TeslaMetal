@@ -3,6 +3,7 @@
 #include <vulkan/vulkan.h>
 #include <assert.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "tvk_pixels.h"
@@ -11,6 +12,9 @@
 #include "../../backend/tvk_platform.h"
 #ifndef MIN2
 #define MIN2(a,b) ((a)<(b)?(a):(b))
+#endif
+#ifndef MAX2
+#define MAX2(a,b) ((a)>(b)?(a):(b))
 #endif
 static void set_env(const char *name, const char *value)
 {
@@ -62,9 +66,9 @@ static void check_heaps(uint64_t bytes)
     } else assert(i == 2 && p.types[i].heapIndex == 0);
 }
 
-struct vk_device { bool lost; };
+struct vk_device { bool lost; VkAllocationCallbacks alloc; };
 struct vk_queue { struct { struct vk_device *device; } base; };
-struct tvk_device { struct vk_device vk; };
+struct tvk_device { struct vk_device vk; int fd; };
 struct tvk_image { struct { size_t pitch; } level[1]; };
 struct vk_sync { unsigned value; };
 #define tvk_device_from_handle(x) ((struct tvk_device *)(x))
@@ -90,9 +94,11 @@ static uint64_t os_time_get_nano(void) { return ticks; }
 static void usleep(unsigned us) { ticks += us * 1000ull; }
 static bool held[6];
 static bool *shown_surface;
+static bool present_fails;
 static int tvk_surface_in_use(void *surface) { return *(bool *)surface; }
 static VkResult tvk_layer_present_surface(void *layer,VkExtent2D size,void *surface,int immediate)
 {
+    if (present_fails) return VK_ERROR_SURFACE_LOST_KHR;
     shown_surface=surface;
     return VK_SUCCESS;
 }
@@ -107,22 +113,117 @@ static VkResult tvk_layer_present(void *layer,VkExtent2D size,void *map,size_t p
     ++commits;
     return VK_SUCCESS;
 }
-/* Lazy backing, as the driver promises it: the slot gains a surface and
- * stops being lazy, in the order acquire asks. Slot 4 can be refused. */
-static unsigned back_attempts[7], back_order[7], back_count;
-static bool back_refuse_4;
-VkResult tvk_wsi_back_slot(VkDevice d, VkSwapchainKHR sc, unsigned i)
+#include "present.inc"
+
+/* Creation and destruction against objects that remember which allocator made
+ * them. Vulkan requires the same one to free them (review, 2026-12-28). */
+struct object { struct tvk_image image; const VkAllocationCallbacks *a; };
+
+struct tvk_device_memory { struct tvk_bo bo; const VkAllocationCallbacks *a; };
+#define tvk_device_memory_from_handle(x) ((struct tvk_device_memory *)(x))
+#define tvk_physical_device_to_handle(x) ((VkPhysicalDevice)(x))
+static struct tvk_physical_device machine;
+static unsigned live_images, live_memory, live_surfaces, live_chains, surfaces_allowed;
+static const VkAllocationCallbacks *chain_owner;
+static struct tvk_physical_device *tvk_device_physical(struct tvk_device *d) { (void)d; return &machine; }
+static void *vk_zalloc(const VkAllocationCallbacks *a,size_t n,size_t align,int scope)
+{ (void)align; (void)scope; chain_owner=a; live_chains++; return calloc(1,n); }
+static void vk_free(const VkAllocationCallbacks *a,void *p)
+{ assert(a==chain_owner); live_chains--; free(p); }
+static VkResult tvk_CreateImage(VkDevice d,const VkImageCreateInfo *c,const VkAllocationCallbacks *a,VkImage *out)
 {
     (void)d;
-    assert(i<7 && sc->slots[i].lazy && !sc->slots[i].surface);
-    back_attempts[i]++;
-    if (back_refuse_4 && i==4) return VK_ERROR_FEATURE_NOT_PRESENT;
-    sc->slots[i].surface=&held[i];
-    sc->slots[i].lazy=false;
-    back_order[back_count++]=i;
+    struct object *o=calloc(1,sizeof(*o));
+    o->image.level[0].pitch=c->extent.width*4; o->a=a; live_images++;
+    *out=(VkImage)o;
     return VK_SUCCESS;
 }
-#include "present.inc"
+static void tvk_DestroyImage(VkDevice d,VkImage image,const VkAllocationCallbacks *a)
+{
+    (void)d;
+    if (!image) return;
+    assert(((struct object *)image)->a==a); live_images--; free((void *)image);
+}
+static void tvk_GetImageMemoryRequirements2(VkDevice d,const VkImageMemoryRequirementsInfo2 *i,VkMemoryRequirements2 *r)
+{ (void)d; (void)i; r->memoryRequirements=(VkMemoryRequirements){4096,4096,8}; }
+static VkResult tvk_AllocateMemory(VkDevice d,const VkMemoryAllocateInfo *i,const VkAllocationCallbacks *a,VkDeviceMemory *out)
+{
+    (void)d; (void)i;
+    struct tvk_device_memory *m=calloc(1,sizeof(*m));
+    m->a=a; live_memory++; *out=(VkDeviceMemory)m;
+    return VK_SUCCESS;
+}
+static void tvk_FreeMemory(VkDevice d,VkDeviceMemory memory,const VkAllocationCallbacks *a)
+{
+    (void)d;
+    if (!memory) return;
+    assert(((struct tvk_device_memory *)memory)->a==a); live_memory--; free((void *)memory);
+}
+static VkResult tvk_BindImageMemory2(VkDevice d,uint32_t n,const VkBindImageMemoryInfo *i) { (void)d; (void)n; (void)i; return VK_SUCCESS; }
+int tvk_bo_map_read(tvk_dev_t fd,struct tvk_bo *bo) { (void)fd; bo->map=&machine; return 0; }
+static void *tvk_surface_new(VkExtent2D size,size_t pitch,size_t bytes,void **base)
+{
+    (void)size; (void)pitch; (void)bytes;
+    if (live_surfaces>=surfaces_allowed) return NULL;
+    live_surfaces++;
+    bool *surface=calloc(1,sizeof(*surface));
+    *base=surface;
+    return surface;
+}
+static void tvk_surface_free(void *surface) { if (surface) { live_surfaces--; free(surface); } }
+#include "alloc.inc"
+
+static void check_creation(void)
+{
+    VkAllocationCallbacks own={0};
+    struct tvk_device dev={0};
+    struct vk_queue q={{&dev.vk}};
+    struct VkSurfaceKHR_T s={&machine};
+    machine.type_count=4;
+    machine.types[3].propertyFlags=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT|
+                                   VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    machine.mem[3].domain=TVK_DOMAIN_SYSTEM;
+    set_env("TVK_PRESENT","direct");
+    set_env("TVK_DIRECT_PROBED","1");
+    VkSwapchainCreateInfoKHR c={.surface=&s,.minImageCount=2,.imageFormat=VK_FORMAT_B8G8R8A8_UNORM,
+        .imageColorSpace=VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,.imageExtent=window,.imageArrayLayers=1,
+        .imageUsage=VK_IMAGE_USAGE_TRANSFER_DST_BIT,.preTransform=VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+        .compositeAlpha=VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,.presentMode=VK_PRESENT_MODE_IMMEDIATE_KHR};
+    /* How many surfaces fit, the images the application asks for, and what it gets. */
+    static const struct { unsigned fit, wanted, images; bool direct; } cases[]={
+        {9,2,7,true},{6,7,7,true},{5,2,6,true},{4,2,5,true},{5,7,7,false},{3,2,2,false},{0,3,3,false}};
+    for (unsigned t=0;t<sizeof(cases)/sizeof(*cases);t++)
+        for (unsigned custom=0;custom<2;custom++) {
+            const VkAllocationCallbacks *a=custom ? &own : NULL;
+            VkSwapchainKHR sc;
+            surfaces_allowed=cases[t].fit;
+            c.minImageCount=cases[t].wanted;
+            assert(!tvk_CreateSwapchainKHR((VkDevice)&dev,&c,a,&sc));
+            assert(sc->count==cases[t].images && sc->direct==cases[t].direct);
+            for (unsigned i=0;i<sc->count;i++)
+                assert(sc->slots[i].image && sc->slots[i].memory); /* no image without memory */
+            assert(live_images==sc->count && live_memory==sc->count);
+            assert(live_surfaces==(sc->direct ? sc->count-1 : 0));
+            /* Hold every surface so that acquire has to use all it has. */
+            VkPresentInfoKHR p={.swapchainCount=1,.pSwapchains=&sc};
+            uint32_t index;
+            p.pImageIndices=&index;
+            for (unsigned i=0;sc->direct && i+1<sc->count;i++) {
+                assert(!tvk_AcquireNextImageKHR((VkDevice)&dev,sc,UINT64_MAX,0,0,&index));
+                bool *surface=sc->slots[index].surface;
+                assert(surface && !tvk_QueuePresentKHR((VkQueue)&q,&p));
+                *surface=true;
+            }
+            if (sc->direct) {
+                assert(!tvk_AcquireNextImageKHR((VkDevice)&dev,sc,UINT64_MAX,0,0,&index));
+                assert(sc->slots[index].quad);
+            }
+            tvk_DestroySwapchainKHR((VkDevice)&dev,sc,a);
+            assert(!live_images && !live_memory && !live_surfaces && !live_chains && !s.active);
+        }
+    set_env("TVK_PRESENT",NULL);
+    set_env("TVK_DIRECT_PROBED",NULL);
+}
 
 int main(void)
 {
@@ -210,6 +311,7 @@ int main(void)
         for (unsigned i=0;i<4;i++) held[i]=true;
         assert(tvk_AcquireNextImageKHR((VkDevice)&dev,d,0,wait,0,&index)==VK_NOT_READY);
         assert(tvk_AcquireNextImageKHR((VkDevice)&dev,d,1000000,wait,0,&index)==VK_TIMEOUT);
+        assert(tvk_AcquireNextImageKHR((VkDevice)&dev,d,2000000000ull,wait,0,&index)==VK_TIMEOUT);
         assert(tvk_AcquireNextImageKHR((VkDevice)&dev,d,UINT64_MAX,wait,0,&index)==VK_ERROR_SURFACE_LOST_KHR);
         /* One released: that one and no other. */
         unsigned free_one=0;
@@ -220,15 +322,14 @@ int main(void)
         for (unsigned i=0;i<4;i++) held[i]=false;
         s.active=sc;
     }
-    /* Direct with spare slots: seven reported, four backed, two lazy, one
-     * ordinary. The copy counter belongs to the loop above; restore it. */
+    /* Six surfaces and the ordinary slot. The copy counter belongs to the
+     * loop above; restore it. */
     {
         unsigned saved_commits=commits;
         struct VkSwapchainKHR_T deep={&s,{2,2},7,.direct=true,.immediate=true};
         VkSwapchainKHR dp=&deep;
         s.active=dp;
-        for (unsigned i=0;i<4;i++) { deep.slots[i].surface=&held[i]; deep.slots[i].image=(VkImage)&img; }
-        for (unsigned i=4;i<6;i++) { deep.slots[i].lazy=true; deep.slots[i].image=(VkImage)&img; }
+        for (unsigned i=0;i<6;i++) { deep.slots[i].surface=&held[i]; deep.slots[i].image=(VkImage)&img; }
         deep.slots[6].quad=true; deep.slots[6].image=(VkImage)&img; deep.slots[6].map=src;
         VkImage all[8];
         n=8;
@@ -239,74 +340,59 @@ int main(void)
         n=0;
         assert(!tvk_GetSwapchainImagesKHR((VkDevice)&dev,dp,&n,NULL) && n==7);
         VkPresentInfoKHR pone={.swapchainCount=1,.pSwapchains=&dp,.pImageIndices=&index};
-        /* Show each backed surface once, then the server holds all four. */
-        for (unsigned i=0;i<4;i++) {
+        for (unsigned i=0;i<6;i++) {
             assert(!tvk_AcquireNextImageKHR((VkDevice)&dev,dp,0,wait,0,&index) && index==i);
             assert(!tvk_QueuePresentKHR((VkQueue)&q,&pone) && shown_surface==&held[i]);
         }
+        /* A frame that failed was never shown: the last two stay off limits. */
+        uint64_t presents=deep.presents;
+        for (unsigned i=0;i<3;i++) {
+            assert(!tvk_AcquireNextImageKHR((VkDevice)&dev,dp,0,wait,0,&index) && index<4);
+            present_fails=true;
+            assert(tvk_QueuePresentKHR((VkQueue)&q,&pone)==VK_ERROR_SURFACE_LOST_KHR);
+            present_fails=false;
+        }
+        assert(deep.presents==presents);
         for (unsigned i=0;i<4;i++) held[i]=true;
-        /* A poll spends nothing: no wait, no surface, no fallback. */
-        assert(tvk_AcquireNextImageKHR((VkDevice)&dev,dp,0,wait,0,&index)==VK_NOT_READY);
-        assert(!back_count && !deep.waits && !deep.quad_frames);
-        /* A real wait: the grace runs out at 100 ms, then slot 4 is backed. */
+        /* A poll never waits, but the free ordinary slot is an answer. */
         uint64_t before=ticks;
-        assert(!tvk_AcquireNextImageKHR((VkDevice)&dev,dp,UINT64_MAX,wait,0,&index));
-        assert(index==4 && back_count==1 && back_order[0]==4 && back_attempts[4]==1);
-        assert(deep.waits==1 && deep.late_backed==1 && deep.longest_wait>=100000000ull);
-        assert(ticks-before>=100000000ull);
-        assert(!tvk_QueuePresentKHR((VkQueue)&q,&pone) && shown_surface==&held[4]);
-        held[4]=true;
-        /* Stuck now: no second grace is paid. Slot 5 is backed at once. */
+        assert(!tvk_AcquireNextImageKHR((VkDevice)&dev,dp,0,wait,0,&index) && index==6);
+        assert(ticks==before && !deep.waits && deep.quad_frames==1 && !deep.stuck);
+        /* With that one taken there is nothing left. */
+        assert(tvk_AcquireNextImageKHR((VkDevice)&dev,dp,0,wait,0,&index)==VK_NOT_READY);
+        index=6;
+        deep.bgra=commits%2;
+        assert(!tvk_QueuePresentKHR((VkQueue)&q,&pone));
+        /* A wait shorter than the grace still gets the copy, inside its budget,
+         * and does not mark the chain as stuck. */
         before=ticks;
-        assert(!tvk_AcquireNextImageKHR((VkDevice)&dev,dp,UINT64_MAX,wait,0,&index));
-        assert(index==5 && back_count==2 && back_order[1]==5);
-        assert(deep.waits==1 && ticks-before<1000000ull);
-        assert(!tvk_QueuePresentKHR((VkQueue)&q,&pone) && shown_surface==&held[5]);
-        held[5]=true;
-        /* Nothing left to spend: the quad slot, whose present copies. */
-        assert(!tvk_AcquireNextImageKHR((VkDevice)&dev,dp,UINT64_MAX,wait,0,&index));
-        assert(index==6 && deep.quad_frames==1);
+        assert(!tvk_AcquireNextImageKHR((VkDevice)&dev,dp,1000000,wait,0,&index) && index==6);
+        assert(ticks-before>=500000 && ticks-before<=1000000 && deep.waits==1 && !deep.stuck);
+        deep.bgra=commits%2;
+        assert(!tvk_QueuePresentKHR((VkQueue)&q,&pone));
+        /* A real wait: the grace runs out at 100 ms, then the copy serves. */
+        before=ticks;
+        assert(!tvk_AcquireNextImageKHR((VkDevice)&dev,dp,UINT64_MAX,wait,0,&index) && index==6);
+        assert(ticks-before>=100000000ull && ticks-before<110000000ull && deep.stuck);
+        deep.bgra=commits%2;
+        assert(!tvk_QueuePresentKHR((VkQueue)&q,&pone));
+        /* Stuck now: no second grace is paid. */
+        before=ticks;
+        assert(!tvk_AcquireNextImageKHR((VkDevice)&dev,dp,UINT64_MAX,wait,0,&index) && index==6);
+        assert(ticks==before && deep.waits==2 && deep.quad_frames==4);
+        deep.bgra=commits%2;
         assert(!tvk_QueuePresentKHR((VkQueue)&q,&pone));
         /* A surface comes back: direct service resumes, no counters move. */
         held[1]=false;
         assert(!tvk_AcquireNextImageKHR((VkDevice)&dev,dp,0,wait,0,&index) && index==1);
-        assert(deep.waits==1 && deep.quad_frames==1 && back_count==2);
+        assert(deep.waits==2 && deep.quad_frames==4);
         assert(!tvk_QueuePresentKHR((VkQueue)&q,&pone) && shown_surface==&held[1]);
         for (unsigned i=0;i<6;i++) held[i]=false;
         s.active=sc;
         commits=saved_commits;
     }
-    /* A backing the driver refuses is not retried; the next lazy slot serves. */
-    {
-        unsigned saved_commits=commits;
-        struct VkSwapchainKHR_T deep2={&s,{2,2},7,.direct=true,.immediate=true};
-        VkSwapchainKHR d2=&deep2;
-        s.active=d2;
-        for (unsigned i=0;i<4;i++) { deep2.slots[i].surface=&held[i]; deep2.slots[i].image=(VkImage)&img; }
-        for (unsigned i=4;i<6;i++) { deep2.slots[i].lazy=true; deep2.slots[i].image=(VkImage)&img; }
-        deep2.slots[6].quad=true; deep2.slots[6].image=(VkImage)&img; deep2.slots[6].map=src;
-        VkPresentInfoKHR ptwo={.swapchainCount=1,.pSwapchains=&d2,.pImageIndices=&index};
-        for (unsigned i=0;i<4;i++) {
-            assert(!tvk_AcquireNextImageKHR((VkDevice)&dev,d2,0,wait,0,&index) && index==i);
-            assert(!tvk_QueuePresentKHR((VkQueue)&q,&ptwo) && shown_surface==&held[i]);
-        }
-        for (unsigned i=0;i<4;i++) held[i]=true;
-        back_refuse_4=true;
-        unsigned attempts4=back_attempts[4], backed_before=back_count;
-        assert(!tvk_AcquireNextImageKHR((VkDevice)&dev,d2,UINT64_MAX,wait,0,&index));
-        assert(index==5 && back_attempts[4]==attempts4+1 && back_count==backed_before+1);
-        assert(deep2.waits==1 && deep2.late_backed==1);
-        assert(!tvk_QueuePresentKHR((VkQueue)&q,&ptwo) && shown_surface==&held[5]);
-        held[5]=true;
-        /* Slot 4 is spent: the quad slot serves and 4 is not retried. */
-        assert(!tvk_AcquireNextImageKHR((VkDevice)&dev,d2,UINT64_MAX,wait,0,&index));
-        assert(index==6 && back_attempts[4]==attempts4+1 && deep2.quad_frames==1);
-        assert(!tvk_QueuePresentKHR((VkQueue)&q,&ptwo));
-        back_refuse_4=false;
-        for (unsigned i=0;i<6;i++) held[i]=false;
-        s.active=sc;
-        commits=saved_commits;
-    }
+
+    check_creation();
     window.width++;
     assert(tvk_QueuePresentKHR((VkQueue)&q,&p)==VK_ERROR_OUT_OF_DATE_KHR);
     assert(tvk_AcquireNextImageKHR((VkDevice)&dev,sc,0,wait,0,&index)==VK_ERROR_OUT_OF_DATE_KHR);

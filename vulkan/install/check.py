@@ -1,6 +1,7 @@
 """Exercise disposable copies of the installation scripts. Never use real bundles or macOS tools."""
 from pathlib import Path
 import os
+import re
 import subprocess
 import tempfile
 
@@ -63,12 +64,18 @@ kmutil() {
         *) return 1 ;;
     esac
 }
-sync() { [[ ! -f fail_sync ]]; }
+sync() {
+    if [[ -f interrupt ]]; then command rm interrupt; kill -TERM $$; fi
+    [[ ! -f fail_sync ]]
+}
 """
 swap = swap.replace('export PATH=', swap_stubs+'\nexport PATH=')
 assert swap_stubs in swap
+# A signal right after the first command of the undo must not stop it.
+head, first, rest = re.split(r"(restore\(\) \{\n[^\n]*\n)", swap)
+swap = head + first + "    if [[ -f interrupt_undo ]]; then kill -TERM $$; fi\n" + rest
 
-def simulate(action="upgrade", loaded="1.2.0", installed="1.2.0", candidate="1.3.3",
+def simulate(action="upgrade", loaded="1.3.3", installed="1.3.3", candidate="1.3.5",
              bundle="org.thea.TVKGPU", fault=None, apply=True, success=False):
     with tempfile.TemporaryDirectory(dir=here) as d:
         base = Path(d)
@@ -80,12 +87,16 @@ def simulate(action="upgrade", loaded="1.2.0", installed="1.2.0", candidate="1.3
             kc.parent.mkdir(parents=True)
             kc.write_bytes(b"old")
             (base/"csr").write_text("unexpected" if fault=="sip" else "%03%0a%00%00")
-            row = "org.thea.TVKGPU 1.3.3"
-            if fault=="inspect":
+            row = "org.thea.TVKGPU 1.3.5"
+            if fault=="undo":
+                (base/"interrupt_undo").touch()
+            if fault in ("inspect","undo"):
                 row += "0"
             if fault=="duplicate":
                 row += "\n" + row
             (base/"listing").write_bytes((row+"\n").encode())
+            if fault=="interrupt":
+                (base/"interrupt").touch()
             if fault=="sync":
                 (base/"fail_sync").touch()
         dst = base/"library/Extensions/TVKGPU.kext"
@@ -123,7 +134,10 @@ def simulate(action="upgrade", loaded="1.2.0", installed="1.2.0", candidate="1.3
                 assert calls[0].split("-b ")[1:]==["org.thea.TVKGPU"]
             else:
                 assert version(dst)==installed and kc.read_bytes()==b"old"
-                if fault in ("inspect","duplicate","sync"):
+                assert not list(kc.parent.glob("*.restore"))
+                if fault in ("inspect","duplicate","sync","interrupt","undo"):
+                    assert b"are back in place" in result.stderr
+                    assert (b"did not confirm" in result.stderr)==(fault=="sync")
                     assert len(calls)==2
                 else:
                     assert not calls
@@ -153,13 +167,13 @@ simulate(loaded=None,success=True)
 simulate(action="remove",loaded=None,success=True)
 simulate(action="remove")
 simulate(action="install",loaded=None,installed=None,success=True)
-simulate(action="install",loaded=None,installed=None,candidate="1.2.0")
+simulate(action="install",loaded=None,installed=None,candidate="1.3.3")
 simulate(action="install",loaded=None,installed=None,candidate="1.3.1")
 simulate(action="install",loaded=None)
 simulate(installed=None)
-simulate(installed="1.3.3")
-simulate(candidate="1.2.0")
-simulate(loaded="1.3.3")
+simulate(installed="1.3.5")
+simulate(candidate="1.3.3")
+simulate(loaded="1.3.5")
 simulate(loaded="1.0.0",installed="1.0.0")
 simulate(loaded="1.0.0")
 simulate(bundle="org.example.TVKGPU")
@@ -170,7 +184,7 @@ simulate("swap",apply=False,success=True)
 simulate("swap",success=True)
 simulate("swap",installed="1.3.1",success=True)
 simulate("swap",candidate="1.3.1")
-simulate("swap",installed="1.3.3")
-for problem in ["sip","signature","rename","inspect","duplicate","sync"]:
+simulate("swap",installed="1.3.5")
+for problem in ["sip","signature","rename","inspect","duplicate","sync","interrupt","undo"]:
     simulate("swap",fault=problem)
 print("Passed swap preview, version and SIP checks, collection inspection and rollback")

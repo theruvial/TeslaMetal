@@ -461,6 +461,10 @@ static int importTrial(TVKGPU *s, int scenario) {
         beforeComplete=nullptr;
         tvk_buffer_reply more={};
         CHECK(import(more,userBase,4096)==TVK_E_NOMEM && pinned==1 && dmaLive==1);
+        // Programs that ask now hear that there is none, not a size they can't get.
+        tvk_hdr ask=HEAD(SYSTEM,tvk_hdr);
+        tvk_system_reply none={};
+        CHECK(!request(&ask,&none,sizeof(none)) && !none.bytes);
         return 0;
     }
     if(scenario==24) {
