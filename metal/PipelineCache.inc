@@ -34,7 +34,18 @@ static void hashFunction(CC_SHA256_CTX *ctx,TVFunction *fn){
         CC_SHA256_Update(ctx,c.bytes,c.size);
     }
 }
-static int pipelineKey(Digest *key,TVFunction *v,TVFunction *f,const TVKRender *r,
+static void hashLinked(CC_SHA256_CTX *ctx,unsigned char stage,NSArray *linked){
+    // Nothing is added without linked functions, so those keys stay as they were.
+    for(TVFunction *fn in linked){
+        CC_SHA256_Update(ctx,&stage,1);
+        hashFunction(ctx,fn);
+        const char *name=fn->alias.UTF8String?:"";
+        CC_SHA256_Update(ctx,name,(CC_LONG)strlen(name)+1);
+        unsigned char specialized=fn->specialized;
+        CC_SHA256_Update(ctx,&specialized,1);
+    }
+}
+static int pipelineKey(Digest *key,TVFunction *v,TVFunction *f,NSArray *vertexLinked,NSArray *fragmentLinked,const TVKRender *r,
                        VkFormat zs,const uint32_t *formats,const VkPipelineColorBlendAttachmentState *blends){
     static int dir=-1;
     static unsigned char builds[48];
@@ -48,6 +59,7 @@ static int pipelineKey(Digest *key,TVFunction *v,TVFunction *f,const TVKRender *
     CC_SHA256_Init(&ctx);
     CC_SHA256_Update(&ctx,builds,sizeof builds);
     hashFunction(&ctx,v);hashFunction(&ctx,f);
+    hashLinked(&ctx,'v',vertexLinked);hashLinked(&ctx,'f',fragmentLinked);
     CC_SHA256_Update(&ctx,&zs,sizeof zs);
     CC_SHA256_Update(&ctx,r,sizeof *r);
     CC_SHA256_Update(&ctx,formats,8*sizeof *formats);

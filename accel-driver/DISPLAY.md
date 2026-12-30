@@ -14,7 +14,15 @@ Two steps, so that nothing connects while booting:
 | 1 | The family looks for framebuffers and creates pipes. Every transaction is left to Apple's base class. |
 | 2 | Also publishes `IOAccelDisplayPipeCapabilities` and copies each finished frame onto the screen with the CPU. |
 
-No screen mode, clock or display register is touched. The boot framebuffer is never released. The copy needs a 1280 by 800 screen.
+No screen mode or clock is touched. Without `tvkflip=1` no display register is written either. The boot framebuffer is never released. The copy needs a 1280 by 800 screen.
+
+## Pictures the chip puts together (`tvkflip=1`)
+
+WindowServer hands over a finished picture as a screen transaction. TVKGPU checks that nothing has drawn over it, and the chip copies it into one of four places in graphics memory. The add-on lays the pointer over it there. A kernel thread waits for the pause between two refreshes, then gives the display engine the new address.
+
+- Four places are needed. The panel can still read the one it left for a moment after a switch, so that one rests for 18 ms. With three, the picture tore at about 56 pictures a second.
+- `tvkacceldesktop noshow` stops the switching until a restart and leaves the last picture on the firmware's own place.
+- With `tvklate=1`, a picture that only the screen needs is not written to normal memory. A program that reads such a surface behind our back would see old contents.
 
 ## How a frame reaches the screen
 

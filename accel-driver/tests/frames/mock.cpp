@@ -1,4 +1,6 @@
 #include "Pick.h"
+#include "Pointer.h"
+#include "TVKPresent.h"
 #include "Strokes.h"
 #include "Beam.h"
 // Minimal XNU substitutes. The production frame functions and lock bodies are
@@ -15,13 +17,14 @@ using IOReturn = int;
 using eLockType = unsigned;
 using IOLock = int;
 enum { kIOReturnSuccess, kIOReturnBadArgument,kIOReturnNotReady, kIOReturnNoMemory, kIOReturnUnsupported, kIOReturnVMError,
-       kIOReturnIOError, kIOReturnBusy, kIOFBSystemAperture, kIOMapWriteCombineCache };
+       kIOReturnIOError, kIOReturnBusy, kIOFBSystemAperture, kIOMapWriteCombineCache, kMicrosecondScale };
 enum { row = 5120, height = 800, pitch = 5136, size = pitch * height };
 #include "Frame.h"
 #include "Rows.h"
 #include "Spare.h"
+#include "Fallback.h"
 
-static uint8_t screen[size], a[size], b[size], pool[12*size];
+static uint8_t screen[8192*height], a[size], b[size], pool[12*size];
 static unsigned used, written, callbacks, reads;
 static int failIn, failOut, badRead, failAlloc, taskA, taskB, lock, errors;
 static int family;
@@ -40,9 +43,37 @@ static int tvkPipeLevel = 2;
 static bool tvkLive() {return live;}
 void IOLog(const char*,...) {}
 #define SCREENLOG IOLog
+#define STARTLOG(most, ...) ((void)0) // the start log has its own tests
+static void tvkStartReady() {}
 #define SAYSOME IOLog
 #define TAKE_RESULT(r) int r = family
 #define PASS_RESULT(r) (void)r
+using size_t = decltype(sizeof 0);
+using IOSimpleLock = int;
+static int simple, locks[3], allocated;
+IOSimpleLock *IOSimpleLockAlloc() {return &simple;}
+int IOSimpleLockLockDisableInterrupt(IOSimpleLock *p){if ((*p)++) ++errors; return 0;}
+void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *p,int){if (--*p) ++errors;}
+struct OSSymbol {static const OSSymbol *withCString(const char*){static OSSymbol s;return &s;} void release() const {}};
+struct OSDictionary {void release(){}};
+struct IOService;
+struct OSIterator {IOService *getNextObject(){return nullptr;} void release(){}};
+#define OSDynamicCast(T,x) static_cast<T*>(x)
+struct IOService {
+    unsigned removed;
+    void removeProperty(const char*){++removed;}
+    void setProperty(const char*,const void*,unsigned){}
+    void retain(){}
+    static OSDictionary *serviceMatching(const char*){return nullptr;}
+    static OSIterator *getMatchingServices(OSDictionary*){return nullptr;}
+    IOService *getProvider(){return nullptr;}
+    int callPlatformFunction(const OSSymbol*,bool,void*,void*,void*,void*);
+} service;
+enum { kSecondScale = 1000000000 };
+static unsigned alarms;
+void clock_interval_to_deadline(uint32_t,uint32_t,uint64_t *p){*p=0;}
+bool thread_call_enter_delayed(thread_call_t,uint64_t){++alarms;return false;}
+void tvkScanServer(int);
 struct TVKBurst {};
 bool tvkBurst(TVKBurst *,unsigned) {return false;}
 static void checkUnlocked(){if(lock) ++errors;}
@@ -51,9 +82,9 @@ void absolutetime_to_nanoseconds(uint64_t n,uint64_t *p){*p=n;}
 task_t current_task(){return task;}
 void task_reference(task_t t){++*t;}
 void task_deallocate(task_t t){--*t;}
-IOLock *IOLockAlloc(){return &lock;}
-void IOLockLock(IOLock *){if(lock++) ++errors;}
-void IOLockUnlock(IOLock *){if(--lock) ++errors;}
+IOLock *IOLockAlloc(){return allocated < 2 ? &locks[allocated++] : &lock;}
+void IOLockLock(IOLock *p){if((*p)++) ++errors;}
+void IOLockUnlock(IOLock *p){if(--*p) ++errors;}
 thread_call_t thread_call_allocate(void(*)(void*,void*),void*) {return a;}
 void thread_call_enter(thread_call_t){++callbacks;}
 void *IOMalloc(unsigned n){
@@ -107,7 +138,7 @@ struct IOPixelInformation {unsigned activeWidth=1280,activeHeight=height,bytesPe
 bool screenInfo(IOPixelInformation *p){checkUnlocked();*p={};return true;}
 IOReturn tvkPanelTrial(uint64_t);
 struct IOMemoryDescriptor {
-    uint64_t getLength(){return size;}
+    uint64_t getLength(){return sizeof screen;}
     uint8_t *getVirtualAddress(){return screen;}
     int prepare(){checkUnlocked();return badRead==4;}
     int complete(){return badRead==3;}
@@ -125,7 +156,7 @@ struct IOMemoryDescriptor {
         return n;
     }
 } frame,*picture=&frame;
-struct IODeviceMemory{
+struct IODeviceMemory : IOService {
     IODeviceMemory *getApertureRange(int){return this;}
     IOMemoryDescriptor *map(int){return &frame;}
     void release(){}
@@ -133,16 +164,62 @@ struct IODeviceMemory{
 struct IOSurface {
     unsigned getWidth(){return 1280;}
     unsigned getHeight(){return height;}
-    unsigned getBytesPerRow(){return badRead==5 ? pitch : row;}
+    unsigned getBytesPerRow(){return pitch;}
     unsigned getPixelFormat(){return TVK_BGRA;}
     unsigned getSurfaceID(){return 3;}
     IOMemoryDescriptor *getMemoryDescriptor(){return &frame;}
 } surface;
 
+class TVKDisplayPipe;
 class IOAccelResource2;
 static bool offer;
 static unsigned lookups;
 struct OSObject {void release(){}};
+static OSObject screenResource;
+bool tvkIsScanout(OSObject *o){return o==&screenResource;}
+
+static unsigned action, pending, callsShow, callsClose;
+// The display engine: three places and the firmware's picture, and which of them the panel reads.
+#define TVK_FRAME_TEST
+#include "Places.h"
+static uint32_t stored[5][TVK_PRESENT_BYTES/4], onPanel=0x10000;
+static bool stuck;
+void IODelay(unsigned){++regs[0x616340/4];}
+struct IOPCIDevice : IOService {};
+struct IOMemoryMap {void *at; void *getVirtualAddress(){return at;} void release(){}};
+struct TVKFlip {
+    bool open(IOPCIDevice*){return true;}
+    unsigned rd(unsigned a){return regs[a/4];}
+    bool quick(unsigned at){if(stuck)return false;onPanel=at;return true;}
+    void state(const char*){}
+    static IOMemoryMap *stolen(unsigned at,unsigned,bool,int){
+        static IOMemoryMap maps[5];
+        const unsigned i=at==0x10000?4:(at-TVK_PRESENT_BASE)/TVK_PRESENT_BYTES;
+        maps[i].at=stored[i];return &maps[i];
+    }
+};
+static uint32_t panelPixel(unsigned x,unsigned y){
+    if(onPanel==0x10000) return reinterpret_cast<uint32_t*>(screen)[y*2048+x];
+    return stored[(onPanel-TVK_PRESENT_BASE)/TVK_PRESENT_BYTES][tvkPlaceAt(x,y)/4];
+}
+int IOService::callPlatformFunction(const OSSymbol*,bool,void *ptr,void*,void*,void*){
+    checkUnlocked();
+    auto q=static_cast<TVKPresent*>(ptr);
+    if (!q || q->size!=sizeof *q) return kIOReturnUnsupported;
+    if (locks[1]) ++errors;
+    if (q->action==TVK_PRESENT_SHOW) {
+        ++callsShow;
+        if (q->identity!=&frame || q->surface!=3 || q->stride!=pitch) ++errors;
+        if (pending) {--pending; return kIOReturnBusy;}
+        if (!action) return kIOReturnUnsupported;
+        if (action==3) return kIOReturnIOError;
+        if (q->slot>3 || onPanel==TVK_PRESENT_BASE+q->slot*TVK_PRESENT_BYTES) {++errors;return kIOReturnIOError;}
+        for(unsigned y=0;y<height;y++) for(unsigned x=0;x<1280;x++)
+            stored[q->slot][tvkPlaceAt(x,y)/4]=reinterpret_cast<uint32_t*>(b+y*pitch)[x];
+    }
+    if(q->action==TVK_PRESENT_CLOSE) ++callsClose;
+    return kIOReturnSuccess;
+}
 
 // DISPLAY
 
@@ -200,8 +277,9 @@ static void publish(TestSurface &s,uint8_t *pixels){
 }
 
 static int regression(int);
+static int scan(int);
 extern "C" __declspec(dllexport) int test(int which){
-    memset(screen,99,size);
+    memset(screen,99,sizeof screen);
     tvkCompareRows=true;
     tvkForward=0;
     CHECK(tvkFramesStart());
@@ -225,7 +303,7 @@ extern "C" __declspec(dllexport) int test(int which){
         written=0;
         publish(A,a);
         CHECK(!written && equal(a));
-    } else if(which==3){ // short transaction and mutation cannot change one screen byte
+    } else if(which==3){ tvkScan=1; // short transaction and mutation cannot change one screen byte
         for(badRead=1;badRead<=4;badRead++){
             reads=0;
             CHECK(copyPicture(&surface)!=0);
@@ -261,6 +339,7 @@ extern "C" __declspec(dllexport) int test(int which){
         failOut=1;A.begin(b);b[0]=4;A.end();A.swap();show();
         CHECK(equal(a));
     }
+    else if(which>100) return scan(which);
     else if(which>=19) return regression(which);
 #if NEW
     else if(which==7){
@@ -392,6 +471,161 @@ extern "C" __declspec(dllexport) int test(int which){
     return 0;
 }
 
+
+// tvkscan=1. Time here is nanoseconds that pass only when a case says so.
+static void scanningOn(){
+    tvkScan=1; tvkScanService=&service;
+    tvkFramesStart();
+}
+static int flipHeld;
+static int scan(int n){
+    a[0]=1; b[0]=7;
+    if (n >= 109) {
+        tvkPresentMode = 1;
+        frames.info.bytesPerRow = 8192;
+        presentDevice = &service;
+        flipLock = &flipHeld; flipCall = a;
+        for(unsigned i=0;i<4;i++) places[i]=TVKFlip::stolen(TVK_PRESENT_BASE+i*TVK_PRESENT_BYTES,0,true,0);
+        regs[0x616340/4]=850;
+        action = 1;
+    }
+    switch(n){
+    case 109: { // a clipped pointer moves across itself, then is hidden
+        uint32_t pixels[] = {0xff000077,0x800000ff,0xff224466};
+        pointerImage(pixels,3,1); pointerMove(-1,0,true);
+        CHECK(!copyPicture(&surface) && callsShow==1 && !reads && !shownValid && onPanel==0x10000);
+        flipWork(nullptr,nullptr);
+        CHECK(onPanel==0x1000000 && showing==0 && queued==Nothing);
+        CHECK(panelPixel(0,0)==tvkOver(7,pixels[1]) && panelPixel(1,0)==pixels[2]);
+        pointerMove(1,0,true); pointerPaint(nullptr,nullptr);
+        CHECK(panelPixel(0,0)==7 && panelPixel(1,0)==pixels[0] && panelPixel(2,0)==tvkOver(0,pixels[1]));
+        b[4]=13;
+        CHECK(!copyPicture(&surface)); flipWork(nullptr,nullptr);
+        CHECK(onPanel==0x1640000 && panelPixel(1,0)==pixels[0]);
+        pointerMove(1,0,false); pointerPaint(nullptr,nullptr);
+        CHECK(panelPixel(0,0)==7 && panelPixel(1,0)==13 && panelPixel(2,0)==0);
+        pointerMove(400,300,true); pointerPaint(nullptr,nullptr);
+        CHECK(panelPixel(400,300)==pixels[0] && panelPixel(402,300)==pixels[2] && panelPixel(1,0)==13);
+        break;
+    }
+    case 110: // a picture still being drawn is asked for again without holding a lock
+        pending=2;
+        asleep=[](){if(locks[0]||locks[1]||lock||flipHeld) ++errors;};
+        CHECK(!copyPicture(&surface) && callsShow==3 && !reads && sleeps==2);
+        flipWork(nullptr,nullptr); CHECK(panelPixel(0,0)==7);
+        break;
+    case 111: // stopping leaves the same picture on the firmware's own place, and the processor copies from then on
+        CHECK(!copyPicture(&surface)); flipWork(nullptr,nullptr);
+        CHECK(!tvkPresentStop() && !away); flipWork(nullptr,nullptr);
+        CHECK(onPanel==0x10000 && stored[4][tvkPlaceAt(0,0)/4]==7);
+        CHECK(!copyPicture(&surface) && callsShow==1 && reads && screen[0]==4 && shownValid);
+        break;
+    case 112: // an error never lets the processor read memory that is not up to date
+        action=3;
+        CHECK(copyPicture(&surface)==kIOReturnIOError && !reads && screen[0]==99);
+        break;
+    case 113: // a picture only the processor can copy: all of it is painted before the screen goes back
+        CHECK(!copyPicture(&surface)); flipWork(nullptr,nullptr);
+        action=0;
+        CHECK(!copyPicture(&surface) && onPanel==0x1000000 && screen[0]==4 && screen[799*8192]==4 && shownValid && !away);
+        flipWork(nullptr,nullptr); CHECK(onPanel==0x10000);
+        break;
+    case 114: // three pictures inside one refresh: the newest is shown, the one on the panel is never drawn into
+        CHECK(!copyPicture(&surface)); flipWork(nullptr,nullptr);
+        b[0]=8; CHECK(!copyPicture(&surface)); b[0]=9; CHECK(!copyPicture(&surface)); b[0]=10; CHECK(!copyPicture(&surface));
+        CHECK(panelPixel(0,0)==7 && switches.replaced==2);
+        flipWork(nullptr,nullptr); CHECK(panelPixel(0,0)==10);
+        break;
+    case 117: // in the middle of the picture the switch waits; close to its end it goes on at the first blank line
+        regs[0x616340/4]=400;
+        CHECK(!copyPicture(&surface)); flipWork(nullptr,nullptr);
+        CHECK(onPanel==0x10000 && alarms==1 && queued==0);
+        regs[0x616340/4]=820; flipWork(nullptr,nullptr);
+        CHECK(onPanel==0x1000000 && regs[0x616340/4]>=843);
+        break;
+    case 119: { // the panel may still read the place it has just left: nothing is drawn into it for a refresh
+        CHECK(!copyPicture(&surface)); flipWork(nullptr,nullptr);
+        const unsigned was=onPanel; const auto slot=(was-TVK_PRESENT_BASE)/TVK_PRESENT_BYTES;
+        b[0]=8; CHECK(!copyPicture(&surface)); flipWork(nullptr,nullptr); CHECK(onPanel!=was);
+        b[0]=9; CHECK(!copyPicture(&surface)); b[0]=10; CHECK(!copyPicture(&surface));
+        CHECK(uint8_t(stored[slot][0])==7);
+        time+=18000000; b[0]=11; CHECK(!copyPicture(&surface)); b[0]=12; CHECK(!copyPicture(&surface));
+        CHECK(uint8_t(stored[slot][0])==11 || uint8_t(stored[slot][0])==12);
+        break;
+    }
+    case 118: // a screen that does not take a switch: no more of them
+        stuck=true;
+        CHECK(!copyPicture(&surface)); flipWork(nullptr,nullptr); CHECK(disabled);
+        CHECK(!copyPicture(&surface) && callsShow==1 && reads && screen[0]==4);
+        break;
+    case 115:
+        frames.info.activeWidth=1279;
+        CHECK(copyPicture(&surface)==kIOReturnUnsupported && !callsShow && callsClose==1 && !reads);
+        break;
+    case 116:
+        A.begin(a); A.end(); A.swap();
+        action=3;
+        CHECK(copyPicture(&surface)==kIOReturnIOError && !frames.again);
+        show();
+        CHECK(!reads && screen[0]==99);
+        break;
+    case 101: // off: a transaction still gives up at once when the display is busy
+        hook=[](){if(copyPicture(&surface)!=kIOReturnBusy) ++errors;};
+        a[0]=3; publish(A,a); CHECK(!sleeps && !alarms && !scanState.owed);
+        break;
+    case 102: // on: it waits for the other writer and lands after it
+        scanningOn(); publish(A,a); frames.busy=true;
+        asleep=[](){frames.busy=false;};
+        badRead=5; CHECK(copyScanned(&surface)==0 && sleeps==1);
+        CHECK(transactions.copied==1 && !scanState.owed);
+        break;
+    case 103: // a locked picture waiting to be copied is older and never lands on the composed one
+        scanningOn(); publish(A,a);
+        a[0]=3; A.begin(a); A.end(); A.swap();
+        CHECK(!copyScanned(&surface) && screen[0]==4);
+        written=0; show(); CHECK(!written && screen[0]==4);
+        a[0]=9; publish(A,a); CHECK(equal(a)); // a later one does
+        break;
+    case 104: // a failed frame keeps the older locked one waiting, and is owed for 20 s
+        scanningOn(); publish(A,a);
+        a[0]=3; A.begin(a); A.end(); A.swap();
+        badRead=4; CHECK(copyScanned(&surface)!=0 && scanState.owed && alarms==1);
+        badRead=0; time+=19000000000ull; scanTimeout(nullptr,nullptr);
+        CHECK(tvkScan && alarms==2);
+        time+=1000000000ull; scanTimeout(nullptr,nullptr);
+        CHECK(!tvkScan && service.removed==1);
+        show(); CHECK(equal(a));
+        break;
+    case 105: // a plane resource is not an empty update
+        scanningOn(); publish(A,a);
+        CHECK(!planeWithout(nullptr) && !scanState.owed);
+        CHECK(!planeWithout(&screenResource) && !scanState.owed);
+        {OSObject other; CHECK(planeWithout(&other)==kIOReturnUnsupported && scanState.owed);}
+        CHECK(transactions.empty==1 && transactions.own==1 && transactions.resource==1);
+        a[0]=3; publish(A,a); CHECK(!scanState.owed); // a locked picture pays as well
+        time+=30000000000ull; scanTimeout(nullptr,nullptr); CHECK(tvkScan);
+        break;
+    case 106: // the composed frame waits for the panel's line
+        scanningOn(); publish(A,a);
+        regs[0x610aec/4]=14u<<16; regs[0x610af4/4]=815u<<16; regs[0x610afc/4]=823u<<16;
+        tvkBeamStart(reinterpret_cast<const volatile uint8_t *>(regs)); tvkBeam=1;
+        regs[0x616340/4]=100; beamStep=50; sleeps=0;
+        CHECK(!copyScanned(&surface) && sleeps>8 && sleeps<18);
+        break;
+    case 107: // two WindowServer restarts inside a minute end it, the same one asking again does not count
+        scanningOn();
+        tvkScanServer(50); tvkScanServer(50); tvkScanServer(60); tvkScanServer(60); CHECK(tvkScan);
+        time+=59000000000ull; tvkScanServer(70); CHECK(!tvkScan && service.removed==1);
+        break;
+    case 108: // restarts further apart than that do not
+        scanningOn();
+        for(int pid=50;pid<60;++pid){time+=40000000000ull; tvkScanServer(pid);}
+        CHECK(tvkScan && !service.removed);
+        break;
+    }
+    CHECK(!errors && !lock);
+    return 0;
+}
 
 static TestSurface many[6];
 static int regression(int n){
@@ -645,7 +879,7 @@ static void change(){
 static void duringRead(){for(int i=0;i<4;i++) change();}
 extern "C" __declspec(dllexport) int randomFrames(unsigned start,int compare){
     seed=start; tvkCompareRows=compare; tvkForward=0;
-    memset(screen,99,size);
+    memset(screen,99,sizeof screen);
     CHECK(tvkFramesStart());show();
     a[0]=reference[0]=1; publish(A,a);
     for(int step=0;step<500;step++){

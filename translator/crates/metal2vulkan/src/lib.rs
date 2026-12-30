@@ -34,6 +34,9 @@ pub(crate) mod memory;
 pub mod metal;
 pub mod pipeline;
 pub mod reflection;
+// Function stitching's graph types and encoding, for the layer's C interface.
+#[doc(hidden)]
+pub use metal2vulkan_air::stitch;
 pub(crate) mod spirv;
 // The SPIR-V grammar's opcodes and enumerants the translator names, generated from Khronos's grammar.
 pub(crate) mod spv;

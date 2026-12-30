@@ -379,6 +379,9 @@ tvk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer, const VkCopyBufferToIma
          tvk_buffer_rect(buf, region, img, l, &src);
          tvk_image_rect(img, sub->mipLevel, first + l,
                         region->imageOffset.x, region->imageOffset.y, &dst);
+         if (tvk_copy_2d(cmd, img, sub->mipLevel, first + l, region->imageOffset.x, region->imageOffset.y,
+                         region->imageExtent.width, region->imageExtent.height, src.base, src.pitch, false))
+            continue;
          tvk_m2mf_rect(cmd, &dst, &src, img->fmt->bpp,
                        tvk_fmt_blocks(img->fmt, region->imageExtent.width),
                        tvk_fmt_blocks(img->fmt, region->imageExtent.height));
@@ -417,6 +420,9 @@ tvk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer, const VkCopyImageToBuff
          tvk_image_rect(img, sub->mipLevel, first + l,
                         region->imageOffset.x, region->imageOffset.y, &src);
          tvk_buffer_rect(buf, region, img, l, &dst);
+         if (tvk_copy_2d(cmd, img, sub->mipLevel, first + l, region->imageOffset.x, region->imageOffset.y,
+                         region->imageExtent.width, region->imageExtent.height, dst.base, dst.pitch, true))
+            continue;
          tvk_m2mf_rect(cmd, &dst, &src, img->fmt->bpp,
                        tvk_fmt_blocks(img->fmt, region->imageExtent.width),
                        tvk_fmt_blocks(img->fmt, region->imageExtent.height));

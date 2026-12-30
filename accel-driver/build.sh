@@ -33,8 +33,11 @@ xcrun clang++ "${cpu[@]}" -std=c++14 -O2 -mkernel -fapple-kext -fno-exceptions \
 xcrun clang++ "${cpu[@]}" -std=c++14 -O2 -mkernel -fapple-kext -fno-exceptions \
     -fno-rtti -fno-stack-protector -fno-common -nostdinc -DKERNEL -DNM_ERA=1200 \
     -I"$headers" -isystem "$resource/include" -Xclang -fdump-vtable-layouts -c kext/Surface.cpp -o build/Surface.o >>build/layout.txt
+xcrun clang++ "${cpu[@]}" -std=c++14 -O2 -mkernel -fapple-kext -fno-exceptions \
+    -fno-rtti -fno-stack-protector -fno-common -nostdinc -DKERNEL -DNM_ERA=1200 \
+    -I"$headers" -isystem "$resource/include" -Xclang -fdump-vtable-layouts -c kext/Start.cpp -o build/Start.o >>build/layout.txt
 awk -f tools/layout.awk build/layout.txt
-xcrun clang++ "${cpu[@]}" -nostdlib -Wl,-kext build/TVKAccel.o build/Display.o build/Agdc.o build/Surface.o \
+xcrun clang++ "${cpu[@]}" -nostdlib -Wl,-kext build/TVKAccel.o build/Display.o build/Agdc.o build/Surface.o build/Start.o \
     -lkmodc++ -lkmod "$runtime" -o "$k/Contents/MacOS/TVKAccel"
 xcrun nm -u "$k/Contents/MacOS/TVKAccel" >build/imports.txt
 grep -q '__ZTV22IOGraphicsAccelerator2$' build/imports.txt

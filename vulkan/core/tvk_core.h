@@ -44,6 +44,13 @@ struct tvk_ops {
     // Optional, may be null: wire the caller's own pages and map them. Released by `release`.
     int (*import)(void *ctx, uint32_t client, uint64_t address, uint64_t size, uint64_t *cookie,
                   uint64_t *gpu_va);
+    // Optional, may be null: move one idle buffer's backing between the arena and system
+    // memory. `to_system` is 1 to move out, 0 to move back. On success the buffer's new
+    // cookie and GPU VA are in the out parameters (a same-address move returns them
+    // unchanged) and the core flips the SYSTEM flag and the accounting to match. On
+    // failure the buffer must be exactly where it was, or the device is lost.
+    int (*relocate)(void *ctx, uint32_t client, uint64_t cookie, int to_system,
+                    uint64_t *new_cookie, uint64_t *new_gpu_va);
 };
 
 struct tvk_config {
@@ -62,6 +69,10 @@ struct tvk_object {
     uint64_t last_use[TVK_CLIENT_CHANNELS], last_write[TVK_CLIENT_CHANNELS];
     uint8_t failed_use[TVK_CLIENT_CHANNELS], failed_write[TVK_CLIENT_CHANNELS];
     uint64_t release_after[TVK_CLIENT_CHANNELS]; // fences taken when closed
+    uint64_t move_stamp;   // summed submissions when last moved back in (residency floor)
+    uint64_t move_window;  // summed submissions when the current move window opened
+    uint32_t move_count;   // moves inside the current window (thrash pin at 3)
+    uint8_t moved, wanted; // backing relocated out by the move policy; used again while out
     uint32_t client;    // index
     uint32_t generation;
     uint32_t domain, kind, flags;
@@ -76,6 +87,7 @@ struct tvk_channel {
 struct tvk_handle_slot { uint32_t generation, object; }; // object is index + 1, 0 if empty
 struct tvk_client {
     uint64_t vram_used, gart_used, system_used;
+    uint64_t moved_used; // pictures moved out; apart from system_used, because they need none of its addresses
     uint32_t generation, open_buffers;
     uint8_t state;
     struct tvk_channel channels[TVK_CLIENT_CHANNELS];
@@ -92,6 +104,10 @@ struct tvk_core {
     struct tvk_object *objects;
     uint32_t client_count, object_count, submit_mark;
     uint32_t spill_images; // private policy, never set by a request
+    uint32_t move_images;  // private policy, never set by a request
+    uint64_t move_from;    // only pictures at or above this address can move
+    uint64_t move_limit;   // bytes a client may have moved out, 0 means system_limit
+    uint64_t moves_out, moves_back, moves_refused; // since the core started, for the log
     // Scratch for one submission, so nothing large lands on the stack.
     struct tvk_resolved_buffer resolved_buffers[TVK_MAX_SUBMIT_BUFFERS];
     struct tvk_resolved_push resolved_pushes[TVK_MAX_PUSHES];
@@ -102,6 +118,13 @@ struct tvk_core {
 int tvk_core_init(struct tvk_core *core, const struct tvk_config *config, const struct tvk_ops *ops,
                   void *ctx, struct tvk_client *clients, uint32_t client_count,
                   struct tvk_object *objects, uint32_t object_count);
+// Why pictures were or were not moved out: the first test on the chip moved none, and nothing said why (2026-12-30).
+struct tvk_move_report {
+    uint32_t arena, spilled, moved;                    // pictures by place
+    uint32_t fixed, pinned, unused, floor, failed, busy, free; // the arena's own, first reason that applies
+    uint64_t moved_bytes;
+};
+void tvk_move_report(const struct tvk_core *core, struct tvk_move_report *r);
 int tvk_client_open(struct tvk_core *core, uint32_t *client);
 // Closes everything. Memory and the client slot come back once every channel has stopped.
 int tvk_client_death(struct tvk_core *core, uint32_t client);
@@ -115,6 +138,9 @@ int tvk_request(struct tvk_core *core, uint32_t client, const void *in, size_t i
 int tvk_failed(struct tvk_core *, uint64_t, uint64_t);
 int tvk_completed(struct tvk_core *core, uint64_t ref, uint64_t sequence);
 int tvk_channel_stopped(struct tvk_core *core, uint64_t ref);
+
+// Borrow only under the outer lock. Never cache this pointer across a request.
+const struct tvk_object *tvk_resolve_idle(struct tvk_core *, uint32_t client, uint32_t handle);
 
 // For IOUserClient::clientMemoryForType. Succeeds once after a BUFFER_MAP of that handle.
 // Until then BUFFER_MAP may be repeated, and the last access wins.

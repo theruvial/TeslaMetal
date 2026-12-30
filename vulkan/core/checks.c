@@ -79,7 +79,7 @@ static int fake_submit(void *ctx, uint64_t cookie, uint64_t sequence, const stru
     fake.push_count = push_count;
     return 0;
 }
-static const struct tvk_ops kOps = { fake_alloc, fake_release, fake_channel_create, fake_channel_stop, fake_submit, 0 };
+static const struct tvk_ops kOps = { fake_alloc, fake_release, fake_channel_create, fake_channel_stop, fake_submit, 0, 0 };
 
 // ---- world ----
 enum { kClients = 3, kObjects = 64 };
@@ -553,7 +553,7 @@ TEST test_a_bad_configuration_does_not_start(void) {
     config = kConfig; config.max_generation = 0x100000;   CHECK(start() == TVK_E_INVALID);
     config = kConfig; config.max_buffer_size = ~0ull;     CHECK(start() == TVK_E_INVALID);
     config = kConfig; config.max_pending = 0;             CHECK(start() == TVK_E_INVALID);
-    static const struct tvk_ops holes = { fake_alloc, fake_release, fake_channel_create, 0, fake_submit, 0 };
+    static const struct tvk_ops holes = { fake_alloc, fake_release, fake_channel_create, 0, fake_submit, 0, 0 };
     CHECK(tvk_core_init(&core, &kConfig, &holes, 0, clients, kClients, objects, kObjects) == TVK_E_INVALID);
     return 0;
 }

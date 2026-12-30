@@ -21,6 +21,38 @@
 #include "nv50/nv50_compute.xml.h"
 #include "util/log.h"
 
+/* Use the actual binding and tile mode. A Metal alias can describe a different
+ * view of the image and the allocation need not begin at the image address. */
+PUBLIC int
+tvk_MetalShow1(VkDevice device, uint32_t action, uint32_t surface, uint32_t seed,
+               uint64_t generation, VkImage image, VkBuffer host, uint32_t stride)
+{
+   VK_FROM_HANDLE(tvk_device, dev, device);
+   VK_FROM_HANDLE(tvk_image, img, image);
+   VK_FROM_HANDLE(tvk_buffer, dst, host);
+   if (!img)
+      return tvk_platform_show(dev->fd, action, surface, seed, generation, 0, 0, 0, 0, 0, 0);
+   if (!img->mem || img->linear || img->kind != 0x70 ||
+       img->vk.image_type != VK_IMAGE_TYPE_2D ||
+       img->vk.extent.width != 1280 || img->vk.extent.height != 800 ||
+       img->vk.mip_levels != 1 || img->vk.array_layers != 1 || img->ms_x || img->ms_y ||
+       (img->vk.format != VK_FORMAT_B8G8R8A8_UNORM &&
+        img->vk.format != VK_FORMAT_B8G8R8A8_SRGB))
+      return -1;
+   const struct tvk_bo *bo = &img->mem->bo;
+   uint64_t offset = img->addr - bo->offset;
+   if (img->addr < bo->offset || offset > bo->size || img->size > bo->size - offset ||
+       img->level[0].pitch != 5120 ||
+       (img->level[0].tile_mode != 0x30 && img->level[0].tile_mode != 0x40))
+      return -1;
+   if (dst && (!dst->mem || !dst->mem->bo.host || dst->offset ||
+               (stride != 5120 && stride != 8192) || dst->mem->bo.size < stride * 800u))
+      return -1;
+   return tvk_platform_show(dev->fd, action, surface, seed, generation, bo->handle,
+                            offset, img->level[0].pitch, img->level[0].tile_mode,
+                            dst ? dst->mem->bo.handle : 0, stride);
+}
+
 static uint32_t
 tvk_choose_tile_mode(uint32_t height)
 {

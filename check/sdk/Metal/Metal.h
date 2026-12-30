@@ -28,7 +28,7 @@ MTLPixelFormatRGBA8Unorm_sRGB=71, MTLPixelFormatBGRA8Unorm=80, MTLPixelFormatBGR
 MTLPixelFormatRG11B10Float=92, MTLPixelFormatBGR10A2Unorm=94, MTLPixelFormatRGBA16Unorm=110, MTLPixelFormatRGBA16Float=115,
 MTLPixelFormatRG32Float=105, MTLPixelFormatRGBA32Float=125, MTLPixelFormatDepth16Unorm=250, MTLPixelFormatDepth32Float=252, MTLPixelFormatStencil8=253, MTLPixelFormatDepth32Float_Stencil8=260 };
 typedef NSUInteger MTLTextureType;
-enum { MTLTextureType1D, MTLTextureType2D, MTLTextureType2DArray, MTLTextureType2DMultisample, MTLTextureType3D, MTLTextureTypeCube };
+enum { MTLTextureType1D, MTLTextureType1DArray, MTLTextureType2D, MTLTextureType2DArray, MTLTextureType2DMultisample, MTLTextureType3D, MTLTextureTypeCube };
 typedef NSUInteger MTLTextureUsage;
 enum { MTLTextureUsageUnknown=0, MTLTextureUsageShaderRead=1, MTLTextureUsageShaderWrite=2, MTLTextureUsageRenderTarget=4, MTLTextureUsagePixelFormatView=16 };
 typedef NSUInteger MTLCPUCacheMode;
@@ -214,7 +214,10 @@ enum { MTLStencilOperationKeep, MTLStencilOperationZero, MTLStencilOperationRepl
 @property(strong) id<MTLBuffer> visibilityResultBuffer;
 @property NSUInteger renderTargetWidth,renderTargetHeight,renderTargetArrayLength;
 @end
+@class MTLLinkedFunctions;
 @interface MTLRenderPipelineDescriptor : NSObject
+@property(copy) MTLLinkedFunctions *vertexLinkedFunctions;
+@property(copy) MTLLinkedFunctions *fragmentLinkedFunctions;
 @property(copy) NSString *label;
 @property(strong) id<MTLFunction> vertexFunction,fragmentFunction;
 @property(readonly) MTLRenderPipelineColorAttachmentDescriptorArray *colorAttachments;
@@ -274,7 +277,35 @@ enum { MTLAttributeFormatInvalid = 0 };
 @interface MTLStageInputOutputDescriptor : NSObject
 @property (readonly) MTLAttributeDescriptorArray *attributes;
 @end
+@protocol MTLFunctionStitchingNode <NSObject>
+@end
+@protocol MTLFunctionStitchingAttribute <NSObject>
+@end
+@interface MTLFunctionStitchingAttributeAlwaysInline:NSObject<MTLFunctionStitchingAttribute>
+@end
+@interface MTLFunctionStitchingInputNode:NSObject<MTLFunctionStitchingNode>
+@property NSUInteger argumentIndex;
+@end
+@interface MTLFunctionStitchingFunctionNode:NSObject<MTLFunctionStitchingNode>
+@property(copy) NSString *name;
+@property(copy) NSArray *arguments,*controlDependencies;
+@end
+@interface MTLFunctionStitchingGraph:NSObject
+@property(copy) NSString *functionName;
+@property(copy) NSArray *nodes,*attributes;
+@property(copy) MTLFunctionStitchingFunctionNode *outputNode;
+@end
+@interface MTLStitchedLibraryDescriptor:NSObject
+@property(copy) NSArray *functionGraphs,*functions;
+@end
+@interface MTLLinkedFunctions:NSObject
+@property(copy) NSArray *functions;
+@property(copy) NSArray *binaryFunctions;
+@property(copy) NSArray *privateFunctions;
+@property(copy) NSDictionary *groups;
+@end
 @interface MTLComputePipelineDescriptor:NSObject
+@property(copy) MTLLinkedFunctions *linkedFunctions;
 @property(strong) id<MTLFunction> computeFunction;
 @property(copy) NSString *label;
 @property(copy) NSArray *binaryArchives;
@@ -310,6 +341,7 @@ enum { MTLAttributeFormatInvalid = 0 };
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d;
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)d;
 - (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)d;
+- (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)d error:(NSError **)e;
 - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)err;
 - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)err;
 - (id<MTLLibrary>)newLibraryWithFile:(NSString *)file error:(NSError **)err;

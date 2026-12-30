@@ -60,6 +60,7 @@ enum { TVK_BUF_GPU_READONLY = 1, TVK_BUF_SYSTEM = 2,
 // IOSurface. `address` is a virtual address in the calling program, never a physical one.
 // Refused unless the machine was started with tvkimport=1. BUFFER_CLOSE releases it.
 #define TVK_OP_IMPORT 13u
+
 #define TVK_IMPORT_MAX_BYTES (8u << 20)   // one import: 2048 pages
 #define TVK_IMPORT_MAX_BUFFERS 8u         // imports wired at once, over all programs
 #define TVK_IMPORT_MAX_TOTAL (32u << 20)  // pages wired at once: 8192
@@ -71,6 +72,20 @@ enum { TVK_CLASS_M2MF = 0x5039, TVK_CLASS_2D = 0x502d, TVK_CLASS_COMPUTE = 0x50c
 struct tvk_hdr { uint32_t magic; uint16_t version, op; uint32_t size, reserved; };
 TVK_SIZE(tvk_hdr, 16); TVK_AT(tvk_hdr, magic, 0); TVK_AT(tvk_hdr, version, 4);
 TVK_AT(tvk_hdr, op, 6); TVK_AT(tvk_hdr, size, 8); TVK_AT(tvk_hdr, reserved, 12);
+
+// Optional, no reply. DROP reserves the next generation before any write.
+// Only PUBLISH supplies a layout. An imported host buffer means a deferred store.
+// Offset is a byte offset in handle, never a VA or physical address.
+#define TVK_OP_SHOW 14u
+enum { TVK_SHOW_PUBLISH = 1, TVK_SHOW_DROP, TVK_SHOW_READY, TVK_SHOW_QUERY, TVK_SHOW_ABORT };
+struct tvk_show_req {
+    struct tvk_hdr hdr;
+    uint64_t generation, offset;
+    uint32_t surface, seed, handle, width, height, pitch, tile_mode, action;
+    uint32_t host_handle, stride;
+};
+TVK_SIZE(tvk_show_req, 72); TVK_AT(tvk_show_req, generation, 16);
+TVK_AT(tvk_show_req, surface, 32); TVK_AT(tvk_show_req, host_handle, 64);
 
 struct tvk_get_info_req { struct tvk_hdr hdr; };
 TVK_SIZE(tvk_get_info_req, 16); TVK_AT(tvk_get_info_req, hdr, 0);

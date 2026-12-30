@@ -127,7 +127,7 @@ static void write_instance(struct gpu *g, const struct tvk_engine_object *o, uin
     st(g, GPU_INST + PUSH_DMA, 0x7fc00002);
     st(g, GPU_INST + PUSH_DMA + 4, g->limit - 1);
     st(g, GPU_INST + VM_DMA, 0x7fc0003d);
-    st(g, GPU_INST + VM_DMA + 4, (g->limit > GPU_96_END ? GPU_VA_END : g->core.system_limit ? GPU_SYS + (uint32_t)g->core.system_limit : g->limit) - 1);
+    st(g, GPU_INST + VM_DMA + 4, gpu_vm_end(g) - 1);
     st(g, GPU_INST + NOTIFY, 0x19003d);
     st(g, GPU_INST + NOTIFY + 4, GPU_NOTE + 31);
     st(g, GPU_INST + NOTIFY + 8, GPU_NOTE);

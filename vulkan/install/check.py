@@ -75,7 +75,7 @@ assert swap_stubs in swap
 head, first, rest = re.split(r"(restore\(\) \{\n[^\n]*\n)", swap)
 swap = head + first + "    if [[ -f interrupt_undo ]]; then kill -TERM $$; fi\n" + rest
 
-def simulate(action="upgrade", loaded="1.3.9", installed="1.3.9", candidate="1.3.13",
+def simulate(action="upgrade", loaded="1.3.13", installed="1.3.13", candidate="1.3.21",
              bundle="org.thea.TVKGPU", fault=None, apply=True, success=False):
     with tempfile.TemporaryDirectory(dir=here) as d:
         base = Path(d)
@@ -87,7 +87,7 @@ def simulate(action="upgrade", loaded="1.3.9", installed="1.3.9", candidate="1.3
             kc.parent.mkdir(parents=True)
             kc.write_bytes(b"old")
             (base/"csr").write_text("unexpected" if fault=="sip" else "%03%0a%00%00")
-            row = "org.thea.TVKGPU 1.3.13"
+            row = "org.thea.TVKGPU 1.3.21"
             if fault=="undo":
                 (base/"interrupt_undo").touch()
             if fault in ("inspect","undo"):
@@ -167,13 +167,13 @@ simulate(loaded=None,success=True)
 simulate(action="remove",loaded=None,success=True)
 simulate(action="remove")
 simulate(action="install",loaded=None,installed=None,success=True)
-simulate(action="install",loaded=None,installed=None,candidate="1.3.9")
+simulate(action="install",loaded=None,installed=None,candidate="1.3.13")
 simulate(action="install",loaded=None,installed=None,candidate="1.3.1")
 simulate(action="install",loaded=None)
 simulate(installed=None)
-simulate(installed="1.3.13")
-simulate(candidate="1.3.9")
-simulate(loaded="1.3.13")
+simulate(installed="1.3.21")
+simulate(candidate="1.3.13")
+simulate(loaded="1.3.21")
 simulate(loaded="1.0.0",installed="1.0.0")
 simulate(loaded="1.0.0")
 simulate(bundle="org.example.TVKGPU")
@@ -185,7 +185,7 @@ simulate("swap",success=True)
 simulate("swap",installed="1.3.1",success=True)
 simulate("swap",installed="1.3.7",success=True)
 simulate("swap",candidate="1.3.1")
-simulate("swap",installed="1.3.13")
+simulate("swap",installed="1.3.21")
 for problem in ["sip","signature","rename","inspect","duplicate","sync","interrupt","undo"]:
     simulate("swap",fault=problem)
 print("Passed swap preview, version and SIP checks, collection inspection and rollback")

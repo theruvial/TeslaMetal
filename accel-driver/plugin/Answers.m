@@ -292,8 +292,10 @@ static id<MTLFunction> lookup(id library, NSString *name, NSError **error, SEL s
 - (BOOL)commitAndWaitUntilSubmitted {
     id<MTLCommandBuffer> cb = (id)self;
     [cb commit];
-    [cb waitUntilScheduled];
-    return cb.status >= MTLCommandBufferStatusScheduled && !cb.error;
+    // Our pictures reach the IOSurface when the commands complete, not when they are scheduled, and the display pipe copies
+    // the surface right after this returns. NullMoth waits for completion here as well (plugin/NVMTLObjects.m:7771).
+    [cb waitUntilCompleted];
+    return cb.status == MTLCommandBufferStatusCompleted && !cb.error;
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)d { missing(self, _cmd); return nil; }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)t { missing(self, _cmd); return nil; }

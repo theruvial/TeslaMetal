@@ -4,6 +4,17 @@
 static_assert(uint64_t(scanout::Physical)==GPU_PHYS,"physical enum must be unsigned");
 static unsigned up,down,releases;
 static gpu *device;
+static unsigned shows;
+int gpu_show_enable(gpu *g) {
+    g->show_slots=GPU_SHOW_SLOTS;
+    return 0;
+}
+int gpu_show(gpu *g,uint64_t va,uint32_t mode,uint32_t slot) {
+    if (g->pending || va!=GPU_USER+0x200000 || mode!=0x40 || slot!=2)
+        __builtin_trap();
+    ++shows;
+    return 0;
+}
 int gpu_preflight(gpu*){return 0;}
 int gpu_vm(gpu*){return 0;}
 int gpu_up(gpu*g){device=g;up++;return 0;}
@@ -14,17 +25,31 @@ int gpu_restart(gpu *g,uint64_t ref){
     return 0;
 }
 int gpu_down(gpu*){down++;return 0;}
-int gpu_alloc(void*,uint32_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint64_t*c,uint64_t*v){
-    *c=*v=GPU_USER;return 0;
+int gpu_alloc(void*,uint32_t,uint64_t,uint32_t,uint32_t,uint32_t kind,uint32_t,uint64_t*c,uint64_t*v){
+    *c=*v=kind ? GPU_USER+0x200000 : GPU_USER;return 0;
 }
-void gpu_release(void*,uint64_t){++releases;}
-int gpu_import(void*,uint32_t,uint64_t,uint64_t,uint64_t*,uint64_t*){return -1;}
+void gpu_release(void *ctx,uint64_t va){
+    if (va==GPU_SYS) {
+        auto g=static_cast<gpu *>(ctx);
+        g->unwire(g->system);
+        g->system=nullptr;
+    }
+    ++releases;
+}
+int gpu_relocate(void*,uint32_t,uint64_t,int,uint64_t*,uint64_t*){return -1;}
+int gpu_import(void *ctx,uint32_t,uint64_t a,uint64_t n,uint64_t*c,uint64_t*v){
+    auto g=static_cast<gpu *>(ctx);
+    if(!showArg || !g->wire_user || g->system || !(g->system=g->wire_user(g->io.ctx,a,n)))return -1;
+    g->system->imported=1;
+    *c=*v=g->system->va=GPU_SYS;
+    return 0;
+}
 int gpu_channel_create(void*,uint32_t,uint64_t ref,const tvk_engine_object*,uint32_t,uint64_t *cookie){
-    *cookie=device->ref=ref; return 0;
+    device->s.bound=1; *cookie=device->ref=ref; return 0;
 }
-int gpu_channel_stop(void*,uint64_t){return 1;}
+int gpu_channel_stop(void*,uint64_t){device->s.bound=0;return 1;}
 int gpu_submit(void*,uint64_t,uint64_t seq,const tvk_resolved_buffer*,uint32_t,const tvk_resolved_push*,uint32_t){
-    device->pending=seq; return 0;
+    device->pending=device->s.submitted=seq; return 0;
 }
 int gpu_sync(gpu*g){
     auto seq=g->pending; g->pending=0;
@@ -336,6 +361,103 @@ extern "C" __declspec(dllexport) int check(){
     CHECK(s->probe(&pci,nullptr) && s->start(&pci));
     s->stop(&pci);s->release();
     CHECK(!opens && !tasks && !allocated);
+    // The full SHOW dispatch shares the real ABI/core, display guard and lifetime paths.
+    // Only channel execution, physical pages and MMIO are faked.
+    denyOpen=0;
+    showArg=desktopArg=1; mbArg=64; sysArg=16; importArg=2;
+    frontWords[0]=0x636f7265;
+    frontWords[1]=0x80<<10;
+    frontWords[0x80/4]=0x10002;
+    frontWords[0x84/4]=0xfffffff;
+    for(unsigned death=0;death<3;++death) {
+        uid=88;
+        s=new TVKGPU;
+        CHECK(s->start(&pci) && !s->newUserClient(task,nullptr,0,&c));
+        auto request=[&](void *in,unsigned bytes,void *result=nullptr,unsigned n=0){
+            a={};a.scalarOutputCount=1;a.scalarOutput=out;
+            a.structureInput=in;a.structureInputSize=bytes;
+            a.structureOutput=result;a.structureOutputSize=n;
+            return call() ? ~0u : (unsigned)out[0];
+        };
+        CHECK(!request(&ch,sizeof(ch),&cr,sizeof(cr)) && device->show_slots==4);
+        tvk_buffer_create_req source={HEADER(BUFFER_CREATE,tvk_buffer_create_req),5120*832,4096,2,0x70};
+        tvk_import_req host={HEADER(IMPORT,tvk_import_req),userBase,sizeof(displayHost)};
+        tvk_buffer_reply image={},linear={};
+        CHECK(!request(&create,sizeof(create),&bo,sizeof(bo)));
+        CHECK(!request(&source,sizeof(source),&image,sizeof(image)));
+        CHECK(!request(&host,sizeof(host),&linear,sizeof(linear)));
+        OSSymbol keyShow={"TVKPresentV1"};
+        auto identity=new IOMemoryDescriptor;
+        identity->size=sizeof(displayHost);identity->base=userPhys;
+        TVKPresent r={sizeof(TVKPresent),TVK_PRESENT_SHOW,50,42,8192,2,identity};
+        auto pipe=[&](unsigned action=TVK_PRESENT_SHOW) {
+            r.action=action;
+            return s->callPlatformFunction(&keyShow,false,&r,nullptr,nullptr,nullptr);
+        };
+        CHECK(pipe()==kIOReturnUnsupported && identity->refs==2);
+        tvk_show_req begin={HEADER(SHOW,tvk_show_req),1,0,50};
+        begin.action=TVK_SHOW_DROP;
+        auto send=[&](tvk_show_req q){return request(&q,sizeof(q));};
+        CHECK(!send(begin) && send(begin)==TVK_E_BUSY);
+        auto publish=begin;
+        publish.seed=42;publish.width=1280;publish.height=800;
+        publish.action=TVK_SHOW_PUBLISH;publish.handle=image.handle;
+        publish.pitch=5120;publish.tile_mode=0x40;
+        publish.host_handle=linear.handle;publish.stride=8192;
+        CHECK(send(publish)==TVK_E_INVALID); // no producer
+        auto draw=[&](){
+            submit.channel=cr.channel;submit.buffer_count=2;
+            submit.buffers[0]={bo.handle,1};submit.buffers[1]={image.handle,2};
+            a={};a.structureInputDescriptor=&desc;a.scalarOutputCount=1;a.scalarOutput=out;
+            a.structureOutput=&reply;a.structureOutputSize=sizeof(reply);
+            return !call() && !out[0];
+        };
+        CHECK(draw() && send(publish)==TVK_E_BUSY);
+        CHECK(pipe()==kIOReturnBusy && !device->pending); // fence retired, layer still owes publish
+        auto bad=publish;bad.offset=UINT64_MAX-4095;
+        CHECK(send(bad)==TVK_E_INVALID);
+        bad.offset=4096; CHECK(send(bad)==TVK_E_INVALID); // padded last block
+        bad=publish;bad.handle=bo.handle;CHECK(send(bad)==TVK_E_INVALID);
+        bad=publish;bad.handle+=4096;CHECK(send(bad)==TVK_E_INVALID);
+        bad=publish;bad.tile_mode=0x41;CHECK(send(bad)==TVK_E_INVALID);
+        bad=publish;bad.host_handle=bo.handle;CHECK(send(bad)==TVK_E_PERM);
+        dmaMode=8;dmaBadOffset=sizeof(displayHost)-4096;
+        CHECK(send(publish)==TVK_E_PERM); // last physical page
+        dmaMode=0;dmaBadOffset=0;
+        CHECK(!send(publish) && send(publish)==TVK_E_INVALID);
+        auto written=shows;
+        CHECK(pipe()==kIOReturnSuccess && shows==written+1);
+        // Reader consumes the current pixels before another transaction.
+        auto src=arenaWords+((image.gpu_va-GPU_BASE)/4);
+        src[0]=0x10203040;
+        src[(12*64*5120+79*64*64+31*64+60)/4]=0xaabbccdd;
+        src[6]=0x01020304;src[80]=0x05060708;
+        displayHost[0]=0;displayHost[1280]=1;
+        CHECK(!pipe(TVK_PRESENT_CPU) && displayHost[0]==0x10203040);
+        CHECK(displayHost[799*2048+1279]==0xaabbccdd && displayHost[1280]==1);
+        CHECK(displayHost[2048+2]==0x01020304 && displayHost[4*2048+4]==0x05060708); // measured order: words 6 and 80
+        CHECK(pipe()==kIOReturnUnsupported && shows==written+1);
+        auto ready=begin;ready.action=TVK_SHOW_READY;
+        CHECK(!send(ready));
+        ++begin.generation;++publish.generation;
+        CHECK(!send(begin) && send(ready)==TVK_E_NOENT && draw());
+        CHECK(pipe()==kIOReturnBusy && !send(publish));
+        src[0]=0x44332211;
+        if (death==2) {
+            ++begin.generation;
+            CHECK(!send(begin) && pipe()==kIOReturnBusy);
+        }
+        if (!death) {
+            CHECK(!pipe(TVK_PRESENT_CLOSE) && displayHost[0]==0x44332211);
+        }
+        CHECK(!c->clientDied() && displayHost[0]==0x44332211 && identity->refs==1);
+        c->release();identity->release();
+        uid=0;
+        s->stop(&pci);s->release();
+        CHECK(!opens && !tasks && !allocated && !pinned);
+    }
+    showArg=desktopArg=mbArg=sysArg=importArg=0;
+    frontWords[0]=frontWords[1]=0;
     // Last case deliberately pins the fake arena after a changed PTE.
     recoveryArg=1;
     s=new TVKGPU;

@@ -2,7 +2,7 @@
 
 use super::{decode_module, sampler_literals, EnumAttrTable, ModuleTables};
 use crate::budget::Meter;
-use crate::error::Error;
+use crate::error::{Error, InputError, InputErrorKind, Location, VerifyError};
 use crate::ir::{Const, FuncId, Idx, Module, TypeId};
 use crate::{abi, container};
 
@@ -156,6 +156,17 @@ pub fn decode(bitcode: &[u8], m: &mut Meter) -> Result<Decoded, Error> {
 
 /// [`decode`], keeping what `opts` asks for beyond what translation reads.
 pub fn decode_with(bitcode: &[u8], opts: DecodeOptions, m: &mut Meter) -> Result<Decoded, Error> {
+    if bitcode.starts_with(crate::stitch::MAGIC) {
+        return crate::stitch::decode(bitcode, m).map_err(|refusal| match refusal {
+            crate::stitch::Refusal::Air(e) => e,
+            // The library's creation already refused such a graph with its reason.
+            crate::stitch::Refusal::Graph(_) => InputError::new(
+                InputErrorKind::Verify(VerifyError::BadValueRef),
+                Location::container(0),
+            )
+            .into(),
+        });
+    }
     let (_, stream) = container::bitcode_stream(bitcode)?;
     let tables = decode_module(stream, opts, m)?;
     let pointees = PointeeTable::build(&tables, m)?;

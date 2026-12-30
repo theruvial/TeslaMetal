@@ -149,6 +149,11 @@ void faults(const int *alloc,const int *calls) {
  hw.inject=DOWN;
  assert(replay(5)!=0 && dev.s.lost && dev.s.reason==0x200);
  puts("passed stalled GET, missing fence, MMU, substituted PTE, TLB timeout, unowned and read-only copy targets, teardown failure");
+ boot(3); R(0x406800)=0x80000004; /* as the test Mac came up after the panic of 2026-12-30 */
+ assert(!replay(5) && !dev.s.lost);
+ boot(3); R(0x406800)=0x80000014;
+ assert(replay(5)!=0 && dev.s.lost && dev.s.reason==0x106);
+ puts("passed start after a crash and refusal of an unknown residue");
  boot(3);
  int failures=0,deaths=0;
  for (int test=1;test<=7;test++) {

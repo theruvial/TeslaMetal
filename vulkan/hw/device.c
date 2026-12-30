@@ -63,6 +63,12 @@ static int channel_cb(void *p, uint32_t client, uint64_t ref,
     return start(p, client) || gpu_channel_create(p, client, ref, obj, n, cookie);
 }
 
+static int relocate_cb(void *p, uint32_t client, uint64_t cookie, int to_system,
+                       uint64_t *new_cookie, uint64_t *new_va) {
+    if (start(p, client)) return -1;
+    return gpu_relocate(p, client, cookie, to_system, new_cookie, new_va);
+}
+
 static int import_cb(void *p, uint32_t client, uint64_t address, uint64_t size,
                      uint64_t *cookie, uint64_t *va) {
     struct gpu *g = p;
@@ -92,7 +98,7 @@ int gpu_init_limit(struct gpu *g, const struct gpu_io *io, uint32_t level, uint3
         limit != GPU_SHORT_END && limit != GPU_96_END &&
         limit != GPU_128_END && limit != GPU_MAX_END) return TVK_E_INVALID;
     static const struct tvk_ops ops = {
-        alloc_cb, gpu_release, channel_cb, gpu_channel_stop, submit_cb, import_cb
+        alloc_cb, gpu_release, channel_cb, gpu_channel_stop, submit_cb, import_cb, relocate_cb
     };
     /* Stay within the short table until the system probe succeeds. */
     const uint32_t effective = limit > GPU_SHORT_END ? GPU_DIRECT_END : limit;

@@ -64,6 +64,28 @@ class Ownership(unittest.TestCase):
 
 
 class Screen(unittest.TestCase):
+    def test_the_screen_resource_needs_tvkscan_and_nothing_gives_its_memory_back(self):
+        boot = body("kext/TVKAccel.cpp", "static kern_return_t validateParents(")
+        self.assertIn('tvkScan = tvkPipeLevel == 2 && (scan == 1 || scan == 2) ? scan : 0;', boot)
+        ask = body("kext/Display.cpp", "IOAccelMemory *TVKDisplayPipe::initFramebufferResource(")
+        self.assertLess(ask.index("!scanning()"), ask.index("tvkScanoutMemory("))
+        self.assertNotRegex(ask, r"screenInfo|mapScreen|tvkScreen")
+        text = (ROOT/"kext/Objects.h").read_text()
+        self.assertIn("if (screenAt || !backing) return;", text)
+        self.assertLess(text.index("if (screenAt) { address() = screenAt; return true; }"),
+                        text.index("backing = IOBufferMemoryDescriptor::inTaskWithOptions"))
+
+    def test_staged_screen_pictures_hold_back_scheduling_only_under_tvkscan(self):
+        boot = body("kext/TVKAccel.cpp", "bool start(IOService *provider) override")
+        self.assertIn('__atomic_load_n(&tvkScan, __ATOMIC_ACQUIRE)) setProperty("TVKPanelStore", true)', boot)
+        plugin = (ROOT/"plugin/Device.m").read_text()
+        self.assertIn('self && tvkEqual(getprogname(), "WindowServer")', plugin)
+        self.assertIn("if (panelStore) panelStore()", plugin)
+        metal = (ROOT.parent/"metal/TVKMetal.m").read_text()
+        delay = metal[metal.index("- (void)scheduleAfterSubmit:"):metal.index("- (void)completeStores:")]
+        for guard in ("fence&&!started", "__atomic_load_n(&delayPanel", "t->w==1280&&t->h==800", "delayedSchedule=YES"):
+            self.assertIn(guard, delay)
+
     # Source checks: the PC cannot run these kernel paths.
     def test_factories_the_pipe_may_use_hand_back_real_objects(self):
         for name in ("Resource", "SysMemory", "VidMemory", "MemoryMap"):

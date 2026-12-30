@@ -231,6 +231,7 @@ crate metal mod
 crate specialize fn
 crate specialize_dynamic fn
 crate specialize_linked fn
+crate stitch mod
 crate tensor_ops mod
 error AbiError enum(N)
 error Attachment enum(N)
@@ -511,6 +512,14 @@ ir::value ValueId struct(O)
 ir::value ValueIndex struct(O)
 ir::verify Module struct(O)
 metal DataType enum(N)
+stitch Arg enum(E)
+stitch Graph struct(E)
+stitch MAGIC const
+stitch Node struct(E)
+stitch Refusal enum(E)
+stitch check fn
+stitch decode fn
+stitch encode fn
 tensor_ops DESCRIPTOR_BYTES const
 tensor_ops DataType enum(E)
 tensor_ops Descriptor struct(E)

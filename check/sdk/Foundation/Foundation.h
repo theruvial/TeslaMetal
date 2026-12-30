@@ -69,6 +69,7 @@ typedef struct { NSUInteger location,length; } NSRange;
 + (instancetype)arrayWithCapacity:(NSUInteger)n;
 - (void)addObject:(T)o;
 - (void)removeObjectAtIndex:(NSUInteger)i;
+- (void)removeObjectIdenticalTo:(id)o;
 - (void)removeAllObjects;
 - (void)setObject:(T)obj atIndexedSubscript:(NSUInteger)i;
 @end
@@ -179,3 +180,4 @@ size_t dispatch_data_get_size(dispatch_data_t);
 void dispatch_once(dispatch_once_t *,dispatch_block_t);
 void dispatch_async(dispatch_queue_t,dispatch_block_t);
 void dispatch_sync(dispatch_queue_t,dispatch_block_t);
+void dispatch_after(uint64_t,dispatch_queue_t,dispatch_block_t);

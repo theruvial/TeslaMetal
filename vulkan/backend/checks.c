@@ -119,7 +119,7 @@ submit(void *ctx, uint64_t owner, uint64_t seq, const struct tvk_resolved_buffer
    return 0;
 }
 
-static const struct tvk_ops ops = { allocate, release, create, stop, submit, 0 };
+static const struct tvk_ops ops = { allocate, release, create, stop, submit, 0, 0 };
 
 uint32_t mach_task_self(void) { return 99; }
 uint64_t clock_gettime_nsec_np(int clock) { assert(clock == CLOCK_MONOTONIC); return now; }

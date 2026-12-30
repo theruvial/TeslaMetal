@@ -24,6 +24,8 @@ static void observeDetach() {
 }
 extern "C" int bind_real(void *,uint32_t,uint64_t,const tvk_engine_object *,uint32_t,uint64_t *);
 extern "C" int stop_real(void *,uint64_t);
+// This fixture boots with display disabled and never queues a display packet.
+int gpu_show(gpu*,uint64_t,uint32_t,uint32_t){__builtin_trap();}
 int gpu_context(gpu*) {return 0;}
 int gpu_preflight(gpu*) {return 0;}
 int gpu_up(gpu *g) {

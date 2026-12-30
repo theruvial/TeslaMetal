@@ -1,18 +1,19 @@
 # accel-driver: the add-on that lets WindowServer see the GPU
 
-Two parts, on top of the kernel extension and Metal layer in the rest of this repo:
+Three parts, on top of the kernel extension and Metal layer in the rest of this repo:
 
 - `kext/` builds **TVKAccel**, a second kernel extension. It announces the 320M to macOS's accelerator family and gives it a display pipe.
 - `plugin/` builds **TVKAccelMetal**, the bundle macOS's Metal loads. It hands the work to `libTVKMetal.dylib`.
+- `screen/` builds **TVKScreen**, a small screen driver that takes over the running picture. It sets no clock, mode or output.
 
 > **This is the most experimental part of TeslaMetal.** It has frozen and panicked the test Mac. It uses Apple's private kernel classes and only accepts macOS 12.7.6 (21H1320) on a MacBook7,1. Use a spare Mac that holds nothing you'd miss.
 
 ## Where it stands (2026-12-30)
 
-In the private tree, on the test Mac, a logged-in desktop was drawn through this add-on and seen on the MacBook's own display. Windows, menus, scrolling and typing were tried by hand.
+In the private tree, on the test Mac, the GPU draws the whole logged-in desktop through this add-on, seen on the MacBook's own display.
 
-- WindowServer still composes the panel's picture with the processor. The add-on copies the finished picture to the screen. Having the chip do that part is not done.
-- See-through areas can be plain gray on the display, and some title bars turn gray where the pointer moved.
+- A plain moving window ran at about 53 to 56 pictures a second and one with blur at about 34. No tearing was seen by eye.
+- macOS is told there is a hardware pointer. The add-on lays it over the finished picture with the processor.
 - Sleep, mode changes and a second screen don't work or are untested.
 
 This published copy has passed its PC tests only. **It hasn't been built or run on a Mac.**
@@ -55,7 +56,12 @@ Restart once without either argument below, then add them one at a time.
 | `tvkaccel=1` | Start the TVKAccel service |
 | `tvkaccelmetal=1` | Also let Metal load the plug-in |
 | `tvkaccelpipe=1` or `2` | Allow a display pipe. Level 2 also copies frames to the screen. See [DISPLAY.md](DISPLAY.md) |
-| `tvkoff=1` | Keep both drivers off |
+| `tvkflip=1` / `tvklate=1` | The chip copies finished pictures, see the main README and [DISPLAY.md](DISPLAY.md) |
+| `tvkscreen=1` | Let TVKScreen take the screen instead of the boot framebuffer. Build and install it with `screen/build.sh` and `screen/install.sh` |
+| `tvkgl=1` | Name the renderer of the OpenGL that Apple ships on top of Metal |
+| `tvklink=1` | Turn on linked functions and stitched libraries in the Metal layer. Core Image uses both |
+| `tvkstartlog=1` | Log how WindowServer starts on the add-on |
+| `tvkoff=1` | Keep all drivers off |
 
 `sudo build/tvkaccelprobe` shows whether Metal found the device.
 

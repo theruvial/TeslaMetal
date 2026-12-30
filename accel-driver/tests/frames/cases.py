@@ -85,6 +85,32 @@ for n,name in enumerate(names,1):
     if bool(result)!=expect: failures.append(n)
     print('test_'+name, 'pass' if not result else f'failed {result} {lines[result-1].strip()}')
 if patched:
+    for n,name in enumerate("""
+off_a_transaction_behaves_as_before
+a_composed_frame_waits_for_the_other_writer
+an_older_locked_picture_never_covers_a_composed_one
+a_failed_frame_is_owed_and_ends_the_scan_after_20_seconds
+a_plane_resource_is_not_an_empty_update
+a_composed_frame_waits_for_the_beam
+two_window_server_restarts_in_a_minute_end_the_scan
+slow_restarts_do_not_end_the_scan
+a_clipped_pointer_moves_and_restores_the_latest_pixels
+an_early_pipe_retries_without_the_panel_lock
+live_disable_reverts_to_full_cpu_pictures
+an_uncertain_store_never_authorizes_a_read
+a_missing_publication_redraws_every_row
+three_pictures_inside_one_refresh_show_the_newest
+a_changed_mode_retires_the_lease_before_refusal
+a_failed_show_never_requeues_an_older_locked_picture
+the_switch_waits_for_the_pause_between_two_pictures
+a_screen_that_refuses_a_switch_gets_no_more
+a_place_the_panel_has_just_left_is_not_drawn_into
+""".split(),101):
+        lib=load()
+        result=lib.test(n)
+        _ctypes.FreeLibrary(lib._handle)
+        if result: failures.append(n)
+        print('test_'+name, 'pass' if not result else f'failed {result} {lines[result-1].strip()}')
     for compare in (0,1):
         for seed in (17,9031):
             lib=load()

@@ -70,8 +70,10 @@ static int gr_ok(struct gpu *g, int initialized)
 {
     if (faults(g) || rd(g,0x400100)) return 0;
     uint32_t trap=rd(g,0x400108), dispatch=rd(g,0x406800)&0x7fffffff;
-    /* GR power-on residue measured by graphics-on.step. */
-    if ((trap || dispatch) && (initialized || trap!=3 || dispatch!=6)) return 0;
+    /* GR power-on residue: 6 measured by graphics-on.step, 4 on both starts
+     * after the panic of 2026-12-30. upload() acknowledges these like nouveau
+     * and the check after it accepts none. */
+    if ((trap || dispatch) && (initialized || trap!=3 || dispatch>7)) return 0;
     if (initialized && (rd(g,0x400138) || rd(g,0x40013c))) return 0;
     return !(rd(g,0x1100)&8);
 }

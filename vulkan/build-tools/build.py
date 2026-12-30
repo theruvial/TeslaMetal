@@ -1,6 +1,7 @@
 """Plain clang build for a local Tesla ICD, with a separate offline object audit."""
 import sys,re,os,subprocess,argparse
 from pathlib import Path
+from reuse import Reuse
 from concurrent.futures import ThreadPoolExecutor
 
 opts=argparse.ArgumentParser()
@@ -8,6 +9,7 @@ opts.add_argument('--output',type=Path,default=Path('build'))
 opts.add_argument('--cross',action='store_true')
 opts.add_argument('--only',default='')
 opts.add_argument('--retry',action='store_true')
+opts.add_argument('--reuse',action='store_true',help='keep objects whose sources, headers and flags did not change')
 args=opts.parse_args()
 if not args.cross and sys.platform!='darwin':
     sys.exit('Mac required for SDK build. Use --cross for the Windows object check.')
@@ -33,6 +35,14 @@ else:
 sources=sorted(p for d in ['driver','backend','generated','mesa'] for p in Path(d).rglob('*')
                if p.parent != Path('driver/checks') and p.suffix in {'.c','.cpp','.m'} and p.as_posix() not in {'driver/tvk_drm.c','driver/tvk_platform_iokit.c'}
                and (p.parts[0]!='backend' or p.name.startswith('tvk_')) and re.search(args.only,p.as_posix()))
+reuse=None
+if args.reuse:
+    # A compiler or SDK update must rebuild everything. The SDK's own headers are not in the .d files.
+    toolchain=subprocess.check_output([str(tools/'clang.exe') if args.cross else 'clang','--version'],text=True)
+    if not args.cross:
+        toolchain+=subprocess.check_output(['xcrun','--sdk','macosx','--show-sdk-build-version'],text=True)
+    reuse=Reuse(toolchain,['generated','mesa','driver','backend','core']+(['build-tools/standins','build-tools/cxx'] if args.cross else []))
+kept=[]
 def objectpath(p):
     return out/(p.as_posix().replace('/','_')+'.o')
 def compile_source(p):
@@ -48,8 +58,14 @@ def compile_source(p):
     obj=objectpath(p)
     if obj.exists() and args.retry and p.stat().st_mtime_ns<obj.stat().st_mtime_ns:
         return True
-    obj.unlink(missing_ok=True)
     cmd=[compiler]+extra+flags+['-c',str(p),'-o',str(obj)]
+    if reuse:
+        cmd+=['-MMD','-MF',str(obj.with_suffix('.d'))]
+        if reuse.current(obj,cmd):
+            kept.append(p)
+            return True
+    obj.with_suffix('.key').unlink(missing_ok=True)
+    obj.unlink(missing_ok=True)
     if args.cross:
         res=subprocess.run(cmd,capture_output=True)
         obj.with_suffix('.log').write_bytes((' '.join(cmd)+'\n').encode()+res.stderr)
@@ -59,6 +75,7 @@ def compile_source(p):
     else:
         print(p,flush=True)
         subprocess.run(cmd,check=True)
+    if reuse: reuse.record(obj,cmd)
     return True
 
 if not args.only: sources.append(Path("build-tools/probe.c"))
@@ -74,7 +91,7 @@ else:
         except BaseException:
             for job in jobs: job.cancel()
             raise
-print('Compiled',passed,'of',len(sources),flush=True)
+print('Compiled',passed-len(kept),'and kept',len(kept),'of',len(sources),flush=True)
 if passed!=len(sources): sys.exit(1)
 
 if not args.cross:

@@ -55,6 +55,7 @@ public:
         IOAccelLegacySurface::set_id_mode(id, mode);
         TAKE_RESULT(r);
         SAYSOME("id 0x%x mode 0x%x -> 0x%x", id, mode, r);
+        STARTLOG(8, "surface id 0x%x mode 0x%x -> 0x%x", id, mode, r);
         PASS_RESULT(r);
     }
     void set_shape(eIOAccelSurfaceShapeBits bits, unsigned int at, IOAccelDeviceRegion *region,
@@ -83,6 +84,7 @@ public:
         static unsigned swaps;
         const unsigned n = __atomic_add_fetch(&swaps, 1u, __ATOMIC_RELAXED);
         SAYSOME("did submit swap %u %u, number %u", a, b, n);
+        STARTLOG(4, "surface swap %u %u", a, b);
         IOAccelLegacySurface::didSubmitSwap(a, b);
         tvkPaintStroke(capture);
         tvkShow(capture);
@@ -130,6 +132,8 @@ public:
         }
         SAYSOME("lock type %u options 0x%x -> 0x%x depth %u capture %u", unsigned(type), options, r,
                 capture.depth, unsigned(capture.address != 0));
+        STARTLOG(8, "surface lock type %u options 0x%x -> 0x%x, captured %u", unsigned(type), options, r,
+                 unsigned(capture.address != 0));
         PASS_RESULT(r);
     }
     void surface_unlock_options(eLockType type, unsigned int options) override {

@@ -43,6 +43,21 @@ request(tvk_dev_t dev, const struct tvk_hdr *hdr, void *reply, size_t size)
    return request_checked(dev, hdr, reply, size, NULL);
 }
 
+int
+tvk_platform_show(tvk_dev_t dev, uint32_t action, uint32_t surface,
+                  uint32_t seed, uint64_t generation, uint32_t handle,
+                  uint64_t offset, uint32_t pitch, uint32_t tile_mode,
+                  uint32_t host_handle, uint32_t stride)
+{
+   struct tvk_show_req q = {
+      .hdr = HEADER(SHOW, tvk_show_req), .action = action, .surface = surface,
+      .seed = seed, .generation = generation, .handle = handle, .offset = offset,
+      .width = handle ? 1280 : 0, .height = handle ? 800 : 0,
+      .pitch = pitch, .tile_mode = tile_mode, .host_handle = host_handle, .stride = stride
+   };
+   return request(dev, &q.hdr, NULL, 0);
+}
+
 static int
 get_info(tvk_dev_t dev, struct tvk_info_reply *r)
 {

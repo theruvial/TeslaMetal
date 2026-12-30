@@ -186,12 +186,15 @@ def main():
                 if os.environ.get('TVK_PRESSURE') == '1':
                     allowed.add('__tlv_bootstrap')  # worker recursion guard
                 allowed.update({'_flock','_futimens','_fsync','___error'})
+                allowed.update({'_sysctlbyname','_getprogname','_strstr','_OBJC_CLASS_$_MTLLinkedFunctions',
+                    '_OBJC_CLASS_$_MTLFunctionStitchingInputNode','_OBJC_CLASS_$_MTLFunctionStitchingFunctionNode',
+                    '_OBJC_CLASS_$_MTLFunctionStitchingAttributeAlwaysInline','_OBJC_CLASS_$_MTLFunctionStitchingGraph','_OBJC_CLASS_$_NSMutableDictionary'})
                 allowed.update({'_OBJC_CLASS_$_NSCondition','_dispatch_queue_create'})
                 allowed.update("""
                     _IOSurfaceGetWidth _IOSurfaceGetHeight _IOSurfaceGetPlaneCount
                     _IOSurfaceGetBytesPerElement _IOSurfaceGetPixelFormat _IOSurfaceGetAllocSize
                     _IOSurfaceGetBytesPerRow _IOSurfaceGetElementHeight _IOSurfaceGetElementWidth
-                    _IOSurfaceGetID _IOSurfaceLock _IOSurfaceUnlock _IOSurfaceGetBaseAddress _IOSurfaceGetBaseAddressOfPlane _IOSurfaceGetBytesPerElementOfPlane _IOSurfaceGetBytesPerRowOfPlane _IOSurfaceGetElementHeightOfPlane _IOSurfaceGetElementWidthOfPlane _IOSurfaceGetHeightOfPlane _IOSurfaceGetWidthOfPlane _IOSurfaceGetSeed
+                    _IOSurfaceGetID _IOSurfaceLock _IOSurfaceUnlock _IOSurfaceGetBaseAddress _IOSurfaceGetBaseAddressOfPlane _IOSurfaceGetBytesPerElementOfPlane _IOSurfaceGetBytesPerRowOfPlane _IOSurfaceGetElementHeightOfPlane _IOSurfaceGetElementWidthOfPlane _IOSurfaceGetHeightOfPlane _IOSurfaceGetWidthOfPlane _IOSurfaceGetSeed _dispatch_after _dispatch_time _CFBridgingRelease _IOObjectRelease _IORegistryEntryCreateCFProperty _IOServiceGetMatchingService _IOServiceMatching
                 """.split())
                 allowed.update(s for s in rust if s.startswith('_tvk_m2v_'))
                 allowed.update({'_tvk_layer_open','_tvk_layer_close','_tvk_layer_publish'})

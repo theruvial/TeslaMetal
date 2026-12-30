@@ -211,6 +211,12 @@ impl Library {
         })
     }
 
+    /// The library of a stitched module ([`crate::stitch::encode`]): one visible function per
+    /// graph. Linking one of them also needs the functions its graph calls.
+    pub fn stitched(bytes: &[u8]) -> Result<Library, Error> {
+        crate::pipeline::compile::guarded(|| from_module(bytes, container::sha256(bytes)))
+    }
+
     /// The container bytes the library was parsed from (of a universal file, its AIR slice), equal
     /// to them byte for byte: assembled on each call, as the library keeps each module in an
     /// allocation of its own, which its functions share, and the other bytes in one more.

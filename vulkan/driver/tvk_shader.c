@@ -785,10 +785,13 @@ tvk_cadena(nir_builder *b, nir_def *idx, unsigned i, unsigned n, tvk_emite_fn em
 {
    if (i + 1 >= n)
       return emite(b, i, data);
-   nir_push_if(b, nir_ieq_imm(b, idx, i));
-   nir_def *a = emite(b, i, data);
+   /* A tree over [i, n), not a ladder: a pixel passes log2(n) branches instead of up to n-1 (2026-12-30, WindowServer's
+    * blur picks its texture at run time). Unsigned compare, so an index out of range still takes the last one. */
+   const unsigned mid = i + (n - i) / 2;
+   nir_push_if(b, nir_ult_imm(b, idx, mid));
+   nir_def *a = tvk_cadena(b, idx, i, mid, emite, data);
    nir_push_else(b, NULL);
-   nir_def *e = tvk_cadena(b, idx, i + 1, n, emite, data);
+   nir_def *e = tvk_cadena(b, idx, mid, n, emite, data);
    nir_pop_if(b, NULL);
    return a ? nir_if_phi(b, a, e) : NULL;
 }
@@ -809,10 +812,11 @@ tvk_cadena_multi(nir_builder *b, nir_def *idx, unsigned i, unsigned n,
       return;
    }
    nir_def *a[TVK_GRP_MAX], *e[TVK_GRP_MAX];
-   nir_push_if(b, nir_ieq_imm(b, idx, i));
-   emite(b, i, data, a);
+   const unsigned mid = i + (n - i) / 2; /* as in tvk_cadena */
+   nir_push_if(b, nir_ult_imm(b, idx, mid));
+   tvk_cadena_multi(b, idx, i, mid, emite, data, nouts, a);
    nir_push_else(b, NULL);
-   tvk_cadena_multi(b, idx, i + 1, n, emite, data, nouts, e);
+   tvk_cadena_multi(b, idx, mid, n, emite, data, nouts, e);
    nir_pop_if(b, NULL);
    for (unsigned k = 0; k < nouts; k++)
       outs[k] = a[k] ? nir_if_phi(b, a[k], e[k]) : NULL;
