@@ -20,6 +20,7 @@ xcrun clang "${cpu[@]}" "${user[@]}" -bundle -Wl,-undefined,dynamic_lookup \
     -framework IOSurface plugin/Device.m plugin/Answers.m plugin/Constants.m -o "$p/Contents/MacOS/TVKAccelMetal"
 xcrun clang "${cpu[@]}" "${user[@]}" probe/main.m -o build/tvkaccelprobe
 xcrun clang "${cpu[@]}" probe/desktop.c -framework IOKit -framework CoreFoundation -o build/tvkacceldesktop
+xcrun clang "${cpu[@]}" probe/photo.c -framework IOKit -framework CoreFoundation -o build/tvkphoto
 xcrun clang++ "${cpu[@]}" -std=c++14 -O2 -mkernel -fapple-kext -fno-exceptions \
     -fno-rtti -fno-stack-protector -fno-common -nostdinc -DKERNEL -DNM_ERA=1200 \
     -I"$headers" -isystem "$resource/include" -Xclang -fdump-vtable-layouts -c kext/TVKAccel.cpp -o build/TVKAccel.o >build/layout.txt

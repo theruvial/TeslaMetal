@@ -70,8 +70,12 @@ public:
         IOAccelLegacyDisplayMachine::found_framebuffer(fb);
         IOLog("TVKAccel display machine: found a framebuffer, count %u\n", getFramebufferCount());
     }
-    bool displayModeWillChange() override { TRACE(); return tvkLive(); }
-    bool displayModeDidChange() override { TRACE(); return tvkLive(); }
+    bool isCurrentFramebufferModeAcceleratorBacked(unsigned at) override {
+        const bool base = IOAccelLegacyDisplayMachine::isCurrentFramebufferModeAcceleratorBacked(at);
+        return tvkPanelAnswer(2, at, base);
+    }
+    bool displayModeWillChange() override { TRACE(); tvkInvalidateRows(); return tvkLive(); }
+    bool displayModeDidChange() override { TRACE(); tvkInvalidateRows(); return tvkLive(); }
     bool initFramebufferResource(unsigned a, unsigned b, IOFramebuffer *fb, IOAccelResource2 *res) override {
         TRACE();
         return tvkLive() && IOAccelLegacyDisplayMachine::initFramebufferResource(a, b, fb, res);

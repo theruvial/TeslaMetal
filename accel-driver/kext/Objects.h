@@ -18,11 +18,11 @@ class TVKResource : public IOAccelResource2 {
 public:
     void rebuildPagingBuffer() override {}
     uint64_t getLevelOffset(unsigned char, unsigned char, int *pitch) override {
-        if (pitch) *pitch = 0;
+        if (pitch) *pitch = rowBytes;
         return 0;
     }
     uint64_t getBackingLevelOffset(unsigned char, unsigned char, int *pitch) override {
-        if (pitch) *pitch = 0;
+        if (pitch) *pitch = rowBytes;
         return 0;
     }
     uint64_t calculateIOSurfaceDeviceCacheVRAMBytes(unsigned long long *bytes,
@@ -37,6 +37,9 @@ public:
         if (offset) *offset = 0;
         return nullptr;
     }
+    // A surface buffer's row length, else 0. The family hands it to whoever locks the surface. While it was 0
+    // WindowServer wrote all 800 rows of its screen on top of each other (2026-12-29 17:18).
+    int rowBytes;
 };
 OSDefineMetaClassAndStructors(TVKResource, IOAccelResource2)
 
@@ -101,3 +104,7 @@ public:
     bool updateGPUPageTable() override { return tvkLive(); }
 };
 OSDefineMetaClassAndStructors(TVKMemoryMap, IOAccelMemoryMap)
+
+void tvkSetRow(IOAccelResource2 *resource, unsigned bytes) {
+    if (auto ours = OSDynamicCast(TVKResource, resource)) ours->rowBytes = int(bytes);
+}
