@@ -1144,7 +1144,12 @@ fn heap_array(
             let u32_ = mb.uint_ty(32)?;
             let len = mb.scalar_const(
                 u32_,
-                u64::from(crate::device::TESLA_FIXED_TEXTURES),
+                // Tesla fixed-bindings mode: storage images share g[] with buffers.
+                u64::from(if class.access == ImageAccess::Storage {
+                    crate::device::TESLA_STORAGE
+                } else {
+                    crate::device::TESLA_FIXED_TEXTURES
+                }),
             )?;
             mb.ty(SType::Array {
                 elem: ty,

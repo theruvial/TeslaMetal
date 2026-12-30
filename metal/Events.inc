@@ -10,7 +10,7 @@
     NSMutableArray *notifications;
     uint64_t current;
 }
-- (BOOL)reach:(uint64_t)value;
+- (BOOL)reach:(uint64_t)value budget:(double *)remaining;
 - (void)setSignaledValue:(uint64_t)value;
 - (uint64_t)signaledValue;
 - (void)listen:(MTLSharedEventListener *)listener value:(uint64_t)value block:(MTLSharedEventNotificationBlock)block;
@@ -50,19 +50,25 @@ typedef BOOL (^TVNotify)(uint64_t);
     if(!send(current))[notifications addObject:send];
     [lock unlock];
 }
-- (BOOL)reach:(uint64_t)value{
+- (BOOL)reach:(uint64_t)value budget:(double *)remaining{
     // A later GPU submission cannot unblock this FIFO. Bound a missing
     // host signal to keep one malformed command from freezing the channel.
     [lock lock];
-    if([self isKindOfClass:[TVShared class]]){
-        NSDate *deadline=[NSDate dateWithTimeIntervalSinceNow:5];
+    if(current<value&&*remaining>0&&[self isKindOfClass:[TVShared class]]){
+        double start=CACurrentMediaTime();
+        NSDate *deadline=[NSDate dateWithTimeIntervalSinceNow:*remaining];
         while(current<value&&[lock waitUntilDate:deadline]){}
+        *remaining-=CACurrentMediaTime()-start;
     }
     BOOL ok=current>=value;
     [lock unlock];return ok;
 }
 @end
 @implementation TVShared
+- (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)ms{
+    double seconds=ms/1000.0;
+    return [self reach:value budget:&seconds];
+}
 - (MTLSharedEventHandle *)newSharedEventHandle{return refuse(NULL,@"cannot export process-local event");}
 - (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value block:(MTLSharedEventNotificationBlock)block{
     [self listen:listener value:value block:block];

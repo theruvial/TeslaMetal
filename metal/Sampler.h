@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Match metal2vulkan's SamplerWord. Nearest ties round down on its 1/64 grid.
+static int tvNormalizedDraw(unsigned required,unsigned valid,unsigned pixels){
+    return required&&(valid&required)==required&&!(pixels&required);
+}
 static unsigned samplerLevel(float level){
     return !(level>0)?0:level>=15?15:((unsigned)(level*64)+31)/64;
 }

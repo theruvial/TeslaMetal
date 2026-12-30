@@ -57,10 +57,12 @@ static int pipelineKey(Digest *key,TVFunction *v,TVFunction *f,const TVKRender *
 }
 static BOOL pipelinePair(VkPipelineCache cache,VkGraphicsPipelineCreateInfo ci,TVRenderState *p,
                          VkResult *failResult,const char **failStep){
+    watchPhase("fill",0);
     VkResult result=vkCreateGraphicsPipelines(gpu,cache,1,&ci,NULL,&p->pipeline);
     if(result){*failResult=result;*failStep="graphics pipeline";return NO;}
     VkPipelineRasterizationStateCreateInfo wire=*ci.pRasterizationState;
     wire.polygonMode=VK_POLYGON_MODE_LINE;ci.pRasterizationState=&wire;
+    watchPhase("wire",0);
     result=vkCreateGraphicsPipelines(gpu,cache,1,&ci,NULL,&p->wire);
     if(!result)return YES;
     *failResult=result;*failStep="wireframe pipeline";
@@ -76,6 +78,7 @@ static BOOL compilePair(int dir,Digest key,VkGraphicsPipelineCreateInfo ci,TVRen
         quick.flags|=VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
         if(pipelinePair(shaderCache,quick,p,failResult,failStep))return YES;
     }
+    watchPhase("cache-read",0);
     size_t n=0;
     void *bytes=cacheRead(dir,key,&n);
     if(bytes&&!sameCacheDevice(&cacheDevice,bytes,n)){free(bytes);bytes=NULL;n=0;}
@@ -86,6 +89,7 @@ static BOOL compilePair(int dir,Digest key,VkGraphicsPipelineCreateInfo ci,TVRen
     free(bytes);
     if(result)return pipelinePair(shaderCache,ci,p,failResult,failStep);
     BOOL ok=pipelinePair(local,ci,p,failResult,failStep);
+    watchPhase("cache-merge-write-destroy",0);
     if(ok){
         if(shaderCache)vkMergePipelineCaches(gpu,shaderCache,1,&local);
         size_t size=0;

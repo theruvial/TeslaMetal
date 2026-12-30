@@ -122,8 +122,8 @@ pub unsafe extern "C" fn tvk_m2v_open(data: *const u8, len: usize, error: *mut c
         let mut functions = vec![];
         let budget = budget();
         for (i, f) in library.functions().enumerate() {
-            if i >= 1024 {
-                return Err("library exceeds 1024 functions".into());
+            if i >= 16384 {
+                return Err("library exceeds 16384 functions".into());
             }
             let name = CString::new(f.name)?;
             let reflection = CString::new(serde_json::to_vec(
@@ -209,9 +209,6 @@ unsafe fn constants(list: *const Constant, n: usize) -> Result<FunctionConstantV
     }
     Ok(values)
 }
-unsafe fn source(lib: *const Lib, index: usize) -> Result<StageSource> {
-    specialized(lib, index, ptr::null(), 0)
-}
 unsafe fn specialized(
     lib: *const Lib,
     index: usize,
@@ -251,6 +248,44 @@ pub unsafe extern "C" fn tvk_m2v_render_constants(
 }
 
 // Keep the original descriptor size for callers built against ABI 1.
+#[no_mangle]
+pub unsafe extern "C" fn tvk_m2v_normalized(
+    original: *const Pipe,
+    v: *const Lib,
+    vi: usize,
+    vc: *const Constant,
+    nvc: usize,
+    f: *const Lib,
+    fi: usize,
+    fc: *const Constant,
+    nfc: usize,
+    r: *const Render,
+    formats: *const [u32; 8],
+    error: *mut c_char,
+) -> *mut Pipe {
+    let Some(base) = original.as_ref() else { return ptr::null_mut() };
+    let (candidate, mask) = metal2vulkan::normalized_fragment(|| {
+        tvk_m2v_render_targets(v, vi, vc, nvc, f, fi, fc, nfc, r, formats, error)
+    });
+    let Some(alt) = candidate.as_ref() else { return ptr::null_mut() };
+    let mut checked = 0u32;
+    for &[stage, _, size, kind, slot, _, _] in &base.push {
+        if stage == 16 && kind == 3 && size == 8 && slot < 31 {
+            checked |= 1 << slot;
+        }
+    }
+    // Reuse the original layout, immutable resources and draw bindings.
+    if mask == 0 || mask & !checked != 0 || base.push != alt.push
+        || base.bindings != alt.bindings || base.ranges != alt.ranges
+        || base.spec != alt.spec || base.json != alt.json
+        || alt.view.fragment.bytes >= base.view.fragment.bytes
+    {
+        tvk_m2v_free(candidate);
+        return ptr::null_mut();
+    }
+    candidate
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn tvk_m2v_render_targets(
     v: *const Lib,
@@ -317,9 +352,29 @@ pub unsafe extern "C" fn tvk_m2v_compute(
     index: usize,
     error: *mut c_char,
 ) -> *mut Pipe {
+    tvk_m2v_compute_constants(lib, index, ptr::null(), 0, ptr::null_mut(), error)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tvk_m2v_compute_constants(
+    lib: *const Lib,
+    index: usize,
+    values: *const Constant,
+    count: usize,
+    limits: *mut [u32; 3],
+    error: *mut c_char,
+) -> *mut Pipe {
     guarded(error, || {
-        let d = ComputePipelineDescriptor::new(source(lib, index)?);
+        let d = ComputePipelineDescriptor::new(specialized(lib, index, values, count)?);
         let p = profile::device()?.compile_compute_pipeline(&d, &budget())?;
+        if let Some(out) = limits.as_mut() {
+            let info = &p.metal_info;
+            *out = [
+                info.max_total_threads_per_threadgroup.min(512),
+                info.thread_execution_width,
+                info.static_threadgroup_memory_length,
+            ];
+        }
         make_pipe(
             vec![p.stage],
             p.layout,
@@ -355,7 +410,7 @@ fn heap_masks(stages: &[StageModule]) -> Result<[u32; 7]> {
         for (binding, set) in decorations.values() {
             if *set == Some(1) {
                 let b = binding.ok_or("missing heap binding")?;
-                if !matches!(b, 0 | 2) {
+                if !matches!(b, 0 | 2) && !(b == 1 && stage.stage == vk::ShaderStage::COMPUTE) {
                     return Err(format!("unsupported heap binding {b}").into());
                 }
                 masks[b as usize] |= stage.stage.as_raw();
@@ -467,7 +522,17 @@ fn make_pipe(
                 SlotGuestBase(s) => (
                     match s.class {
                         SlotClass::Buffer => 1,
-                        SlotClass::Texture => 2,
+                        SlotClass::Texture => match interface.slots.get(&s) {
+                            Some(SlotInterface::Texture(t)) if t.storage => {
+                                if mask != 32 || t.access.read || !t.access.write ||
+                                    t.texture_type != metal::TextureType::Type2D ||
+                                    t.sampled_type != SampledType::Float {
+                                    return Err("need write-only float 2D compute storage image".into());
+                                }
+                                15
+                            }
+                            _ => 2,
+                        },
                         SlotClass::Sampler => 3,
                     },
                     s.index,
@@ -573,6 +638,8 @@ fn make_pipe(
                     _ => return Err("unknown axis".into()),
                 },
                 SpecKey::FlatLocalSize => 4,
+                SpecKey::TgLength(slot) if slot < 31 => 5 + slot,
+                SpecKey::MultiRegion if s.stage == vk::ShaderStage::COMPUTE => 36,
                 SpecKey::DeepThreadgroup | SpecKey::MultiRegion if c.default == 0 => continue,
                 // Off by default, and off is right for lines and triangles. A point of size 0
                 // is then drawn instead of skipped.

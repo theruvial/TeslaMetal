@@ -224,7 +224,7 @@ impl Device {
             StageSource::Function(f) => (
                 0,
                 *self
-                    .function_compile_key(f, &LoweringInputs::default())
+                    .function_compile_key(f, &LoweringInputs::new())
                     .digest(),
             ),
             StageSource::Compiled(c) => (1, *c.key().digest()),
@@ -489,7 +489,7 @@ impl Device {
             StageSource::Compiled(c) => {
                 return Ok(VertexSide {
                     stage: StageInputs {
-                        inputs: LoweringInputs::default(),
+                        inputs: LoweringInputs::new(),
                         writes: raw_indices_written(c.artifact()),
                         varyings: varyings_written(c.artifact()),
                         uniform: uniform_written(c.artifact()),

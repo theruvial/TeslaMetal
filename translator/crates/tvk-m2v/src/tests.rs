@@ -44,6 +44,20 @@ fn render_targets(v: &str, f: &str, formats: Option<[u32; 8]>) {
         } else {
             tvk_m2v_render(vertex, 0, fragment, 0, &desc, err.as_mut_ptr())
         };
+        if f == "texture" && formats.is_none() {
+            assert!(!p.is_null());
+            let alt = tvk_m2v_normalized(p, vertex, 0, ptr::null(), 0, fragment, 0,
+                ptr::null(), 0, &desc, ptr::null(), err.as_mut_ptr());
+            assert!(!alt.is_null(), "normalized variant missing");
+            let fast = &*tvk_m2v_output(alt);
+            assert!(fast.fragment.bytes < (*tvk_m2v_output(p)).fragment.bytes);
+            assert_eq!(heap_indices(&fast.fragment), [(0, Some(0)), (2, Some(1))]);
+            let again = tvk_m2v_render(vertex, 0, fragment, 0, &desc, err.as_mut_ptr());
+            assert!(!again.is_null());
+            assert_eq!((*tvk_m2v_output(again)).fragment.bytes, (*tvk_m2v_output(p)).fragment.bytes);
+            tvk_m2v_free(again);
+            tvk_m2v_free(alt);
+        }
         tvk_m2v_close(vertex);
         tvk_m2v_close(fragment);
         assert!(!p.is_null(), "{:?}", CStr::from_ptr(err.as_ptr()));
@@ -57,6 +71,12 @@ fn render_targets(v: &str, f: &str, formats: Option<[u32; 8]>) {
             assert_eq!(*o.push, [1, 0, 8, 1, 1, 16, 64]);
         }
         if f == "texture" {
+            // Tesla has no extended-range format. Decoding one after every sample made this
+            // shader 872 bytes and a full-screen draw five times slower (2026-12-30).
+            let words = std::slice::from_raw_parts(o.fragment.words, o.fragment.bytes / 4);
+            for constant in [65536f32.to_bits(), (-65536f32).to_bits()] {
+                assert!(!words.contains(&constant), "extended-range decode in a plain sample");
+            }
             assert_eq!(o.nbinding, 2);
             assert_eq!(*o.bindings, [1, 0, 2, 15, 16, u32::MAX]);
             assert_eq!(*o.bindings.add(1), [1, 2, 0, 16, 16, u32::MAX]);
@@ -77,7 +97,7 @@ fn cube_translates() {
     render("cube", "color")
 }
 #[test]
-fn texture_translates() {
+fn normalized_texture_is_smaller_and_does_not_change_the_pixel_fallback() {
     render("flat", "texture")
 }
 #[test]
@@ -92,12 +112,48 @@ fn malformed_input_returns_an_error() {
 }
 
 #[test]
+fn kernel_samples_a_texture_with_a_runtime_sampler() {
+    unsafe {
+        let data = std::fs::read("../../../metal/tests/fetch.air").unwrap();
+        let kernel = open(&data, "fetch_k", 3);
+        let mut err = [0; 1024];
+        let p = tvk_m2v_compute(kernel, 0, err.as_mut_ptr());
+        tvk_m2v_close(kernel);
+        assert!(!p.is_null(), "{:?}", CStr::from_ptr(err.as_ptr()));
+        let o = &*tvk_m2v_output(p);
+        let bindings = std::slice::from_raw_parts(o.bindings, o.nbinding);
+        assert!(bindings.contains(&[1, 0, 2, 15, 32, u32::MAX]));
+        assert!(bindings.contains(&[1, 2, 0, 16, 32, u32::MAX]));
+        tvk_m2v_free(p);
+    }
+}
+#[test]
+fn write_only_image_uses_four_storage_descriptors() {
+    unsafe {
+        let data = std::fs::read("../../../metal/tests/paint.air").unwrap();
+        let kernel = open(&data, "paint_k", 3);
+        let mut err = [0; 1024];
+        let p = tvk_m2v_compute(kernel, 0, err.as_mut_ptr());
+        tvk_m2v_close(kernel);
+        assert!(!p.is_null(), "{:?}", CStr::from_ptr(err.as_ptr()));
+        let o = &*tvk_m2v_output(p);
+        assert_eq!(o.nbinding, 1);
+        assert_eq!(*o.bindings, [1, 1, 3, 4, 32, u32::MAX]);
+        assert!(std::slice::from_raw_parts(o.push, o.npush).iter().any(|f| f[3] == 15));
+        tvk_m2v_free(p);
+    }
+}
+#[test]
 fn kernel_translates() {
     unsafe {
         let data = std::fs::read("../../../metal/tests/fill.air").unwrap();
         let kernel = open(&data, "fill_k", 3);
         let mut err = [0; 1024];
-        let p = tvk_m2v_compute(kernel, 0, err.as_mut_ptr());
+        let bad = tvk_m2v_compute_constants(kernel, 0, ptr::null(), 1, ptr::null_mut(), err.as_mut_ptr());
+        assert!(bad.is_null());
+        let mut limits = [0; 3];
+        let p = tvk_m2v_compute_constants(kernel, 0, ptr::null(), 0, &mut limits, err.as_mut_ptr());
+        assert_eq!(limits, [512, 32, 0]);
         tvk_m2v_close(kernel);
         assert!(!p.is_null(), "{:?}", CStr::from_ptr(err.as_ptr()));
         let o = &*tvk_m2v_output(p);

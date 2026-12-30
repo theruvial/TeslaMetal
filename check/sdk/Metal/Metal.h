@@ -2,6 +2,12 @@
 #import <IOSurface/IOSurface.h>
 @class MTLSharedEventHandle, MTLRenderPipelineReflection;
 typedef NSUInteger MTLPurgeableState, MTLRenderStages, MTLBarrierScope;
+typedef NSUInteger MTLResourceUsage, MTLVisibilityResultMode, MTLStoreActionOptions, MTLCommandBufferErrorOption;
+enum { MTLVisibilityResultModeDisabled=0, MTLCommandBufferErrorOptionNone=0 };
+typedef uint8_t MTLTextureSwizzle;
+enum { MTLTextureSwizzleRed=2, MTLTextureSwizzleGreen=3, MTLTextureSwizzleBlue=4, MTLTextureSwizzleAlpha=5 };
+typedef struct { MTLTextureSwizzle red, green, blue, alpha; } MTLTextureSwizzleChannels;
+@protocol MTLLogContainer; @class MTLBlitPassDescriptor;
 enum { MTLBarrierScopeBuffers=1, MTLBarrierScopeTextures=2, MTLBarrierScopeRenderTargets=4 };
 enum {MTLPurgeableStateKeepCurrent=1,MTLPurgeableStateNonVolatile,MTLPurgeableStateVolatile,MTLPurgeableStateEmpty};
 enum {MTLRenderStageVertex=1,MTLRenderStageFragment=2,MTLHeapTypeAutomatic=0};
@@ -20,7 +26,7 @@ enum { MTLPixelFormatInvalid=0, MTLPixelFormatA8Unorm=1, MTLPixelFormatR8Unorm=1
 MTLPixelFormatRG8Unorm=30, MTLPixelFormatR32Float=55, MTLPixelFormatRG16Unorm=60, MTLPixelFormatRG16Float=65, MTLPixelFormatRGBA8Unorm=70,
 MTLPixelFormatRGBA8Unorm_sRGB=71, MTLPixelFormatBGRA8Unorm=80, MTLPixelFormatBGRA8Unorm_sRGB=81, MTLPixelFormatRGB10A2Unorm=90,
 MTLPixelFormatRG11B10Float=92, MTLPixelFormatBGR10A2Unorm=94, MTLPixelFormatRGBA16Unorm=110, MTLPixelFormatRGBA16Float=115,
-MTLPixelFormatRGBA32Float=125, MTLPixelFormatDepth16Unorm=250, MTLPixelFormatDepth32Float=252, MTLPixelFormatStencil8=253, MTLPixelFormatDepth32Float_Stencil8=260 };
+MTLPixelFormatRG32Float=105, MTLPixelFormatRGBA32Float=125, MTLPixelFormatDepth16Unorm=250, MTLPixelFormatDepth32Float=252, MTLPixelFormatStencil8=253, MTLPixelFormatDepth32Float_Stencil8=260 };
 typedef NSUInteger MTLTextureType;
 enum { MTLTextureType1D, MTLTextureType2D, MTLTextureType2DArray, MTLTextureType2DMultisample, MTLTextureType3D, MTLTextureTypeCube };
 typedef NSUInteger MTLTextureUsage;
@@ -243,7 +249,45 @@ typedef void (^MTLSharedEventNotificationBlock)(id<MTLSharedEvent>,uint64_t);
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)n options:(MTLResourceOptions)o;
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d;
 @end
+@class MTLFunctionConstantValues;
+typedef NSUInteger MTLDispatchType;
+enum { MTLDispatchTypeSerial=0,MTLPipelineOptionArgumentInfo=1 };
+enum { MTLDataTypeNone=0,MTLDataTypeStruct=1,MTLDataTypeFloat=3,MTLDataTypeHalf=16,MTLDataTypeInt=29,MTLDataTypeUInt=33 };
+typedef MTLComputePipelineReflection *__autoreleasing MTLAutoreleasedComputePipelineReflection;
+@interface MTLFunctionDescriptor:NSObject
+@property(copy) NSString *name,*specializedName;
+@property NSUInteger options;
+@property(copy) NSArray *binaryArchives;
+@property(copy) MTLFunctionConstantValues *constantValues;
+@end
+@interface MTLComputePassDescriptor:NSObject
+@property MTLDispatchType dispatchType;
+@end
+typedef NSUInteger MTLAttributeFormat;
+enum { MTLAttributeFormatInvalid = 0 };
+@interface MTLAttributeDescriptor : NSObject
+@property MTLAttributeFormat format;
+@end
+@interface MTLAttributeDescriptorArray : NSObject
+- (MTLAttributeDescriptor *)objectAtIndexedSubscript:(NSUInteger)i;
+@end
+@interface MTLStageInputOutputDescriptor : NSObject
+@property (readonly) MTLAttributeDescriptorArray *attributes;
+@end
+@interface MTLComputePipelineDescriptor:NSObject
+@property(strong) id<MTLFunction> computeFunction;
+@property(copy) NSString *label;
+@property(copy) NSArray *binaryArchives;
+@property(strong) id stageInputDescriptor;
+@property BOOL supportIndirectCommandBuffers,threadGroupSizeIsMultipleOfThreadExecutionWidth;
+@property NSUInteger maxTotalThreadsPerThreadgroup;
+@end
+@interface MTLComputePipelineReflection:NSObject
+@property(readonly) NSArray *arguments;
+@end
 @protocol MTLDevice <NSObject>
+- (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)o reflection:(MTLAutoreleasedComputePipelineReflection *)r error:(NSError **)err;
+- (void)newComputePipelineStateWithFunction:(id<MTLFunction>)f options:(MTLPipelineOption)o completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)done;
 - (id<MTLEvent>)newEvent;
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)n options:(MTLResourceOptions)o;
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)d;
@@ -262,6 +306,7 @@ typedef void (^MTLSharedEventNotificationBlock)(id<MTLSharedEvent>,uint64_t);
 - (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)n;
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)n options:(MTLResourceOptions)o;
 - (id<MTLBuffer>)newBufferWithBytes:(const void *)p length:(NSUInteger)n options:(MTLResourceOptions)o;
+- (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)p length:(NSUInteger)n options:(MTLResourceOptions)o deallocator:(void (^)(void *,NSUInteger))d;
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d;
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)d;
 - (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)d;
@@ -319,6 +364,7 @@ NSArray<id<MTLDevice>> *MTLCopyAllDevices(void);
     levels:(NSRange)l slices:(NSRange)s;
 @end
 @protocol MTLLibrary <NSObject>
+- (id<MTLFunction>)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d error:(NSError **)err;
 @property(readonly) id<MTLDevice> device;
 @property(copy) NSString *label;
 @property(readonly) NSArray<NSString *> *functionNames;
@@ -343,6 +389,7 @@ NSArray<id<MTLDevice>> *MTLCopyAllDevices(void);
 @property(readonly) NSString *label;
 @end
 @protocol MTLComputePipelineState <NSObject>
+@property(readonly) NSUInteger maxTotalThreadsPerThreadgroup,threadExecutionWidth,staticThreadgroupMemoryLength;
 @property(readonly) id<MTLDevice> device;
 @property(readonly) NSString *label;
 @end
@@ -384,6 +431,8 @@ typedef void (^MTLDrawablePresentedHandler)(id<MTLDrawable>);
 - (void)presentDrawable:(id<MTLDrawable>)d;
 @end
 @protocol MTLCommandEncoder <NSObject>
+- (void)pushDebugGroup:(NSString *)s;
+- (void)popDebugGroup;
 @property(readonly) id<MTLDevice> device;
 @property(copy) NSString *label;
 - (void)endEncoding;
@@ -454,8 +503,20 @@ typedef void (^MTLDrawablePresentedHandler)(id<MTLDrawable>);
 @end
 
 @protocol MTLComputeCommandEncoder <MTLCommandEncoder>
+- (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i;
+- (void)setSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i;
+- (void)setBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i;
+- (void)setBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i;
+- (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i;
+- (void)memoryBarrierWithScope:(MTLBarrierScope)s;
+- (void)updateFence:(id<MTLFence>)f;
+- (void)waitForFence:(id<MTLFence>)f;
+- (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)o threadsPerThreadgroup:(MTLSize)l;
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index;
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state;
 - (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)size;
 - (void)dispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)size;
+@end
+@interface MTLCommandBufferDescriptor : NSObject
+@property BOOL retainedReferences;
 @end

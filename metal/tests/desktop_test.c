@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <vulkan/vulkan_core.h>
 #include "../CacheIdentity.h"
+#include "../DescriptorReuse.h"
 #include <math.h>
 
 static void test_surface_stride_cannot_escape_allocation(void){
@@ -93,7 +94,59 @@ static void test_reduction_averages_channels_and_clips_partial_blocks(void){
     words[5]=(1u<<16)|103;assert(tvNeedsFullImage(words,sizeof words));
     words[5]=0;assert(tvNeedsFullImage(words,sizeof words));
 }
+static void test_descriptor_reuse_requires_identical_layout_and_all_slots(void){
+    TVDescriptorSnapshot prior={0};
+    VkDescriptorImageInfo images[15]={0},samplers[16]={0};
+    VkPipelineLayout layout=(VkPipelineLayout)(uintptr_t)1;
+    assert(!tvSameDescriptors(&prior,layout,images,samplers));
+    tvRememberDescriptors(&prior,layout,images,samplers);
+    assert(tvSameDescriptors(&prior,layout,images,samplers));
+    assert(!tvSameDescriptors(&prior,(VkPipelineLayout)(uintptr_t)2,images,samplers));
+    images[14].imageView=(VkImageView)(uintptr_t)3;
+    assert(!tvSameDescriptors(&prior,layout,images,samplers));
+    tvRememberDescriptors(&prior,layout,images,samplers);
+    samplers[15].sampler=(VkSampler)(uintptr_t)4;
+    assert(!tvSameDescriptors(&prior,layout,images,samplers));
+    tvRememberDescriptors(&prior,layout,images,samplers);
+    assert(tvSameDescriptors(&prior,layout,images,samplers));
+    images[0].imageLayout=VK_IMAGE_LAYOUT_GENERAL;
+    assert(!tvSameDescriptors(&prior,layout,images,samplers));
+}
+
+#include "../Grid.h"
+static void test_ragged_dispatch_covers_every_thread_once(void){
+    TVBox b[8];
+    uint64_t t[]={11,7,3};
+    uint32_t l[]={4,3,2};
+    unsigned char hits[3][7][11]={0};
+    int n=tvSplitGrid(t,l,b);
+    assert(n==8);
+    for(int i=0;i<n;i++){
+        TVBox a=b[i];
+        for(unsigned z=0;z<a.groups[2]*a.size[2];z++)
+        for(unsigned y=0;y<a.groups[1]*a.size[1];y++)
+        for(unsigned x=0;x<a.groups[0]*a.size[0];x++){
+            unsigned X=x+4*a.base[0],Y=y+3*a.base[1],Z=z+2*a.base[2];
+            assert(X<11&&Y<7&&Z<3&&!hits[Z][Y][X]++);
+        }
+    }
+    for(unsigned i=0;i<sizeof hits;i++)assert(((unsigned char *)hits)[i]==1);
+    t[0]=0;assert(tvSplitGrid(t,l,b)==0);
+    t[0]=UINT64_MAX;assert(tvSplitGrid(t,l,b)<0);
+    t[0]=4;l[0]=0;assert(tvSplitGrid(t,l,b)<0);
+}
+static void test_a_pixel_sampler_or_missing_slot_keeps_the_general_program(void){
+    unsigned both=1u|(1u<<30);
+    assert(tvNormalizedDraw(both,both,0));
+    assert(!tvNormalizedDraw(both,both,1u<<30));
+    assert(!tvNormalizedDraw(both,1,0));
+    assert(!tvNormalizedDraw(0,0,0));
+    assert(tvNormalizedDraw(both,both,2));
+}
 int main(void){
+    test_a_pixel_sampler_or_missing_slot_keeps_the_general_program();
+    test_descriptor_reuse_requires_identical_layout_and_all_slots();
+    test_ragged_dispatch_covers_every_thread_once();
     test_import_requires_whole_aligned_pages_and_valid_pitch();
     test_reduction_averages_channels_and_clips_partial_blocks();
     test_truncated_and_foreign_cache_headers_are_ignored();

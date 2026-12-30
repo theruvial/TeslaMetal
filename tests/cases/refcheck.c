@@ -49,6 +49,30 @@ static int solid(const uint8_t *im, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
 }
 static uint8_t B(double x) { return byte_of(x); }
 
+/* Independent painter for the desktop draw lists: scan the list
+ * BACKWARDS and take the first rectangle covering the pixel - the
+ * same documented painter's order, formulated the other way round,
+ * sharing no code with ref3.h's forward scan. `upto` limits the
+ * scan to a prefix of the list (the screenshot case's stages). */
+static void render_rev(const struct tvk_case *c, unsigned upto, uint8_t *out)
+{
+    for (int y = 0; y < TVK_H; y++) for (int x = 0; x < TVK_W; x++) {
+        uint8_t *dst = out + (y * TVK_W + x) * 4;
+        bytes_of(c->f, dst);
+        unsigned n = c->data_len / 8;
+        if (upto < n) n = upto;
+        for (unsigned k = n; k-- > 0;) {
+            const uint8_t *d = c->data + 8 * k;
+            if (x >= d[0] && x < d[2] && y >= d[1] && y < d[3]) { memcpy(dst, d + 4, 4); break; }
+        }
+    }
+}
+static void render_upto(const struct tvk_case *c, unsigned upto, uint8_t *out)
+{
+    for (int y = 0; y < TVK_H; y++) for (int x = 0; x < TVK_W; x++)
+        desktop_paint(c, x, y, upto, out + (y * TVK_W + x) * 4);
+}
+
 /* Independent geometry: edge functions in framebuffer space. */
 static double edge2(double ax, double ay, double bx, double by, double px, double py)
 {
@@ -97,7 +121,22 @@ int main(void)
             const struct vfmt_info *in = vfmt_info(c->i[0]);
             if (!in || c->data_len != 3u * vfmt_stride(in)) fail("vfmt data length", c->name);
         }
-        if (c->family == FAM_SAMPLER && !c->refuse && c->data_len != 64) fail("sampler data length", c->name);
+        if (c->family == FAM_SAMPLER && !c->refuse) {
+            /* single-level cases carry the 4x4 blob (64 bytes);
+             * mipmapped cases (i[9]) carry 4x4 + 2x2 + 1x1 (84) */
+            unsigned want = c->i[9] ? 84u : 64u;
+            if (c->data_len != want) fail("sampler data length", c->name);
+        }
+        if (c->family == FAM_DESKTOP) {
+            /* painter subkinds carry 8 bytes per draw (count in
+             * i[2], except wrap, whose draw count is i[1]); churn
+             * carries one RGBA8 colour per texture (i[1]) */
+            unsigned want;
+            if (c->i[0] == 1) want = 4u * (unsigned)c->i[1];
+            else if (c->i[0] == 2) want = 8u * (unsigned)c->i[1];
+            else want = 8u * (unsigned)c->i[2];
+            if (c->data_len != want) fail("desktop data length", c->name);
+        }
     }
     /* named invariants */
     const struct tvk_case *c;
@@ -166,9 +205,63 @@ int main(void)
     if (fabs(dec[0] - 200/255.0) > 1e-9 || fabs(dec[1] - 100/255.0) > 1e-9 ||
         fabs(dec[2] - 10/255.0) > 1e-9 || fabs(dec[3] - 1.0) > 1e-9) fail("BGRA decode", c->name);
 
+    /* desktop: independent reverse painter must agree with ref3.h */
+    for (unsigned k = 0; k < tvk_case_count; k++) {
+        const struct tvk_case *d = &tvk_cases[k];
+        if (d->family != FAM_DESKTOP || d->i[0] == 1) continue;
+        render(d, img);
+        render_rev(d, d->data_len / 8, img2);
+        if (memcmp(img, img2, sizeof img)) fail("reverse painter disagreement", d->name);
+    }
+    /* desktop passes: the last draw of each pass (base/rem split,
+     * recomputed here) is that pass's sentinel - column p, full
+     * height - and it survives in the rendered picture, because no
+     * other draw covers columns 0..20. */
+    for (int rep = 0; rep < 2; rep++) {
+        {
+            const struct tvk_case *d = find(rep ? "desktop_passes_1000" : "desktop_passes_300");
+            unsigned passes = (unsigned)d->i[1], total = d->data_len / 8;
+            unsigned base = total / passes, rem = total % passes, first = 0;
+            render(d, img);
+            for (unsigned p = 0; p < passes; p++) {
+                unsigned n = base + (p < rem ? 1 : 0);
+                const uint8_t *s = d->data + 8 * (first + n - 1);
+                if (!(s[0] == p && s[1] == 0 && s[2] == p + 1 && s[3] == TVK_H))
+                    fail("sentinel is not the last draw of its pass", d->name);
+                const uint8_t *top = img + p * 4, *bot = img + ((TVK_H - 1) * TVK_W + p) * 4;
+                if (memcmp(top, s + 4, 4) || memcmp(bot, s + 4, 4))
+                    fail("sentinel missing from the picture", d->name);
+                first += n;
+            }
+        }
+    }
+    /* desktop churn: every grid cell is solid in its texture colour */
+    c = find("desktop_churn"); render(c, img);
+    for (int cell = 0; cell < 32; cell++) {
+        const uint8_t *want = c->data + 4 * cell;
+        for (int y = (cell / 8) * 12; y < (cell / 8) * 12 + 12; y++)
+            for (int x = (cell % 8) * 8; x < (cell % 8) * 8 + 8; x++) {
+                const uint8_t *px = img + (y * TVK_W + x) * 4;
+                if (memcmp(px, want, 4)) { fail("churn cell not solid in its colour", c->name); y = TVK_H; break; }
+            }
+    }
+    /* desktop screenshot: the stage pictures agree between the two
+     * painters, and stage 2 changes some but not nearly all pixels -
+     * otherwise the case could not detect leakage (too few) or a
+     * dropped stage-2 load (too many). */
+    c = find("desktop_screenshot");
+    render_upto(c, (unsigned)c->i[1], img);
+    render_rev(c, (unsigned)c->i[1], img2);
+    if (memcmp(img, img2, sizeof img)) fail("screenshot stage-1 painter disagreement", c->name);
+    render(c, img2);
+    unsigned changed = 0;
+    for (int i = 0; i < TVK_W * TVK_H; i++) if (memcmp(img + 4 * i, img2 + 4 * i, 4)) changed++;
+    if (changed < (unsigned)TVK_W * TVK_H / 20 || changed > (unsigned)TVK_W * TVK_H * 19 / 20)
+        fail("screenshot stage-2 coverage out of range", c->name);
+
     /* per-family tallies: reference rendered for every pixel case */
-    static const char *famname[] = { "", "blend", "mask", "compare", "sampler", "vfmt", "cull" };
-    for (int fam = 1; fam <= 6; fam++) {
+    static const char *famname[] = { "", "blend", "mask", "compare", "sampler", "vfmt", "cull", "desktop" };
+    for (int fam = 1; fam <= 7; fam++) {
         unsigned n = 0, r = 0;
         for (unsigned k = 0; k < tvk_case_count; k++) if (tvk_cases[k].family == fam) {
             if (tvk_cases[k].refuse) r++; else { n++; render(&tvk_cases[k], img); }

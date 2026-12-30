@@ -49,13 +49,24 @@ static VkResult tvSubmit(VkCommandBuffer cb,VkFence *out){
 static VkResult tvFinish(VkFence *slot){
     VkFence fence=*slot;
     if(!fence)return tvResult(VK_SUCCESS);
-    VkResult r;
-    // A host allocation failure is not evidence that the GPU is finished.
-    do {
-        r=vkWaitForFences(gpu,1,&fence,VK_TRUE,UINT64_MAX);
-        if(r!=VK_SUCCESS&&r!=VK_ERROR_DEVICE_LOST)r=vkGetFenceStatus(gpu,fence);
-    } while(r!=VK_SUCCESS&&r!=VK_ERROR_DEVICE_LOST);
+    VkResult r=vkWaitForFences(gpu,1,&fence,VK_TRUE,15000000000ull);
+    if(r!=VK_SUCCESS&&r!=VK_ERROR_DEVICE_LOST)r=vkGetFenceStatus(gpu,fence);
+    if(r!=VK_SUCCESS&&r!=VK_ERROR_DEVICE_LOST){
+        // No proof of completion. Keep the fence and its recording alive.
+        (void)tvResult(VK_ERROR_DEVICE_LOST);
+        return VK_TIMEOUT;
+    }
     vkDestroyFence(gpu,fence,NULL);
     *slot=NULL;
     return tvResult(r);
+}
+
+// Mesa publishes the per-recording result before signalling the fence.
+// Check only submitted work, after completion, including event boundaries.
+static uint32_t (*batchFailed)(VkCommandBuffer);
+static VkResult tvFinishRecording(VkFence *slot,VkCommandBuffer cb){
+    int submitted=*slot!=NULL;
+    VkResult r=tvFinish(slot);
+    if(!r&&submitted&&batchFailed&&batchFailed(cb))return VK_ERROR_UNKNOWN;
+    return r;
 }

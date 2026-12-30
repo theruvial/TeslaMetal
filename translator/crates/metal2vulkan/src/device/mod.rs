@@ -57,6 +57,8 @@ pub use description::{
 pub use enables::{EnableSet, Exposure};
 pub use metal::{MetalDeviceProperties, SimdSupport, StageSimd};
 pub(crate) use profile::whole_point_size;
+// Tesla fixed-bindings mode: reserve four g[] slots for storage images.
+pub(crate) const TESLA_STORAGE: u32 = 4;
 pub use profile::{
     DeviceProfile, SpirvValidation, CONSTANT_COPY_ALIGNMENT, IDENTITY_BUFFER_BYTES,
     KERNEL_BUFFER_BINDINGS, TESLA_FIXED_BINDINGS, TESLA_FIXED_TEXTURES,

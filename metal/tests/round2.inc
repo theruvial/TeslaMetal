@@ -128,7 +128,23 @@ static int samplers_probe(id<MTLDevice> d,id<MTLCommandQueue> q){
         out=0;[a getBytes:&out bytesPerRow:4 fromRegion:MTLRegionMake2D(1,1,1,1) mipmapLevel:0];
         if(out!=(pixel?input[1]:last))return 0;
     }
-    return 1;
+    // Reuse a single pipeline through both transitions without rebinding it.
+    id<MTLCommandBuffer> c=[q commandBuffer];
+    id<MTLRenderCommandEncoder> e=[c renderCommandEncoderWithDescriptor:pass(a,nil)];
+    [e setRenderPipelineState:ps];[e setFragmentTexture:t atIndex:0];
+    for(unsigned x=0;x<3;x++){
+        MTLSamplerDescriptor *sd=[MTLSamplerDescriptor new];
+        sd.normalizedCoordinates=x!=1;
+        id<MTLSamplerState> sampler=[d newSamplerStateWithDescriptor:sd];
+        if(!sampler)return 0;
+        [e setFragmentSamplerState:sampler atIndex:0];
+        [e setScissorRect:(MTLScissorRect){x,0,1,1}];
+        cover(e,1.5f,.125f);
+    }
+    [e endEncoding];if(!submit(c))return 0;
+    uint32_t row[3]={0};
+    [a getBytes:row bytesPerRow:12 fromRegion:MTLRegionMake2D(0,0,3,1) mipmapLevel:0];
+    return row[0]==input[3]&&row[1]==input[1]&&row[2]==input[3];
 }
 static int formats_probe(id<MTLDevice> d,id<MTLCommandQueue> q){
     (void)q;

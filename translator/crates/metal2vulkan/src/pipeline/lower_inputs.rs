@@ -1120,7 +1120,11 @@ impl LoweringInputs {
 
     /// No inputs: fixed-function vertex fetch, no variants.
     pub fn new() -> LoweringInputs {
-        LoweringInputs::default()
+        LoweringInputs {
+            no_extended_slots: cfg!(feature = "no-extended-formats"),
+            no_extended_handles: cfg!(feature = "no-extended-formats"),
+            ..LoweringInputs::default()
+        }
     }
 
     /// The inputs of a kernel's `variant`, where these are its plain module's: a compute

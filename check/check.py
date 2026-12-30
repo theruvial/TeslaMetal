@@ -17,6 +17,8 @@ library = root / 'translator/libtvk_m2v.a'
 cc = tools / 'clang.exe'
 nm = tools / 'llvm-nm.exe'
 flags = '-target x86_64-apple-macos12 -march=core2 -std=gnu11 -O1 -ffreestanding -fobjc-arc -fblocks -DTVK_CHECK -Wall -Werror -Wno-unused-function'.split()
+if os.environ.get('TVK_PRESSURE') == '1':
+    flags.append('-DTVK_PRESSURE')
 flags += ['-I'+str(root/p) for p in ['check/sdk','vulkan/build-tools/standins','vulkan/mesa/include',
                                      'translator/crates/tvk-m2v','metal',
                                      'vulkan/driver','vulkan/big']]
@@ -44,13 +46,13 @@ _CC_SHA256 _CC_SHA256_Init _CC_SHA256_Update _CC_SHA256_Final _close _read _writ
 _mkdir _getpid _fstat _renameat _unlinkat
 _calloc _cos _cosf _fabs _fclose _fflush _floor _fmax _fmin _fopen _fprintf _free _fwrite
 _geteuid _mach_task_self _memcmp _memcpy _memset _printf _sin _sinf _stderr _stdout _strcmp
-_atexit _getenv _setenv _strtod _strtol _task_info _usleep _dlopen _dlsym _dladdr _malloc _strlen _snprintf _strncmp ___NSArray0__struct _objc_retainAutorelease _objc_retainAutoreleaseReturnValue _objc_unsafeClaimAutoreleasedReturnValue
+_atexit _getenv _setenv _strtod _strtol _task_info _usleep _dlopen _dlsym _dladdr _malloc _strlen _snprintf _strncmp ___NSArray0__struct _objc_retainAutorelease _objc_retainAutoreleaseReturnValue _objc_unsafeClaimAutoreleasedReturnValue _posix_memalign _puts
 """.split())
 runtime.update('_OBJC_CLASS_$_'+name for name in """
 CALayer CATransaction MTLDepthStencilDescriptor MTLRenderPassDescriptor MTLRenderPipelineDescriptor
 MTLSamplerDescriptor MTLTextureDescriptor MTLVertexDescriptor NSApplication NSDate NSURL NSView NSWindow
 NSObject NSString NSArray NSMutableArray NSDictionary NSNumber NSError NSMethodSignature NSData NSMutableData
-NSThread
+NSThread NSMutableSet NSHashTable NSJSONSerialization MTLFunctionDescriptor MTLComputePipelineDescriptor
 """.split())
 runtime.update('_OBJC_METACLASS_$_'+name for name in ['NSObject','CALayer'])
 
@@ -70,7 +72,7 @@ def vulkan(obj):
     # Require NUL-terminated procedure names from compiled code, not a source
     # regex over X-macros. String merging can fold a suffix into another name.
     names = {n.decode() for n in re.findall(rb'vk([A-Z]\w+)\0',obj.read_bytes())}
-    require({'CreateInstance','CreateDevice','CreateGraphicsPipelines','CmdDraw',
+    require({'CreateInstance','CreateDevice','CreateGraphicsPipelines','CreateComputePipelines','CmdDispatch','CmdDispatchIndirect','CmdDraw',
              'CmdDrawIndexed','QueueSubmit','GetDeviceProcAddr',
              'CreateFence','DestroyFence','WaitForFences','GetFenceStatus'},names,'expected calls absent')
     if names & {'QueueWaitIdle','DeviceWaitIdle'}:
@@ -98,6 +100,13 @@ def selectors(tmp):
     data = subprocess.check_output([nm,'-U',tmp/'TVKMetal.o'],text=True)
     methods = set(re.findall(r' t -\[\w+ (\w[:\w]*)\]',data))
     public = set("""
+    newFunctionWithDescriptor:error: computeCommandEncoder setComputePipelineState:
+    newComputePipelineStateWithDescriptor:options:reflection:error: newComputePipelineStateWithFunction:error:
+    newComputePipelineStateWithFunction:options:completionHandler: setBuffer:offset:atIndex:
+    setTexture:atIndex: setSamplerState:atIndex: setBytes:length:atIndex: setBufferOffset:atIndex: setThreadgroupMemoryLength:atIndex:
+    dispatchThreadgroups:threadsPerThreadgroup: dispatchThreads:threadsPerThreadgroup:
+    dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:
+    memoryBarrierWithScope: pushDebugGroup: popDebugGroup threadExecutionWidth staticThreadgroupMemoryLength
     newCommandQueue name contents length commandBuffer blitCommandEncoder endEncoding
     copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size: status addCompletedHandler:
     newBufferWithBytes:length:options: commit waitUntilCompleted error pixelFormat
@@ -174,6 +183,9 @@ def main():
         for name,refs in imports.items():
             allowed = runtime.copy()
             if name == 'TVKMetal':
+                if os.environ.get('TVK_PRESSURE') == '1':
+                    allowed.add('__tlv_bootstrap')  # worker recursion guard
+                allowed.update({'_flock','_futimens','_fsync','___error'})
                 allowed.update({'_OBJC_CLASS_$_NSCondition','_dispatch_queue_create'})
                 allowed.update("""
                     _IOSurfaceGetWidth _IOSurfaceGetHeight _IOSurfaceGetPlaneCount

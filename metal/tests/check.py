@@ -9,13 +9,13 @@ tools = Path(os.environ.get('CLANG_BIN', 'C:/Program Files/LLVM/bin'))
 with tempfile.TemporaryDirectory(dir=here) as folder:
     tmp = Path(folder)
     env = dict(os.environ, TMP=folder, TEMP=folder)
-    for stem in ('flat', 'color', 'cube', 'texture', 'fill', 'constants'):
+    for stem in ('flat', 'color', 'cube', 'texture', 'fill', 'constants', 'paint', 'fetch', 'spread'):
         target = tmp / (stem+'.air')
         subprocess.run([tools/'llvm-as.exe', stem+'.ll', '-o', target],
                        cwd=here, env=env, check=True)
         if target.read_bytes() != (here / target.name).read_bytes():
             raise SystemExit(f'{stem} bitcode changed, check LLVM version and source')
-    print('AIR regeneration matches all six binaries')
+    print('AIR regeneration matches all nine binaries')
     exe = tmp/'reference.exe'
     subprocess.run([tools/'clang.exe','-std=c11','-O2',here/'oracle_test.c','-o',exe],
                    cwd=tmp,env=env,check=True)
@@ -28,6 +28,14 @@ with tempfile.TemporaryDirectory(dir=here) as folder:
     print('Sampler IDs, LOD, cache headers, viewport, layout and padded transfer passed.')
 
     root = here.parents[1]
+    # Staging must not join the device-address list. Both directions still
+    # need the correct Vulkan usage even on the arena fallback.
+    source = (root/'metal/TVKMetal.m').read_text(encoding='utf8')
+    assert 'if(upload)b=allocateBuffer(pitch*r.size.height,NULL,VK_BUFFER_USAGE_TRANSFER_SRC_BIT)' in source
+    assert 'b=allocateBuffer(pitch*r.size.height,NULL,VK_BUFFER_USAGE_TRANSFER_DST_BIT)' in source
+    assert 'if(!transferUsage)b->addr=vkGetBufferDeviceAddress' in source
+    assert 'allocate(r,&b->mem,YES,!transferUsage,transferUsage?VK_MEMORY_PROPERTY_HOST_CACHED_BIT:0)' in source
+    assert 'if(!ok&&transferUsage)ok=allocate(r,&b->mem,YES,NO,0)' in source
     sdk = root/'check/sdk'
     flags = ('-target x86_64-apple-macos12 -ffreestanding -fobjc-arc -fblocks -DTVK_CHECK '
              '-Wall -Werror -Wno-unused-function -fsyntax-only').split()

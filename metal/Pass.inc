@@ -15,7 +15,22 @@ static BOOL beginPass(TVCommand *c,TVRender *e,MTLRenderPassDescriptor *d){
         if(t->w!=e->target->w||t->h!=e->target->h)return NO;
         for(unsigned j=0;j<i;j++)if(e->targets[j]==t->image)return NO;
         if(!trackSurface(c,t,a.storeAction!=MTLStoreActionDontCare))return NO;
-        [(c->inlineData?:c->keep) addObject:t];
+        if(t->backing&&a.storeAction==MTLStoreActionDontCare){
+            TVTexture *root=t;
+            while(root->base)root=root->base;
+            if(!c->discarded)c->discarded=[NSMutableSet set];
+            [c->discarded addObject:root];
+        }
+#ifdef TVK_WATCH
+        if(t->w>=1000&&t->h>=600){
+            if(a.loadAction==MTLLoadActionClear)++c->screenClears;
+            else if(a.loadAction==MTLLoadActionLoad)++c->screenLoads;
+            else ++c->screenUndefined;
+            if(a.storeAction==MTLStoreActionDontCare)++c->screenDiscards;
+            else ++c->screenStores;
+        }
+#endif
+        [(c->inlineData?:c->keep) addObject:t];name(c,t);
         if(a.storeAction==MTLStoreActionUnknown)e->unresolved|=1u<<i;
         e->targets[i]=t->image;e->formats[i]=format(t->pixel);count=i+1;
         MTLClearColor v=a.clearColor;
@@ -27,7 +42,7 @@ static BOOL beginPass(TVCommand *c,TVRender *e,MTLRenderPassDescriptor *d){
         if(!e->z||e->z->aspect!=VK_IMAGE_ASPECT_DEPTH_BIT)return NO;
         if(!e->target)e->target=e->z;
         if(e->z->w!=e->target->w||e->z->h!=e->target->h)return NO;
-        [(c->inlineData?:c->keep) addObject:e->z];
+        [(c->inlineData?:c->keep) addObject:e->z];name(c,e->z);
         if(d.depthAttachment.storeAction==MTLStoreActionUnknown)e->unresolved|=256;
         depth.clearValue.depthStencil.depth=d.depthAttachment.clearDepth;
     }
@@ -36,7 +51,7 @@ static BOOL beginPass(TVCommand *c,TVRender *e,MTLRenderPassDescriptor *d){
         if(!e->z||e->z->aspect!=VK_IMAGE_ASPECT_STENCIL_BIT)return NO;
         if(!e->target)e->target=e->z;
         if(e->z->w!=e->target->w||e->z->h!=e->target->h)return NO;
-        [(c->inlineData?:c->keep) addObject:e->z];
+        [(c->inlineData?:c->keep) addObject:e->z];name(c,e->z);
         if(d.stencilAttachment.storeAction==MTLStoreActionUnknown)e->unresolved|=512;
         depth.clearValue.depthStencil.stencil=d.stencilAttachment.clearStencil&255;
     }
