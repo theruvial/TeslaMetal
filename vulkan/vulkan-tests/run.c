@@ -16,10 +16,10 @@ static void fail(const char *operation, int code, int line)
 }
 static void finish(VkCommandBuffer cmd)
 {
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT,
         0, 1, &(VkMemoryBarrier){
             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT
+            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT
         }, 0, NULL, 0, NULL);
     VK(EndCommandBuffer, cmd);
     VkFence fence;
@@ -74,10 +74,27 @@ static void copy(void)
     buffer_free(src);
 }
 
+static void launch(VkCommandBuffer,VkBuffer);
+static int compute_draw;
 #include "render.inc"
+#include "compute.inc"
 
 int main(int argc, char **argv)
 {
+    if(argc==2 && !strncmp(argv[1],"cp-",3)){
+        for(probe=0;probe<6;probe++) if(!strcmp(argv[1]+3,names[probe])){
+#ifdef __APPLE__
+            extern unsigned alarm(unsigned);
+            alarm(20);
+#endif
+            compute_draw=probe==5;
+            step=compute_draw?11:12+probe;
+            start();
+            compute();
+            return 0;
+        }
+        return 2;
+    }
     int last = 11;
     if (argc > 2) return 2;
     if (argc == 2) {

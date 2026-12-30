@@ -237,6 +237,7 @@ struct tvk_device {
     * every GPU VA to its identical stolen offset, including on reuse. */
    struct tvk_bo ring;
    uint32_t ring_used;
+   bool restoring;
 
    simple_mtx_t code_lock;
    uint32_t code_used[3];    /* fin del reparto por bumping de cada segmento VP/FP/GP */
@@ -245,6 +246,7 @@ struct tvk_device {
    struct tvk_code_pending code_pending[TVK_CODE_MAX_RANGES];
    uint32_t code_pending_count;   /* devueltos, libres solo con la cola vacia */
    simple_mtx_t txc_lock;
+   void *const_state;                  /* struct tvk_const_state (tvk_shader.c): hilo de variantes */
    /* BOs compartidos (exportados o importados): GEM da el mismo handle a cada importación en este fd, así que se
     * cuentan y solo se cierra con la última memoria (handle → número de memorias) */
    simple_mtx_t bo_refs_lock;
@@ -253,7 +255,8 @@ struct tvk_device {
    simple_mtx_t bda_lock;
    struct list_head bda;
    uint32_t bda_count;
-   bool run_global;
+   bool run_global, run_global_write;
+   bool published; /* Any possible PUT in this recording, including earlier ranges. */
    uint16_t global_tic;
    struct hash_table_u64 *bo_refs;
    BITSET_DECLARE(tic_used, TVK_TIC_COUNT);
@@ -319,6 +322,7 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(tvk_device_memory, vk.base, VkDeviceMemory,
 
 struct tvk_buffer {
    struct vk_buffer vk;
+   bool metal_host; /* private, dedicated host allocation with Metal usage */
    struct tvk_device_memory *mem;
    uint64_t offset;   /* dentro de mem */
    uint64_t addr;     /* dirección en la GPU (mem->bo.offset + offset) */
@@ -450,9 +454,29 @@ struct tvk_gfx_prog {
 #define TVK_FP_PER_SAMPLE 1    /* lee gl_SampleID / gl_SamplePosition o interpola por muestra */
 #define TVK_FP_SAMPLE_MASK 2   /* escribe gl_SampleMask */
 
+/* Constant texture/sampler index variants (TVK_CONST_INDEX=1): a dynamic
+ * array index that traces to one per-draw word (push constants or a UBO)
+ * can be baked into a recompiled variant keyed by that word. The site
+ * table is plain data and is serialised with the shader; the context
+ * (template NIR, variants) is runtime-only, see tvk_shader.c. */
+#define TVK_MAX_CONST_SITES    4
+#define TVK_MAX_CONST_VARIANTS 4
+#define TVK_CONST_SITE_PUSH 0   /* la palabra esta en las constantes de empuje (ds->push) */
+#define TVK_CONST_SITE_UBO  1   /* la palabra esta en el UBO enlazado en (set, binding) */
+struct tvk_const_site {
+   uint8_t kind;          /* TVK_CONST_SITE_* */
+   uint8_t set;           /* UBO: conjunto del descriptor */
+   uint16_t binding;      /* UBO: enlace del descriptor */
+   uint32_t offset;       /* desplazamiento en bytes de la palabra indice */
+   int32_t delta;         /* constante que el propio shader suma al indice */
+   uint32_t len;          /* longitud del array menor que el indice selecciona */
+};
+struct tvk_const_ctx;
+
 struct tvk_shader {
    struct vk_shader vk;
    struct tvk_shader *fast;
+   struct tvk_const_ctx *const_ctx;   /* variantes de indice constante (no se serializa) */
    uint32_t *code;
    uint32_t code_size;
    uint32_t code_base;     /* dentro de su segmento (VP, FP; el cálculo va en el FP) */
@@ -460,10 +484,14 @@ struct tvk_shader {
    bool code_in_seg;          /* code_base es nuestro hasta destruir el shader */
    void *reloc;            /* saltos absolutos del codegen (RelocInfo): para recolocar al cargar de la caché */
    uint32_t reloc_size;
+   uint8_t watched;        /* draw outcomes already logged; not cached */
+   uint32_t instrs, fetches, loops;   /* static NIR counts for the watch line; 0 after a cache load */
    /* desde aquí, datos sin punteros: se guardan tal cual en la caché */
    uint32_t max_gpr;
    uint8_t constant_count;
    struct tvk_constant constants[TVK_MAX_UBOS];
+   uint8_t const_site_count;
+   struct tvk_const_site const_sites[TVK_MAX_CONST_SITES];
    uint32_t smem_size;
    uint32_t tls_space;
    uint16_t block[3];
@@ -481,6 +509,9 @@ struct tvk_shader {
    uint8_t ssbo_unit[TVK_MAX_SSBOS];   /* gráficos: unidad de textura de cada SSBO (0xff = ninguna) */
    struct tvk_gfx_prog gfx;
 };
+
+/* Watch builds only: says once whether draws use the fast variant. missing < 0 means they do. */
+void tvk_watch_draw(const struct tvk_shader *sh, int missing);
 
 extern const struct vk_device_shader_ops tvk_device_shader_ops;
 struct tvk_shader *tvk_fs_vacio(struct tvk_device *dev);
@@ -621,14 +652,25 @@ struct tvk_stat_cell {
    uint64_t base;
 };
 
+/* Compare complete method groups by offset so dynarray growth is harmless. */
+struct tvk_draw_cache {
+   bool enabled;
+   uint32_t end, indirect_bytes, batch;
+   struct { uint32_t start, bytes; } group[9];
+};
+
 struct tvk_cmd_buffer {
    struct vk_command_buffer vk;
+   struct tvk_draw_cache reuse;
+   uint32_t batch_failed; /* published before the Metal submission fence */
    /* push descriptors (0 gráficos, 1 cálculo): los juegos se leen al grabar, así que basta uno mutable */
    struct tvk_descriptor_set *push_set[2];
    struct util_dynarray cmds;    /* uint32_t: órdenes grabadas */
    struct util_dynarray refs;    /* struct tvk_submit_bo: BOs que usan las órdenes */
    struct util_dynarray owned;   /* struct tvk_bo *: BOs propios (temporales y el de órdenes) */
    struct util_dynarray meta_mems; /* struct tvk_device_memory *: las de mentira de los buffers de vk_meta */
+   uint32_t serialized_end;   /* byte offset after a real GRAPH_SERIALIZE */
+   bool global_write;            /* compute g[] can store through addresses */
    bool usa_global;              /* algún shader usa direcciones de buffer (todas las memorias con dirección) */
    struct util_dynarray ibs;     /* struct tvk_cmd_ib: trozos que el FIFO lee de otro BO */
    struct util_dynarray indirect; /* struct tvk_cmd_indirect: draws que se completan al enviar */
@@ -689,6 +731,7 @@ struct tvk_cmd_buffer {
       } ib;
       struct {
          bool active;
+         bool reuse_tables, tables_flushed;
          uint32_t color_count;
          struct tvk_image_view *color[TVK_MAX_RTS];
          struct tvk_image_view *zs;
@@ -746,6 +789,14 @@ tvk_cmd_1(struct tvk_cmd_buffer *cmd, uint32_t subc, uint32_t mthd, uint32_t v)
 void tvk_cmd_serialize(struct tvk_cmd_buffer *cmd);
 const struct tvk_descriptor *tvk_cmd_slot_desc(const struct tvk_desc_state *ds,
                                                const struct tvk_slot *slot, uint64_t *addr);
+/* Variantes de indice constante (tvk_shader.c) */
+const struct tvk_shader *tvk_const_index_select(struct tvk_cmd_buffer *cmd,
+                                                const struct tvk_shader *sh,
+                                                const struct tvk_desc_state *ds);
+void tvk_const_index_note_write(struct tvk_bo *bo);
+unsigned tvk_const_index_find(nir_shader *nir, struct tvk_const_site *sites);
+bool tvk_const_index_bake(nir_shader *nir, const struct tvk_const_site *sites,
+                          unsigned count, const uint32_t *words);
 void tvk_cmd_ref_bo(struct tvk_cmd_buffer *cmd, struct tvk_bo *bo, bool write);
 struct tvk_descriptor_set *tvk_push_set_alloc(struct tvk_device *dev, struct tvk_descriptor_set_layout *layout);
 void tvk_push_set_free(struct tvk_device *dev, struct tvk_descriptor_set *set);
@@ -770,7 +821,7 @@ void tvk_physical_device_destroy(struct vk_physical_device *vk_pdev);
 
 /* Órdenes que el FIFO lee directamente de un BO, insertadas antes de la palabra «at» */
 struct tvk_cmd_ib {
-   uint32_t at;
+   uint32_t at, end; /* First safe split after VERTEX_END_GL. */
    struct tvk_bo *bo;
    uint32_t offset;
    uint32_t bytes;

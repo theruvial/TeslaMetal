@@ -375,7 +375,11 @@ Program::emitBinary(struct nv50_ir_prog_info_out *info)
 
       for (int b = 0; b < fn->bbCount; ++b) {
          for (Instruction *i = fn->bbArray[b]->getEntry(); i; i = i->next) {
-            emit->emitInstruction(i);
+            /* An emitter refusal (unencodable instruction, operand out of its field) must fail
+             * the compile; ignoring it emits the following instructions at wrong offsets and
+             * reports success (2026-12-29, piece 3-register-fields, gap 1). */
+            if (!emit->emitInstruction(i))
+               return false;
             info->bin.instructions++;
             if ((typeSizeof(i->sType) == 8 || typeSizeof(i->dType) == 8) &&
                 (isFloatType(i->sType) || isFloatType(i->dType)))

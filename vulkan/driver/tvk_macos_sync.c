@@ -87,8 +87,10 @@ tvk_sync_wait_many(struct vk_device *dev, uint32_t count,
                    const struct vk_sync_wait *waits, enum vk_sync_wait_flags flags,
                    uint64_t deadline)
 {
-   /* A future host signal can take arbitrarily long. TVK1 bounds hardware
-    * waits separately in tvk_bo_wait. Only Mesa sets this absolute deadline. */
+   /* A never-signalled dependency must not strand the single submit thread.
+    * Preserve shorter absolute deadlines, including non-blocking queries. */
+   const uint64_t limit = os_time_get_nano() + 15000000000ull;
+   if (deadline > limit) deadline = limit;
    const bool any = (flags & VK_SYNC_WAIT_ANY) != 0;
    for (;;) {
       if (vk_device_is_lost_no_report(dev))

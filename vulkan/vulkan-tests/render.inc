@@ -103,10 +103,12 @@ static void render(int draw)
             .sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO},NULL,&layout);
         pipe=pipeline(pass,layout);
         const float verts[]={-.75f,-.75f,0,1, .75f,-.75f,0,1, 0,.75f,0,1};
-        vb=buffer_new(sizeof verts,VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
-        memcpy(vb.map,verts,sizeof verts);
+        vb=buffer_new(sizeof verts,VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | (compute_draw?VK_BUFFER_USAGE_STORAGE_BUFFER_BIT:0));
+        if(compute_draw) memset(vb.map,0,sizeof verts);
+        else memcpy(vb.map,verts,sizeof verts);
     }
     VkCommandBuffer cmd=begin();
+    if(compute_draw) launch(cmd,vb.b);
     vkCmdBeginRenderPass(cmd,&(VkRenderPassBeginInfo){
         .sType=VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,.renderPass=pass,.framebuffer=fb,
         .renderArea={{0,0},{SIDE,SIDE}},.clearValueCount=1,
@@ -123,8 +125,10 @@ static void render(int draw)
     finish(cmd);
     verify(dst.map,PIXELS);
     if (draw) {
+        if(!compute_draw){
         FILE *f=fopen("build/triangle.rgba","wbx");
         REQUIRE(f && fwrite(dst.map,4,PIXELS,f)==PIXELS && !fclose(f),"save verified frame");
+        }
         buffer_free(vb);
         vkDestroyPipeline(dev,pipe,NULL);
         vkDestroyPipelineLayout(dev,layout,NULL);

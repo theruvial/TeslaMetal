@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "util/bitscan.h"
+#include "util/os_time.h"
 #include "util/u_math.h"
 #include "nv50/nv50_3d.xml.h"
 #include "nv50/nv50_compute.xml.h"
@@ -55,6 +56,43 @@ tvk_traza(int sig)
  * on demand instead of merging a 1 MiB command shadow every frame. */
 #define TVK_RING_SIZE (64u << 10)
 
+#ifdef __APPLE__
+#include <syslog.h>
+#endif
+static int
+tvk_submit_error(const char *step, int ret, unsigned pushes, unsigned buffers)
+{
+#ifdef __APPLE__
+   syslog(LOG_ERR, "TVK submit step=%s errno=%d pushes=%u buffers=%u",
+          step, -ret, pushes, buffers);
+#else
+   fprintf(stderr, "TVK submit step=%s errno=%d pushes=%u buffers=%u\n", step, -ret, pushes, buffers);
+#endif
+   return ret;
+}
+
+static VkResult tvk_restore_state(struct tvk_device *dev);
+
+/* Wake is reported only BEFORE PUT. Keep the prepared packet bytes across
+ * setup (at most 4096 words at ring offset zero). No recursion on a second
+ * wake. A hardware fault after PUT never takes this path. */
+static int
+tvk_wake_setup(struct tvk_device *dev)
+{
+   const size_t size = 4096 * sizeof(uint32_t);
+   if (dev->restoring || dev->ring_used || dev->ring.size < size || !dev->code.handle)
+      return -EIO;
+   void *saved = malloc(size);
+   if (!saved)
+      return -ENOMEM;
+   memcpy(saved, dev->ring.map, size);
+   VkResult result = tvk_restore_state(dev);
+   if (result == VK_SUCCESS)
+      memcpy(dev->ring.map, saved, size);
+   free(saved);
+   return result == VK_SUCCESS ? 0 : -EIO;
+}
+
 static int
 tvk_ring_new(struct tvk_device *dev, uint32_t size)
 {
@@ -81,7 +119,7 @@ tvk_device_wait_idle(struct tvk_device *dev)
    if (!dev->ring_used)
       return 0;
    int ret = tvk_bo_wait(dev->fd, &dev->ring, true, false);
-   if (!ret)
+   if (!ret || ret == TVK_BATCH_FAILED)
       dev->ring_used = 0;
    return ret;
 }
@@ -107,6 +145,7 @@ tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
    int ret;
    if (!bytes && !ib_count)
       return 0;
+   const unsigned planned = 2 * ib_count + 1;
    /* Code is immutable after pipeline creation. Publish pending shader
     * writes through TVK1 unmap, so later frames pay no shadow scan. The
     * first channel setup runs before code_lock and the code BO exist. */
@@ -117,24 +156,34 @@ tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
       bool failed = dev->code.map != NULL;
       simple_mtx_unlock(&dev->code_lock);
       if (failed)
-         return -EIO;
+         return tvk_submit_error("code-unmap", -EIO, planned, bo_count);
    }
-   uint64_t extra = 0;
-   for (uint32_t i = 0; i < ib_count; i++)
-      if (!tvk_bo_written(ibs[i].bo, bos, bo_count))
+   /* The kernel never lets the FIFO read indices from system memory, and gives
+    * imported memory no second mapping. A refused batch loses the device, so
+    * those indices are always copied, through the owner's pointer (2026-12-29). */
+   uint64_t extra = 0, host = 0;
+   for (uint32_t i = 0; i < ib_count; i++) {
+      if (ibs[i].bo->host)
+         host += align(ibs[i].bytes, 64);
+      else if (!tvk_bo_written(ibs[i].bo, bos, bo_count))
          extra += align(ibs[i].bytes, 64);
+   }
    /* que el anillo no crezca por los índices: sería otro BO nuevo para el FIFO */
    /* Preserve the original copying policy up to the old 1 MiB capacity.
     * Larger indirect draws still need no extra allocation for indices. */
    const uint64_t capacity = dev->ring.size < (1u << 20) ? (1u << 20) : dev->ring.size;
-   const bool copy = align(bytes, 64) + extra <= capacity;
-   const uint64_t total = align(bytes, 64) + (copy ? extra : 0);
+   if (bytes > (1u << 31))
+      return tvk_submit_error("command-size", -E2BIG, planned, bo_count);
+   const bool copy = align(bytes, 64) + host + extra <= capacity;
+   const uint64_t total = align(bytes, 64) + host + (copy ? extra : 0);
+   if (total > (1ull << 31))
+      return tvk_submit_error("ring-size", -E2BIG, planned, bo_count);
    if (dev->ring_used + total > dev->ring.size) {
       if ((ret = tvk_device_wait_idle(dev)))
-         return ret;
+         return tvk_submit_error("ring-wait", ret, planned, bo_count);
       if (total > dev->ring.size &&
           (ret = tvk_ring_new(dev, util_next_power_of_two(total))))
-         return ret;
+         return tvk_submit_error("ring-grow", ret, planned, bo_count);
    }
 
    uint32_t off = dev->ring_used;
@@ -153,7 +202,7 @@ tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
          simple_mtx_unlock(&dev->bda_lock);
       free(push);
       free(all);
-      return -ENOMEM;
+      return tvk_submit_error("submit-alloc", -ENOMEM, planned, bo_count + nbda);
    }
    uint32_t np = 0, at = 0;
    for (uint32_t i = 0; i < ib_count; i++) {
@@ -161,7 +210,12 @@ tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
          push[np++] = (struct tvk_push_entry) { &dev->ring, off + at * 4, (ibs[i].at - at) * 4 };
       struct tvk_bo *bo = ibs[i].bo;
       bool copied = false;
-      if (copy && !tvk_bo_written(bo, bos, bo_count)) {
+      if (bo->host) {
+         memcpy((char *)dev->ring.map + data, (const char *)bo->host + ibs[i].offset, ibs[i].bytes);
+         push[np++] = (struct tvk_push_entry) { &dev->ring, data, ibs[i].bytes };
+         data += align(ibs[i].bytes, 64);
+         copied = true;
+      } else if (copy && !tvk_bo_written(bo, bos, bo_count)) {
          bool mapped = bo->map != NULL;
          if (mapped || !tvk_bo_map(dev->fd, bo)) {
             memcpy((char *)dev->ring.map + data, (const char *)bo->map + ibs[i].offset, ibs[i].bytes);
@@ -198,9 +252,10 @@ tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
          while (j < n && all[j].bo->handle != m->bo.handle)
             j++;
          if (j < n)
-            all[j].write = true;
+            /* Graphics BDA uses a read-only TIC. Preserve explicit destinations. */
+            all[j].write |= dev->run_global_write;
          else
-            all[n++] = (struct tvk_submit_bo) { &m->bo, true };
+            all[n++] = (struct tvk_submit_bo) { &m->bo, dev->run_global_write };
       }
    }
    /* Cuenta del envío (README, punto 6): los límites son los de TVK1 y los del
@@ -209,9 +264,36 @@ tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
     * los BOs pasados, los del dispositivo y las referencias por dirección, así
     * que se cuentan los handles distintos tras juntarlos. Sin envío parcial:
     * si algo no cabe o un trozo no es válido, no se manda nada. */
+   /* Adjacent FIFO descriptors may continue a packet, as index data does.
+    * Never put a completion semaphore between the fragments. */
+   const uint32_t max_bytes = 0x7ffffc;
+   uint64_t pieces = np;
+   for (uint32_t i = 0; i < np; ++i)
+      if (push[i].bytes)
+         pieces += (push[i].bytes - 1) / max_bytes;
    ret = 0;
-   if (np > 512)
+   if (pieces > 512) {
       ret = -E2BIG;
+   } else if (pieces > np) {
+      struct tvk_push_entry *expanded = malloc(pieces * sizeof(*expanded));
+      if (!expanded) {
+         ret = -ENOMEM;
+      } else {
+         uint32_t out = 0;
+         for (uint32_t i = 0; i < np; ++i) {
+            struct tvk_push_entry p = push[i];
+            while (p.bytes > max_bytes) {
+               expanded[out++] = (struct tvk_push_entry){p.bo, p.offset, max_bytes};
+               p.offset += max_bytes;
+               p.bytes -= max_bytes;
+            }
+            expanded[out++] = p;
+         }
+         free(push);
+         push = expanded;
+         np = out;
+      }
+   }
    for (uint32_t i = 0; !ret && i < np; i++) {
       if (!push[i].bytes || push[i].bytes > 0x7ffffc ||
           (push[i].offset & 3) || (push[i].bytes & 3))
@@ -227,18 +309,32 @@ tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
             ret = -E2BIG;
       }
    }
-   if (!ret)
-      ret = tvk_channel_submit(&dev->chan, push, np, all, n);
+   const char *step = "validate";
+   if (!ret) {
+      step = "submit";
+      ret = tvk_channel_submit_checked(&dev->chan, push, np, all, n, &dev->published);
+      if (ret == TVK_NEEDS_SETUP) {
+         step = "wake";
+         ret = tvk_wake_setup(dev);
+         if (ret)
+            dev->published = true; /* Engine state is uncertain. */
+         else
+            step = "resubmit";
+         if (!ret)
+            ret = tvk_channel_submit_checked(&dev->chan, push, np, all, n, &dev->published);
+      }
+   }
    if (dev->run_global)
       simple_mtx_unlock(&dev->bda_lock);
    free(push);
    free(all);
    if (ret)
-      return ret;
+      return tvk_submit_error(step, ret, np, n);
    /* One outstanding batch on CHID 1. Wait before another command buffer
     * can submit, and before vk_sync_signal can make this work visible. */
    dev->ring_used = data ? data : 1;
-   return tvk_device_wait_idle(dev);
+   ret = tvk_device_wait_idle(dev);
+   return ret ? tvk_submit_error("wait", ret, np, n) : 0;
 }
 
 /* TVK_DEBUG_VOLCAR=fichero.ppm: cada 30 fotogramas presentados guarda el último (BGRA → PPM).
@@ -286,21 +382,35 @@ static int
 tvk_run_range(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struct tvk_cmd_buffer *refs,
               uint32_t from, uint32_t to, uint32_t *ib, uint32_t ib_end)
 {
+   if (from == to && *ib == ib_end)
+      return 0; /* A genuinely empty recording need not have word storage. */
    const struct tvk_cmd_ib *ibs = util_dynarray_begin(&cmd->ibs);
-   uint32_t n = ib_end - *ib;
-   struct tvk_cmd_ib *r = n ? malloc(n * sizeof(*r)) : NULL;
-   if (n && !r)
-      return -ENOMEM;
-   for (uint32_t i = 0; i < n; i++) {
-      r[i] = ibs[*ib + i];
-      r[i].at -= from;
-   }
-   int ret = tvk_device_run(dev, (const uint32_t *)cmd->cmds.data + from, (to - from) * 4, r, n,
-                            util_dynarray_begin(&refs->refs),
-                            util_dynarray_num_elements(&refs->refs, struct tvk_submit_bo));
-   free(r);
-   *ib = ib_end;
-   return ret;
+   /* Each index payload needs its own push and a preceding header.
+    * Leave one trailing push for the end method and subsequent state. */
+   enum { limit = (512 - 1) / 2 };
+   struct tvk_cmd_ib range[limit];
+   do {
+      uint32_t n = ib_end - *ib;
+      if (n > limit)
+         n = limit;
+      uint32_t stop = *ib + n < ib_end ? ibs[*ib + n - 1].end : to;
+      if (stop < from || stop > to)
+         return tvk_submit_error("range", -EINVAL, n, 0);
+      for (uint32_t i = 0; i < n; i++) {
+         range[i] = ibs[*ib + i];
+         if (range[i].at < from || range[i].at > stop)
+            return tvk_submit_error("index-position", -EINVAL, n, 0);
+         range[i].at -= from;
+      }
+      int ret = tvk_device_run(dev, (const uint32_t *)cmd->cmds.data + from,
+                               (stop - from) * 4, range, n, util_dynarray_begin(&refs->refs),
+                               util_dynarray_num_elements(&refs->refs, struct tvk_submit_bo));
+      if (ret)
+         return ret;
+      from = stop;
+      *ib += n;
+   } while (*ib < ib_end);
+   return 0;
 }
 
 /* BC6H/BC7 emulados: bloques → RGBA8 (BC7) o RGBA16F (BC6H, con alfa 1) */
@@ -448,6 +558,10 @@ tvk_run_indirect(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struc
    for (uint32_t k = 0; k < count; k++) {
       const uint32_t *a = (const uint32_t *)((const char *)bo->map + ind->offset + (uint64_t)k * ind->stride);
       if (ind->dispatch) {
+         if (a[0] > 65535 || a[1] > 65535 || a[2] > 65535) {
+            ret = -EINVAL;
+            break;
+         }
          tvk_emit_dispatch(tmp, a[0], a[1], a[2]);
          if (ind->stat_cell && tvk_cond_pasa(dev, ind))
             *ind->stat_cell += (uint64_t)a[0] * a[1] * a[2] * ind->threads;
@@ -467,7 +581,8 @@ tvk_run_indirect(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struc
       tvk_emit_draw(tmp, &d);
    }
    uint32_t ib = 0;
-   ret = tvk_run_range(dev, tmp, cmd, 0, util_dynarray_num_elements(&tmp->cmds, uint32_t), &ib,
+   if (!ret)
+      ret = tvk_run_range(dev, tmp, cmd, 0, util_dynarray_num_elements(&tmp->cmds, uint32_t), &ib,
                        util_dynarray_num_elements(&tmp->ibs, struct tvk_cmd_ib));
    util_dynarray_fini(&tmp->cmds);
    util_dynarray_fini(&tmp->ibs);
@@ -485,6 +600,7 @@ tvk_run_cmd(struct tvk_device *dev, struct tvk_cmd_buffer *cmd)
    uint32_t from = 0, ib = 0;
    int ret;
    dev->run_global = cmd->usa_global;
+   dev->run_global_write = cmd->global_write;
    /* invocaciones de cálculo de las estadísticas: lo de los directos; los indirectos suman al resolverse */
    util_dynarray_foreach(&cmd->stat_cells, struct tvk_stat_cell, c)
       *c->map = c->base;
@@ -492,7 +608,7 @@ tvk_run_cmd(struct tvk_device *dev, struct tvk_cmd_buffer *cmd)
       if ((ret = tvk_run_range(dev, cmd, cmd, from, ind->at, &ib, ind->ib_at)))
          return ret;
       if ((ret = tvk_run_indirect(dev, cmd, ind)))
-         return ret;
+         return tvk_submit_error("indirect", ret, 0, 0);
       from = ind->at;
    }
    return tvk_run_range(dev, cmd, cmd, from, util_dynarray_num_elements(&cmd->cmds, uint32_t), &ib,
@@ -575,9 +691,11 @@ tvk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    struct tvk_device *dev = container_of(vk_queue->base.device, struct tvk_device, vk);
 
    VkResult result = vk_sync_wait_many(&dev->vk, submit->wait_count, submit->waits,
-                                       VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
-   if (result != VK_SUCCESS)
+                                       VK_SYNC_WAIT_COMPLETE, os_time_get_nano() + 15000000000ull);
+   if (result != VK_SUCCESS) {
+      tvk_submit_error("sync-wait", result == VK_TIMEOUT ? -ETIMEDOUT : -EIO, 0, 0);
       return result;
+   }
    int tret = tvk_tls_aplicar(dev);
    if (tret)
       return vk_queue_set_lost(vk_queue, "memoria local: %s", strerror(-tret));
@@ -587,7 +705,21 @@ tvk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
       struct tvk_cmd_buffer *cmd =
          container_of(submit->command_buffers[i], struct tvk_cmd_buffer, vk);
+      __atomic_store_n(&cmd->batch_failed, 0, __ATOMIC_RELEASE);
+      dev->published = false;
       int ret = tvk_run_cmd(dev, cmd);
+      if (ret && !dev->published && !dev->ring_used && ret != TVK_BATCH_FAILED) {
+         /* Mesa treats driver_submit failure as sticky. Metal checks this
+          * recording after the fence, just as for a recovered batch. */
+         __atomic_store_n(&cmd->batch_failed, 1, __ATOMIC_RELEASE);
+         continue;
+      }
+      if (ret == TVK_BATCH_FAILED) {
+         __atomic_store_n(&cmd->batch_failed, 1, __ATOMIC_RELEASE);
+         if (tvk_restore_state(dev) != VK_SUCCESS)
+            return vk_queue_set_lost(vk_queue, "TVK1 engine restore failed");
+         continue; /* never replay a published PUT */
+      }
       if (ret)
          return vk_queue_set_lost(vk_queue, "TVK1 submit or wait failed: %s", strerror(-ret));
    }
@@ -601,11 +733,15 @@ tvk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    for (uint32_t i = 0; i < submit->signal_count; i++) {
       result = vk_sync_signal(&dev->vk, submit->signals[i].sync,
                               submit->signals[i].signal_value);
-      if (result != VK_SUCCESS)
+      if (result != VK_SUCCESS) {
+         tvk_submit_error("sync-signal", -EIO, 0, 0);
          return result;
+      }
    }
    return VK_SUCCESS;
 }
+
+static VkResult tvk_setup_copy(struct tvk_device *dev);
 
 /* Estado inicial del canal: objetos en sus subcanales y modo lineal de M2MF */
 static VkResult
@@ -615,6 +751,13 @@ tvk_channel_init_state(struct tvk_device *dev)
    if (ret)
       return vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED, "objeto M2MF: %s", strerror(-ret));
 
+   return tvk_setup_copy(dev);
+}
+
+static VkResult
+tvk_setup_copy(struct tvk_device *dev)
+{
+   int ret;
    uint32_t p[16], n = 0;
    p[n++] = tvk_pkhdr(TVK_SUBC_M2MF, 0x0000, 1);
    p[n++] = TVK_HANDLE_M2MF;
@@ -686,6 +829,8 @@ tvk_device_free_ring(struct tvk_device *dev)
 #define OUT(v) (p[c++] = (uint32_t)(v))
 #define OUT1(subc, mthd, v) do { OUT_MTHD(subc, mthd, 1); OUT(v); } while (0)
 
+static VkResult tvk_setup_engines(struct tvk_device *dev);
+
 static VkResult
 tvk_device_init_engines(struct tvk_device *dev)
 {
@@ -731,11 +876,35 @@ tvk_device_init_engines(struct tvk_device *dev)
    simple_mtx_init(&dev->tls_lock, mtx_plain);
    dev->bo_refs = _mesa_hash_table_u64_create(NULL);
 
-   uint32_t *p = calloc(4096, sizeof(uint32_t)), c = 0;
-   if (!p) {
+   VkResult result = tvk_setup_engines(dev);
+   if (result != VK_SUCCESS)
       tvk_device_free_bos(dev);
+   return result;
+}
+
+/* Rebuild methods from the CURRENT TLS allocation. No object, BO, lock
+ * or descriptor allocation is repeated on reset. */
+static VkResult
+tvk_restore_state(struct tvk_device *dev)
+{
+   dev->restoring = true;
+   bool global = dev->run_global;
+   dev->run_global = false;
+   VkResult result = tvk_setup_copy(dev);
+   if (result == VK_SUCCESS)
+      result = tvk_setup_engines(dev);
+   dev->run_global = global;
+   dev->restoring = false;
+   return result;
+}
+
+static VkResult
+tvk_setup_engines(struct tvk_device *dev)
+{
+   int ret;
+   uint32_t *p = calloc(4096, sizeof(uint32_t)), c = 0;
+   if (!p)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-   }
    const uint64_t code = dev->code.offset;
    const uint64_t pcp = dev->uniforms.offset, aux = dev->uniforms.offset + (1 << 16);
 
@@ -922,7 +1091,6 @@ tvk_device_init_engines(struct tvk_device *dev)
       ret = tvk_device_wait_idle(dev);
    free(p);
    if (ret) {
-      tvk_device_free_bos(dev);
       return vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED, "estado de cálculo: %s",
                        strerror(-ret));
    }
@@ -936,8 +1104,11 @@ tvk_check_status(struct vk_device *vk)
 {
    struct tvk_device *dev = container_of(vk, struct tvk_device, vk);
    uint64_t chipset;
-   if (tvk_platform_getparam(dev->fd, TVK_PARAM_CHIPSET_ID, &chipset) || chipset != 0xaf)
+   int ret = tvk_platform_getparam(dev->fd, TVK_PARAM_CHIPSET_ID, &chipset);
+   if (ret || chipset != 0xaf) {
+      tvk_submit_error("connection", ret ? ret : -ENODEV, 0, 0);
       return vk_device_set_lost(vk, "TVK1 connection lost");
+   }
    return VK_SUCCESS;
 }
 
@@ -1154,6 +1325,7 @@ tvk_AllocateMemory(VkDevice device,
    if (!mem)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   uint64_t size = align64(pAllocateInfo->allocationSize, 4096);
    const struct tvk_mem_type *mt = &pdev->mem[pAllocateInfo->memoryTypeIndex];
    uint32_t domain = mt->domain;
    mem->kind = mt->kind;
@@ -1179,8 +1351,7 @@ tvk_AllocateMemory(VkDevice device,
 #endif
 
 #ifdef __APPLE__
-   /* Private imports only. Metal dedicates the allocation to a readback
-    * buffer. Keep the presentation image opt-in independent. */
+   /* Private dedicated imports share the normal address and accounting path. */
    const VkImportMemoryHostPointerInfoEXT *host =
       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
    if (host && host->handleType) {
@@ -1191,29 +1362,28 @@ tvk_AllocateMemory(VkDevice device,
       struct tvk_buffer *dst = dedicated ? tvk_buffer_from_handle(dedicated->buffer) : NULL;
       bool readback = dst && dst->vk.usage == VK_BUFFER_USAGE_TRANSFER_DST_BIT &&
                       dst->vk.size == bytes && host->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
-      if ((readback || tvk_direct_wanted()) && domain == TVK_DOMAIN_SYSTEM && !mem->kind)
+      const VkMemoryAllocateFlagsInfo *flags =
+         vk_find_struct_const(pAllocateInfo->pNext, MEMORY_ALLOCATE_FLAGS_INFO);
+      bool metal = dst && dst->metal_host && !dedicated->image && dst->vk.size == bytes &&
+                   host->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT &&
+                   flags && (flags->flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT);
+      if ((readback || metal || tvk_direct_wanted()) && domain == TVK_DOMAIN_SYSTEM && !mem->kind)
          ret = tvk_bo_import_memory(dev->fd, host->pHostPointer, bytes, &mem->bo);
       if (ret) {
          vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
          return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE, "import of %" PRIu64 " bytes: %s",
                           bytes, strerror(-ret));
       }
-      mem->heap = pdev->types[pAllocateInfo->memoryTypeIndex].heapIndex;
-      mem->contada = bytes;
-      p_atomic_add(&pdev->heap_used[mem->heap], bytes);
-      *pMem = tvk_device_memory_to_handle(mem);
-      return VK_SUCCESS;
-   }
+   } else
 #endif
-
-   /* Páginas grandes de 64 KiB en la VM de Tesla: alinear así evita mezclar tamaños de página */
-   uint64_t size = align64(pAllocateInfo->allocationSize, 4096);
-   int ret = tvk_bo_new(dev->fd, size, 0x10000, domain, 0, (uint32_t)mt->kind << 8, &mem->bo);
-   if (ret) {
-      vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
-      return vk_errorf(dev, domain == TVK_DOMAIN_VRAM ?
-                            VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_ERROR_OUT_OF_HOST_MEMORY,
-                       "GEM_NEW de %" PRIu64 " bytes: %s", size, strerror(-ret));
+   {
+      int ret = tvk_bo_new(dev->fd, size, 0x10000, domain, 0, (uint32_t)mt->kind << 8, &mem->bo);
+      if (ret) {
+         vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
+         return vk_errorf(dev, domain == TVK_DOMAIN_VRAM ?
+                               VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_ERROR_OUT_OF_HOST_MEMORY,
+                          "GEM_NEW de %" PRIu64 " bytes: %s", size, strerror(-ret));
+      }
    }
 
    /* direcciones de buffer: la ranura g[] global cubre 4 GiB y la textura de los gráficos 2 GiB */
@@ -1533,9 +1703,38 @@ tvk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
    if (!buffer)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+#ifdef __APPLE__
+   /* Common requirements reconstruct usage but lose the external handle type.
+    * Keep the exception local to imported buffers, never ordinary allocations. */
+   const VkExternalMemoryBufferCreateInfo *ext =
+      vk_find_struct_const(pCreateInfo->pNext, EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
+   const VkBufferUsageFlags2 metal = VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+      VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+      VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+   buffer->metal_host = ext && ext->handleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT &&
+                        buffer->vk.usage == metal;
+#endif
    *pBuffer = tvk_buffer_to_handle(buffer);
    return VK_SUCCESS;
 }
+
+#ifdef __APPLE__
+VKAPI_ATTR void VKAPI_CALL
+tvk_GetBufferMemoryRequirements2(VkDevice device, const VkBufferMemoryRequirementsInfo2 *info,
+                                 VkMemoryRequirements2 *req)
+{
+   vk_common_GetBufferMemoryRequirements2(device, info, req);
+   VK_FROM_HANDLE(tvk_buffer, buf, info->buffer);
+   if (!buf->metal_host) return;
+   VK_FROM_HANDLE(tvk_device, dev, device);
+   struct tvk_physical_device *pdev = tvk_device_physical(dev);
+   req->memoryRequirements.memoryTypeBits = 0;
+   for (unsigned i = 0; i < pdev->type_count; ++i)
+      if (pdev->mem[i].domain == TVK_DOMAIN_SYSTEM && !pdev->mem[i].kind)
+         req->memoryRequirements.memoryTypeBits |= 1u << i;
+}
+#endif
 
 VKAPI_ATTR void VKAPI_CALL
 tvk_DestroyBuffer(VkDevice device, VkBuffer _buffer, const VkAllocationCallbacks *pAllocator)

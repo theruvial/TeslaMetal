@@ -43,6 +43,23 @@
 static struct nir_shader_compiler_options tvk_nir_opts[MESA_SHADER_STAGES];
 static int tvk_opts_chipset;
 
+/* The watch layer brackets synchronous pipeline creation on this thread.
+ * No logging or malloc statistics in an ordinary build of the layer. */
+typedef void (*tvk_watch_callback)(const char *, unsigned);
+static __thread tvk_watch_callback tvk_watch;
+/* A watch build of the layer registered once. Draws happen outside any compile, on any thread. */
+static bool tvk_watching;
+static void tvk_watch_facts(const struct vk_shader *vk);
+
+__attribute__((visibility("default"))) tvk_watch_callback
+tvk_MetalWatchShader1(tvk_watch_callback callback)
+{
+   tvk_watch_callback previous = tvk_watch;
+   tvk_watch = callback;
+   tvk_watching |= callback != NULL;
+   return previous;
+}
+
 static void
 tvk_init_nir_options(void)
 {
@@ -78,6 +95,7 @@ static struct spirv_to_nir_options
 tvk_get_spirv_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
                       const struct vk_pipeline_robustness_state *rs)
 {
+   if (tvk_watch) tvk_watch("spirv-to-nir", stage);
    return (struct spirv_to_nir_options) {
       .environment = NIR_SPIRV_VULKAN,
       .ubo_addr_format = nir_address_format_32bit_index_offset,
@@ -186,6 +204,7 @@ tvk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
 {
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
+   if (tvk_watch) tvk_watch("nir-preprocess", nir->info.stage);
    nir_lower_compute_system_values_options csv = {
       .has_base_workgroup_id = false,
    };
@@ -234,6 +253,7 @@ tvk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
       NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
                nir->info.stage == MESA_SHADER_FRAGMENT ? nir_var_shader_out : nir_var_shader_in | nir_var_shader_out,
                UINT32_MAX);
+   if (tvk_watch) tvk_watch("runtime-cache", nir->info.stage);
 }
 
 /* Lo que influye en la compilación además del SPIR-V: el sombreado por muestra del fragment shader */
@@ -264,6 +284,8 @@ tvk_hash_state(struct vk_physical_device *vk_pdev, const struct vk_graphics_pipe
 /* ---- Descriptores → ranuras ---- */
 
 struct tvk_slot_map {
+   bool global_tex; /* buffers by address are read through a texture, not g[] */
+   bool overflow;
    /* base de ranura por (conjunto, enlace); -1 si no es un buffer */
    int16_t base[TVK_MAX_SETS][64];
    /* unidad de textura (TIC) y de sampler (TSC) por (conjunto, enlace); -1 si no tiene */
@@ -293,9 +315,11 @@ tvk_map_idx(const struct tvk_slot_map *map, uint32_t set, uint32_t binding)
 
 static void
 tvk_build_slots(struct tvk_shader *sh, struct tvk_slot_map *map,
-                uint32_t set_count, struct vk_descriptor_set_layout * const *set_layouts, bool global)
+                uint32_t set_count, struct vk_descriptor_set_layout * const *set_layouts, bool global, bool global_tex)
 {
    memset(map, 0xff, sizeof(*map));
+   map->overflow = false;
+   map->global_tex = global && global_tex;
    memset(map->nb, 0, sizeof(map->nb));
    memset(sh->ssbo_unit, 0xff, sizeof(sh->ssbo_unit));
    for (uint32_t s = 0; s < MIN2(set_count, TVK_MAX_SETS); s++) {
@@ -339,6 +363,7 @@ tvk_build_slots(struct tvk_shader *sh, struct tvk_slot_map *map,
             uint8_t *count = cs ? &sh->img_count : &sh->tex_count;
             struct tvk_slot *slots = cs ? sh->img : sh->tex;
             const uint32_t max = cs ? TVK_MAX_IMAGES : TVK_MAX_TEXTURES;
+            map->overflow |= bd->count > max - *count;
             map->img[s][b] = *count;
             for (uint32_t i = 0; i < bd->count && *count < max; i++)
                slots[(*count)++] = (struct tvk_slot) { .set = s, .desc_index = bd->desc_index + i };
@@ -364,6 +389,7 @@ tvk_build_slots(struct tvk_shader *sh, struct tvk_slot_map *map,
          uint8_t *count = ssbo ? &sh->ssbo_count : &sh->ubo_count;
          struct tvk_slot *slots = ssbo ? sh->ssbo : sh->ubo;
          uint32_t max = ssbo ? TVK_MAX_SSBOS : TVK_MAX_UBOS;
+         map->overflow |= bd->count > max - *count;
          /* los UBO empiezan en c1 (c0 son las constantes de empuje) */
          map->base[s][b] = *count + (ubo ? 1 : 0);
          for (uint32_t i = 0; i < bd->count && *count < max; i++) {
@@ -386,10 +412,10 @@ tvk_build_slots(struct tvk_shader *sh, struct tvk_slot_map *map,
    /* direcciones de buffer: una ranura más, después de las de los conjuntos (en cálculo antes de las imágenes, que
     * van tras los SSBO) */
    if (global) {
-      if (sh->vk.stage == MESA_SHADER_COMPUTE && sh->ssbo_count < TVK_MAX_SSBOS) {
+      if (!map->global_tex && sh->ssbo_count < TVK_MAX_SSBOS) {
          map->global = sh->ssbo_count;
          sh->ssbo[sh->ssbo_count++] = (struct tvk_slot) { .global = 1 };
-      } else if (sh->vk.stage != MESA_SHADER_COMPUTE && sh->tex_count < TVK_MAX_TEXTURES) {
+      } else if (map->global_tex && sh->tex_count < TVK_MAX_TEXTURES) {
          map->global = sh->tex_count;
          sh->tex[sh->tex_count++] = (struct tvk_slot) { .global = 1 };
       }
@@ -422,6 +448,50 @@ tvk_usa_global(nir_shader *nir)
       }
    }
    return false;
+}
+
+/* Does a compute shader only read by address? Then the reads can go through the texture, as in drawing shaders, and the
+ * optimizer can stay on. Without it Apple's tent filter took 19 s to compile, ran out of registers and drew nothing
+ * (2026-12-29). Anything that might write, or must see another thread's write, keeps g[]. */
+static bool
+tvk_global_only_read(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            switch (in->intrinsic) {
+            case nir_intrinsic_load_global:
+            case nir_intrinsic_load_global_constant:
+               if (nir_intrinsic_access(in) & (ACCESS_VOLATILE | ACCESS_COHERENT))
+                  return false;
+               break;
+            case nir_intrinsic_load_deref:
+               if (nir_deref_mode_may_be(nir_src_as_deref(in->src[0]), nir_var_mem_global) &&
+                   (nir_intrinsic_access(in) & (ACCESS_VOLATILE | ACCESS_COHERENT)))
+                  return false;
+               break;
+            case nir_intrinsic_store_global:
+            case nir_intrinsic_global_atomic:
+            case nir_intrinsic_global_atomic_swap:
+               return false;
+            case nir_intrinsic_store_deref:
+            case nir_intrinsic_copy_deref:
+            case nir_intrinsic_memcpy_deref:
+            case nir_intrinsic_deref_atomic:
+            case nir_intrinsic_deref_atomic_swap:
+               if (nir_deref_mode_may_be(nir_src_as_deref(in->src[0]), nir_var_mem_global))
+                  return false;
+               break;
+            default:
+               break;
+            }
+         }
+      }
+   }
+   return true;
 }
 
 /* Palabra de 32 bits en la dirección a (alineada a 4) con la textura RGBA32UI de la memoria global */
@@ -501,7 +571,7 @@ tvk_global_read(nir_intrinsic_instr *in)
 
 struct tvk_promotion {
    struct tvk_shader *shader;
-   bool table;
+   bool table, literal;
 };
 
 static bool
@@ -556,6 +626,15 @@ tvk_promote_constant(nir_builder *b, nir_intrinsic_instr *in, void *data)
    }
 
    b->cursor = nir_before_instr(&in->instr);
+   /* A draw can bind all its constants on 256-byte boundaries. In that
+    * variant every byte offset is literal, with no dependent c0 read. */
+   if (pass->literal) {
+      nir_def *v = nir_load_ubo(b, n, 32, nir_imm_int(b, 1 + sh->ubo_count + j),
+         nir_imm_int(b, offset), .align_mul = 4, .range_base = offset, .range = 4*n);
+      nir_def_rewrite_uses(&in->def, v);
+      nir_instr_remove(&in->instr);
+      return true;
+   }
    /* Private tail of c0. The driver writes the low eight address bits. */
    nir_def *low = nir_load_ubo(b, 1, 32, nir_imm_int(b, 0),
       nir_imm_int(b, TVK_MAX_PUSH + 4*j), .align_mul = 4,
@@ -574,7 +653,7 @@ static bool
 tvk_lower_global_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    const struct tvk_slot_map *map = data;
-   const bool cs = b->shader->info.stage == MESA_SHADER_COMPUTE;
+   const bool cs = !map->global_tex; /* g[] */
    b->cursor = nir_before_instr(&intr->instr);
    nir_def *r = NULL;
    switch (intr->intrinsic) {
@@ -712,6 +791,82 @@ tvk_cadena(nir_builder *b, nir_def *idx, unsigned i, unsigned n, tvk_emite_fn em
    nir_def *e = tvk_cadena(b, idx, i + 1, n, emite, data);
    nir_pop_if(b, NULL);
    return a ? nir_if_phi(b, a, e) : NULL;
+}
+
+/* La misma cadena, pero emitiendo varios accesos a la vez (agrupación): en cada hoja se generan
+ * todos los accesos del grupo y se devuelve un phi por acceso (NULL en los que no tienen
+ * resultado). Con un solo acceso equivale a tvk_cadena. */
+typedef void (*tvk_emite_multi_fn)(nir_builder *b, unsigned i, void *data, nir_def **outs);
+
+#define TVK_GRP_MAX 32
+
+static void
+tvk_cadena_multi(nir_builder *b, nir_def *idx, unsigned i, unsigned n,
+                 tvk_emite_multi_fn emite, void *data, unsigned nouts, nir_def **outs)
+{
+   if (i + 1 >= n) {
+      emite(b, i, data, outs);
+      return;
+   }
+   nir_def *a[TVK_GRP_MAX], *e[TVK_GRP_MAX];
+   nir_push_if(b, nir_ieq_imm(b, idx, i));
+   emite(b, i, data, a);
+   nir_push_else(b, NULL);
+   tvk_cadena_multi(b, idx, i + 1, n, emite, data, nouts, e);
+   nir_pop_if(b, NULL);
+   for (unsigned k = 0; k < nouts; k++)
+      outs[k] = a[k] ? nir_if_phi(b, a[k], e[k]) : NULL;
+}
+
+/* ¿Está el valor definido en otro bloque (domina a este: el NIR es SSA válido) o antes de la
+ * instrucción `antes` en el mismo bloque? defmap lleva de cada def definida en el bloque a su
+ * instrucción, y pos la posición (índice + 1) de cada instrucción del bloque. Sirve para saber
+ * si un acceso puede adelantarse a la posición del primero de su grupo sin usar valores que
+ * aún no existen. Las constantes (load_const) cuentan como listas: al expandir el grupo se
+ * sube una copia de cada una que quede después del ancla (tvk_const_hoisted), porque una
+ * constante se puede materializar en cualquier punto. */
+static bool
+tvk_def_lista(nir_def *d, struct hash_table *defmap, struct hash_table *pos, nir_instr *antes)
+{
+   struct hash_entry *he = _mesa_hash_table_search(defmap, d);
+   if (!he)
+      return true; /* definido en otro bloque (domina a este) o valor de la función */
+   nir_instr *pi = he->data;
+   if (pi->type == nir_instr_type_load_const)
+      return true;
+   struct hash_entry *ha = _mesa_hash_table_search(pos, antes);
+   struct hash_entry *hp = _mesa_hash_table_search(pos, pi);
+   return ha && hp && (uintptr_t)hp->data < (uintptr_t)ha->data;
+}
+
+/* Si d es una constante definida en el mismo bloque pero después del ancla, inserta una copia
+ * justo antes del ancla (el cursor del builder ya está ahí) y devuelve su def; si no, devuelve
+ * d. viejos/nuevos guardan las copias ya hechas en esta expansión para no repetirlas. */
+static nir_def *
+tvk_const_hoisted(nir_builder *b, struct hash_table *defmap, struct hash_table *pos,
+                  nir_instr *ancla, nir_def *d,
+                  nir_def **viejos, nir_def **nuevos, unsigned *nv)
+{
+   struct hash_entry *he = _mesa_hash_table_search(defmap, d);
+   if (!he)
+      return d;
+   nir_instr *pi = he->data;
+   if (pi->type != nir_instr_type_load_const || pi->block != ancla->block)
+      return d;
+   struct hash_entry *ha = _mesa_hash_table_search(pos, ancla);
+   struct hash_entry *hp = _mesa_hash_table_search(pos, pi);
+   if (!ha || !hp || (uintptr_t)hp->data < (uintptr_t)ha->data)
+      return d;
+   for (unsigned i = 0; i < *nv; i++)
+      if (viejos[i] == d)
+         return nuevos[i];
+   nir_instr *c = nir_instr_clone(b->shader, pi);
+   nir_builder_instr_insert(b, c);
+   nir_def *nd = &nir_instr_as_load_const(c)->def;
+   viejos[*nv] = d;
+   nuevos[*nv] = nd;
+   (*nv)++;
+   return nd;
 }
 
 /* Un deref de imagen o sampler: unidad del elemento 0, índice dinámico (NULL si es constante) y longitud */
@@ -870,45 +1025,289 @@ tvk_lower_gather_cmp_instr(nir_builder *b, nir_instr *instr, void *data)
    return true;
 }
 
+/* Mira un acceso a textura con deref sin tocar la instrucción: deja en d la unidad base y el
+ * índice dinámico de textura y de sampler. Devuelve 0 si no hay fuente deref de textura, 1 si el
+ * acceso es constante y 2 si es dinámico. */
+static int
+tvk_tex_mira(nir_tex_instr *tex, const struct tvk_slot_map *map, struct tvk_tex_dyn *d)
+{
+   int idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   if (idx < 0)
+      return 0;
+   d->tex = tex;
+   d->sh = map->sh;
+   d->ti = 0;
+   d->t = tvk_deref_unit(map, tex->src[idx].src, map->tex, map->sh->tex_count);
+   d->s = (struct tvk_deref_unit) { 0, NULL, 1 };
+   idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+   if (idx >= 0)
+      d->s = tvk_deref_unit(map, tex->src[idx].src, map->smp, map->sh->smp_count);
+   return d->t.dyn || d->s.dyn ? 2 : 1;
+}
+
+/* Quita las fuentes deref de la instrucción y le pone las unidades base que tvk_tex_mira dejó en
+ * d. Devuelve si tenía fuente deref de sampler. */
+static bool
+tvk_tex_commit(nir_tex_instr *tex, struct tvk_tex_dyn *d)
+{
+   int idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   nir_tex_instr_remove_src(tex, idx);
+   idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+   if (idx >= 0)
+      nir_tex_instr_remove_src(tex, idx);
+   tex->texture_index = d->t.unit;
+   tex->sampler_index = d->s.unit;
+   return idx >= 0;
+}
+
+/* Termina un acceso constante: qué componentes se juntan (tg4) y con qué sampler se usa la unidad
+ * final (coordenadas no normalizadas y color de borde según la vista: se eligen TIC y TSC al
+ * enlazar). */
+static void
+tvk_tex_termina_const(const struct tvk_slot_map *map, struct tvk_tex_dyn *d, bool con_sampler)
+{
+   nir_tex_instr *tex = d->tex;
+   tvk_tex_gather_comp(map->sh, tex);
+   if (con_sampler && tex->texture_index < map->sh->tex_count) {
+      uint8_t *par = &map->sh->tex[tex->texture_index].smp_par;
+      const unsigned su = tex->sampler_index;
+      *par = !*par || *par == su + 1 ? su + 1 : 0xff;
+   }
+}
+
 static bool
 tvk_lower_tex_instr(nir_builder *b, nir_instr *instr, void *data)
 {
    const struct tvk_slot_map *map = data;
    if (instr->type != nir_instr_type_tex)
       return false;
-   nir_tex_instr *tex = nir_instr_as_tex(instr);
-
-   int idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
-   if (idx < 0)
+   struct tvk_tex_dyn d;
+   int r = tvk_tex_mira(nir_instr_as_tex(instr), map, &d);
+   if (!r)
       return false;
-   struct tvk_tex_dyn d = { .tex = tex, .sh = map->sh };
-   d.t = tvk_deref_unit(map, tex->src[idx].src, map->tex, map->sh->tex_count);
-   nir_tex_instr_remove_src(tex, idx);
-   d.s = (struct tvk_deref_unit) { 0, NULL, 1 };
-   idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
-   if (idx >= 0) {
-      d.s = tvk_deref_unit(map, tex->src[idx].src, map->smp, map->sh->smp_count);
-      nir_tex_instr_remove_src(tex, idx);
-   }
-   tex->texture_index = d.t.unit;
-   tex->sampler_index = d.s.unit;
-   if (!d.t.dyn && !d.s.dyn) {
-      tvk_tex_gather_comp(map->sh, tex);
-      /* con qué sampler se usa la unidad final (coordenadas no normalizadas y color de borde según la vista: se
-       * eligen TIC y TSC al enlazar) */
-      if (idx >= 0 && tex->texture_index < map->sh->tex_count) {
-         uint8_t *par = &map->sh->tex[tex->texture_index].smp_par;
-         const unsigned su = tex->sampler_index;
-         *par = !*par || *par == su + 1 ? su + 1 : 0xff;
-      }
+   bool con_sampler = tvk_tex_commit(nir_instr_as_tex(instr), &d);
+   if (r == 1) {
+      tvk_tex_termina_const(map, &d, con_sampler);
       return true;
    }
-   b->cursor = nir_before_instr(&tex->instr);
-   nir_def *r = d.t.dyn ? tvk_cadena(b, d.t.dyn, 0, d.t.len, tvk_tex_emite_t, &d)
-                        : tvk_cadena(b, d.s.dyn, 0, d.s.len, tvk_tex_emite_s, &d);
-   nir_def_rewrite_uses(&tex->def, r);
-   nir_instr_remove(&tex->instr);
+   b->cursor = nir_before_instr(instr);
+   nir_def *res = d.t.dyn ? tvk_cadena(b, d.t.dyn, 0, d.t.len, tvk_tex_emite_t, &d)
+                          : tvk_cadena(b, d.s.dyn, 0, d.s.len, tvk_tex_emite_s, &d);
+   nir_def_rewrite_uses(&d.tex->def, res);
+   nir_instr_remove(instr);
    return true;
+}
+
+/* ---- Un solo árbol de selección por índice dinámico (accesos a textura agrupados) ----
+ * Antes cada acceso con índice dinámico construía su propia cadena de if: un filtro que lee la
+ * misma textura muchas veces con el mismo índice (el patrón de los filtros de convolución: misma
+ * fuente, muchos desplazamientos) pagaba el árbol entero por lectura — con T texturas y S
+ * samplers independientes, T*S copias por acceso. Ahora los accesos de un mismo bloque que
+ * comparten índice (misma clave: valor SSA del índice, unidad y longitud de textura y de
+ * sampler) se emiten en las hojas de un único árbol: un phi por acceso en cada unión.
+ * Un acceso solo entra en un grupo si todas sus fuentes (fuera de los deref, que se quitan) ya
+ * están definidas en la posición del primero del grupo; si no, forma su propio grupo ahí mismo.
+ * Las lecturas de textura son puras: adelantarlas dentro del bloque no cambia lo que leen.
+ * TVK_GROUP=0 lo apaga (cada acceso, su cadena, como antes). Si un bloque desborda las tablas,
+ * todo el shader vuelve al camino por instrucción. */
+
+struct tvk_tex_grupo {
+   struct tvk_tex_dyn m[TVK_GRP_MAX];
+   unsigned n;
+   unsigned ti;
+   struct tvk_shader *sh;
+};
+
+static void
+tvk_tex_grupo_final(nir_builder *b, struct tvk_tex_grupo *g, unsigned ti, unsigned si, nir_def **outs)
+{
+   for (unsigned k = 0; k < g->n; k++) {
+      nir_tex_instr *c = nir_instr_as_tex(nir_instr_clone(b->shader, &g->m[k].tex->instr));
+      c->texture_index = g->m[0].t.unit + ti;
+      c->sampler_index = g->m[0].s.unit + si;
+      tvk_tex_gather_comp(g->sh, c);
+      nir_builder_instr_insert(b, &c->instr);
+      outs[k] = &c->def;
+   }
+}
+
+static void
+tvk_tex_grupo_s(nir_builder *b, unsigned i, void *data, nir_def **outs)
+{
+   struct tvk_tex_grupo *g = data;
+   tvk_tex_grupo_final(b, g, g->ti, i, outs);
+}
+
+static void
+tvk_tex_grupo_t(nir_builder *b, unsigned i, void *data, nir_def **outs)
+{
+   struct tvk_tex_grupo *g = data;
+   if (g->m[0].s.dyn && g->m[0].s.dyn != g->m[0].t.dyn) {
+      g->ti = i;
+      tvk_cadena_multi(b, g->m[0].s.dyn, 0, g->m[0].s.len, tvk_tex_grupo_s, g, g->n, outs);
+   } else {
+      tvk_tex_grupo_final(b, g, i, g->m[0].s.dyn ? i : 0, outs);
+   }
+}
+
+static bool
+tvk_tex_misma_clave(const struct tvk_tex_dyn *a, const struct tvk_tex_dyn *b)
+{
+   return a->t.dyn == b->t.dyn && a->t.unit == b->t.unit && a->t.len == b->t.len &&
+          a->s.dyn == b->s.dyn && a->s.unit == b->s.unit && a->s.len == b->s.len;
+}
+
+static bool
+tvk_tex_lista(nir_tex_instr *tex, struct hash_table *defmap, struct hash_table *pos, nir_instr *ancla)
+{
+   for (unsigned s = 0; s < tex->num_srcs; s++) {
+      if (tex->src[s].src_type == nir_tex_src_texture_deref ||
+          tex->src[s].src_type == nir_tex_src_sampler_deref)
+         continue;
+      if (!tvk_def_lista(tex->src[s].src.ssa, defmap, pos, ancla))
+         return false;
+   }
+   return true;
+}
+
+/* Sube al ancla las constantes que los miembros del grupo usan y están definidas después. */
+static void
+tvk_tex_hoist(nir_builder *b, struct hash_table *defmap, struct hash_table *pos, struct tvk_tex_grupo *g)
+{
+   nir_def *viejos[TVK_GRP_MAX * 8], *nuevos[TVK_GRP_MAX * 8];
+   unsigned nv = 0;
+   b->cursor = nir_before_instr(&g->m[0].tex->instr);
+   for (unsigned k = 0; k < g->n; k++) {
+      nir_tex_instr *tex = g->m[k].tex;
+      for (unsigned s = 0; s < tex->num_srcs; s++) {
+         nir_def *nd = tvk_const_hoisted(b, defmap, pos, &g->m[0].tex->instr,
+                                         tex->src[s].src.ssa, viejos, nuevos, &nv);
+         if (nd != tex->src[s].src.ssa)
+            nir_src_rewrite(&tex->src[s].src, nd);
+      }
+   }
+}
+
+#define TVK_TEX_GRUPOS 256
+#define TVK_TEX_SUELTOS 8192
+
+/* Recorre un bloque sin tocar nada (solo tvk_tex_mira), agrupa los accesos dinámicos y después
+ * aplica: constantes, grupos en orden de creación y sueltos en su posición. Devuelve -1 si el
+ * bloque desborda las tablas (el llamador rehace todo el shader por el camino de siempre). */
+static int
+tvk_lower_tex_bloque(nir_builder *b, nir_shader *nir, nir_block *block,
+                     const struct tvk_slot_map *map, bool agrupar)
+{
+   struct hash_table *pos = _mesa_pointer_hash_table_create(NULL);
+   struct hash_table *defmap = _mesa_pointer_hash_table_create(NULL);
+   uintptr_t np = 0;
+   nir_foreach_instr(instr, block) {
+      _mesa_hash_table_insert(pos, instr, (void *)(++np));
+      nir_def *df = nir_instr_def(instr);
+      if (df)
+         _mesa_hash_table_insert(defmap, df, instr);
+   }
+   struct tvk_tex_grupo *grupos = ralloc_array(nir, struct tvk_tex_grupo, TVK_TEX_GRUPOS);
+   struct tvk_tex_dyn *sueltos = ralloc_array(nir, struct tvk_tex_dyn, TVK_TEX_SUELTOS);
+   struct tvk_tex_dyn *consts = ralloc_array(nir, struct tvk_tex_dyn, TVK_TEX_SUELTOS);
+   unsigned ng = 0, ns = 0, nc = 0;
+   bool progreso = false, desborda = false;
+   nir_foreach_instr(instr, block) {
+      if (instr->type != nir_instr_type_tex)
+         continue;
+      struct tvk_tex_dyn d;
+      int r = tvk_tex_mira(nir_instr_as_tex(instr), map, &d);
+      if (!r)
+         continue;
+      progreso = true;
+      if (r == 1) {
+         if (nc == TVK_TEX_SUELTOS) {
+            desborda = true;
+            break;
+         }
+         consts[nc++] = d;
+         continue;
+      }
+      struct tvk_tex_grupo *g = NULL;
+      if (agrupar) {
+         for (unsigned i = 0; i < ng; i++) {
+            if (grupos[i].n < TVK_GRP_MAX &&
+                tvk_tex_misma_clave(&grupos[i].m[0], &d) &&
+                tvk_tex_lista(d.tex, defmap, pos, &grupos[i].m[0].tex->instr)) {
+               g = &grupos[i];
+               break;
+            }
+         }
+      }
+      if (g) {
+         g->m[g->n++] = d;
+      } else if (ng < TVK_TEX_GRUPOS) {
+         g = &grupos[ng++];
+         memset(g, 0, sizeof(*g));
+         g->sh = map->sh;
+         g->m[g->n++] = d;
+      } else if (ns < TVK_TEX_SUELTOS) {
+         sueltos[ns++] = d;
+      } else {
+         desborda = true;
+         break;
+      }
+   }
+   if (!desborda) {
+      for (unsigned i = 0; i < nc; i++) {
+         bool con_sampler = tvk_tex_commit(consts[i].tex, &consts[i]);
+         tvk_tex_termina_const(map, &consts[i], con_sampler);
+      }
+      for (unsigned i = 0; i < ng; i++) {
+         struct tvk_tex_grupo *g = &grupos[i];
+         nir_def *res[TVK_GRP_MAX];
+         for (unsigned k = 0; k < g->n; k++)
+            tvk_tex_commit(g->m[k].tex, &g->m[k]);
+         tvk_tex_hoist(b, defmap, pos, g);
+         b->cursor = nir_before_instr(&g->m[0].tex->instr);
+         if (g->m[0].t.dyn)
+            tvk_cadena_multi(b, g->m[0].t.dyn, 0, g->m[0].t.len, tvk_tex_grupo_t, g, g->n, res);
+         else
+            tvk_cadena_multi(b, g->m[0].s.dyn, 0, g->m[0].s.len, tvk_tex_grupo_s, g, g->n, res);
+         for (unsigned k = 0; k < g->n; k++) {
+            nir_def_rewrite_uses(&g->m[k].tex->def, res[k]);
+            nir_instr_remove(&g->m[k].tex->instr);
+         }
+      }
+      for (unsigned i = 0; i < ns; i++) {
+         struct tvk_tex_dyn *d = &sueltos[i];
+         tvk_tex_commit(d->tex, d);
+         b->cursor = nir_before_instr(&d->tex->instr);
+         nir_def *res = d->t.dyn ? tvk_cadena(b, d->t.dyn, 0, d->t.len, tvk_tex_emite_t, d)
+                                 : tvk_cadena(b, d->s.dyn, 0, d->s.len, tvk_tex_emite_s, d);
+         nir_def_rewrite_uses(&d->tex->def, res);
+         nir_instr_remove(&d->tex->instr);
+      }
+   }
+   _mesa_hash_table_destroy(pos, NULL);
+   _mesa_hash_table_destroy(defmap, NULL);
+   return desborda ? -1 : (int)progreso;
+}
+
+static bool
+tvk_lower_tex_agrupado(nir_shader *nir, const struct tvk_slot_map *map)
+{
+   const char *e = getenv("TVK_GROUP");
+   const bool agrupar = !e || strcmp(e, "0");
+   bool progreso = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      bool p = false;
+      nir_foreach_block(block, impl) {
+         int r = tvk_lower_tex_bloque(&b, nir, block, map, agrupar);
+         if (r < 0)
+            return nir_shader_instructions_pass(nir, tvk_lower_tex_instr,
+                                                nir_metadata_control_flow, (void *)map);
+         p |= r;
+      }
+      progreso |= nir_progress(p, impl, nir_metadata_control_flow);
+   }
+   return progreso;
 }
 
 /* imageLoad/imageStore sin formato en el shader (shaderStorage{Read,Write}WithoutFormat): el codegen necesita
@@ -1487,6 +1886,216 @@ tvk_lower_buf_dyn_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* ---- Lo mismo para buffers: un árbol por índice dinámico y clase ----
+ * Los accesos dinámicos a buffers (load/store/atómicos sobre ubo/ssbo) comparten cadena cuando
+ * comparten el valor SSA del índice y la clase (base y nº de buffers de la clase). A diferencia
+ * de las texturas, los buffers se escriben: un grupo de lecturas se cierra ante cualquier
+ * escritura o atómico ajeno (y ante texturas, llamadas, barreras y demás accesos a memoria), y
+ * un grupo de escrituras/atómicos se cierra ante cualquier otro acceso a memoria ajeno, para que
+ * ningún acceso cambie de sitio respecto a otro con el que pueda aliasar. Dentro del grupo el
+ * orden se conserva: en cada hoja los accesos se emiten en su orden original, y solo una hoja se
+ * ejecuta. El índice ajustado (src - base) se calcula una sola vez por grupo.
+ * TVK_GROUP=0 lo apaga. Si un bloque desborda la tabla de grupos, todo el shader vuelve al
+ * camino por instrucción. */
+
+struct tvk_buf_grupo {
+   nir_intrinsic_instr *m[TVK_GRP_MAX];
+   unsigned n;
+   nir_def *clave; /* valor SSA del índice */
+   unsigned base, count;
+   bool escribe;
+};
+
+static void
+tvk_buf_grupo_emite(nir_builder *b, unsigned i, void *data, nir_def **outs)
+{
+   struct tvk_buf_grupo *g = data;
+   nir_def *idx = nir_imm_int(b, g->base + i); /* antes de las copias, que lo usan */
+   for (unsigned k = 0; k < g->n; k++) {
+      nir_intrinsic_instr *c = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &g->m[k]->instr));
+      nir_builder_instr_insert(b, &c->instr);
+      nir_src_rewrite(nir_get_io_index_src(c), idx);
+      outs[k] = nir_intrinsic_infos[c->intrinsic].has_dest ? &c->def : NULL;
+   }
+}
+
+/* Clase del acceso: base de su clase (1 ubo, 0 ssbo), o -1 si no es un acceso a buffer con
+ * índice. *escribe dice si escribe o es atómico. */
+static int
+tvk_buf_clase(nir_intrinsic_instr *intr, bool *escribe)
+{
+   *escribe = false;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_ubo:
+      return 1;
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_get_ssbo_size:
+      return 0;
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+      *escribe = true;
+      return 0;
+   default:
+      return -1;
+   }
+}
+
+/* ¿Puede esta instrucción observar o cambiar memoria (o sincronizar) de forma que adelantar un
+ * acceso a buffer a través de ella cambie el resultado? Las constantes push se leen de memoria
+ * de solo lectura durante la ejecución: no cuentan. */
+static bool
+tvk_buf_peligro(nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_tex || instr->type == nir_instr_type_call)
+      return true;
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   bool escribe;
+   if (tvk_buf_clase(intr, &escribe) >= 0)
+      return false; /* los propios accesos a buffer se tratan aparte */
+   return intr->intrinsic != nir_intrinsic_load_push_constant;
+}
+
+static bool
+tvk_buf_lista(nir_intrinsic_instr *intr, struct hash_table *defmap, struct hash_table *pos, nir_instr *ancla)
+{
+   nir_src *io = nir_get_io_index_src(intr);
+   for (unsigned s = 0; s < nir_intrinsic_infos[intr->intrinsic].num_srcs; s++) {
+      if (&intr->src[s] == io)
+         continue;
+      if (!tvk_def_lista(intr->src[s].ssa, defmap, pos, ancla))
+         return false;
+   }
+   return true;
+}
+
+/* Sube al ancla las constantes que los miembros del grupo usan y están definidas después. */
+static void
+tvk_buf_hoist(nir_builder *b, struct hash_table *defmap, struct hash_table *pos, struct tvk_buf_grupo *g)
+{
+   nir_def *viejos[TVK_GRP_MAX * 8], *nuevos[TVK_GRP_MAX * 8];
+   unsigned nv = 0;
+   b->cursor = nir_before_instr(&g->m[0]->instr);
+   for (unsigned k = 0; k < g->n; k++) {
+      nir_intrinsic_instr *intr = g->m[k];
+      nir_src *io = nir_get_io_index_src(intr);
+      for (unsigned s = 0; s < nir_intrinsic_infos[intr->intrinsic].num_srcs; s++) {
+         if (&intr->src[s] == io)
+            continue;
+         nir_def *nd = tvk_const_hoisted(b, defmap, pos, &g->m[0]->instr,
+                                         intr->src[s].ssa, viejos, nuevos, &nv);
+         if (nd != intr->src[s].ssa)
+            nir_src_rewrite(&intr->src[s], nd);
+      }
+   }
+}
+
+#define TVK_BUF_GRUPOS 512
+
+static int
+tvk_lower_buf_bloque(nir_builder *b, nir_shader *nir, nir_block *block,
+                     const struct tvk_shader *sh, bool agrupar)
+{
+   struct hash_table *pos = _mesa_pointer_hash_table_create(NULL);
+   struct hash_table *defmap = _mesa_pointer_hash_table_create(NULL);
+   uintptr_t np = 0;
+   nir_foreach_instr(instr, block) {
+      _mesa_hash_table_insert(pos, instr, (void *)(++np));
+      nir_def *df = nir_instr_def(instr);
+      if (df)
+         _mesa_hash_table_insert(defmap, df, instr);
+   }
+   struct tvk_buf_grupo *grupos = ralloc_array(nir, struct tvk_buf_grupo, TVK_BUF_GRUPOS);
+   unsigned ng = 0;
+   int abierto = -1; /* grupo que aún acepta miembros, o -1 */
+   bool progreso = false, desborda = false;
+   nir_foreach_instr(instr, block) {
+      if (instr->type != nir_instr_type_intrinsic) {
+         if (tvk_buf_peligro(instr))
+            abierto = -1;
+         continue;
+      }
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      bool escribe;
+      int base = tvk_buf_clase(intr, &escribe);
+      if (base < 0) {
+         if (tvk_buf_peligro(instr))
+            abierto = -1;
+         continue;
+      }
+      nir_src *io = nir_get_io_index_src(intr);
+      unsigned count = base ? sh->ubo_count : sh->ssbo_count;
+      if (!count || nir_src_is_const(*io)) {
+         abierto = -1; /* sin cadena, pero toca memoria: cierra el grupo abierto */
+         continue;
+      }
+      progreso = true;
+      struct tvk_buf_grupo *g = NULL;
+      if (agrupar && abierto >= 0) {
+         struct tvk_buf_grupo *a = &grupos[abierto];
+         if (a->n < TVK_GRP_MAX && a->clave == io->ssa && a->base == (unsigned)base &&
+             a->count == count && a->escribe == escribe &&
+             tvk_buf_lista(intr, defmap, pos, &a->m[0]->instr))
+            g = a;
+      }
+      if (!g) {
+         if (ng == TVK_BUF_GRUPOS) {
+            desborda = true;
+            break;
+         }
+         g = &grupos[ng++];
+         memset(g, 0, sizeof(*g));
+         g->clave = io->ssa;
+         g->base = base;
+         g->count = count;
+         g->escribe = escribe;
+         abierto = (int)(ng - 1);
+      }
+      g->m[g->n++] = intr;
+   }
+   if (!desborda) {
+      for (unsigned i = 0; i < ng; i++) {
+         struct tvk_buf_grupo *g = &grupos[i];
+         nir_def *res[TVK_GRP_MAX];
+         tvk_buf_hoist(b, defmap, pos, g);
+         b->cursor = nir_before_instr(&g->m[0]->instr);
+         nir_def *ajustado = nir_iadd_imm(b, g->clave, -(int)g->base);
+         tvk_cadena_multi(b, ajustado, 0, g->count, tvk_buf_grupo_emite, g, g->n, res);
+         for (unsigned k = 0; k < g->n; k++) {
+            if (res[k])
+               nir_def_rewrite_uses(&g->m[k]->def, res[k]);
+            nir_instr_remove(&g->m[k]->instr);
+         }
+      }
+   }
+   _mesa_hash_table_destroy(pos, NULL);
+   _mesa_hash_table_destroy(defmap, NULL);
+   return desborda ? -1 : (int)progreso;
+}
+
+static bool
+tvk_lower_buf_agrupado(nir_shader *nir, const struct tvk_shader *sh)
+{
+   const char *e = getenv("TVK_GROUP");
+   const bool agrupar = !e || strcmp(e, "0");
+   bool progreso = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      bool p = false;
+      nir_foreach_block(block, impl) {
+         int r = tvk_lower_buf_bloque(&b, nir, block, sh, agrupar);
+         if (r < 0)
+            return nir_shader_intrinsics_pass(nir, tvk_lower_buf_dyn_instr,
+                                              nir_metadata_none, (void *)sh);
+         p |= r;
+      }
+      progreso |= nir_progress(p, impl, nir_metadata_none);
+   }
+   return progreso;
+}
+
 /* SSBO en un shader gráfico (no hay memoria global fuera del cálculo): cada palabra con texelFetch de la textura
  * de buffer R32UI de su memoria, desde el desplazamiento del descriptor (AUX); fuera del rango da 0. Escrituras y
  * atómicos no se pueden (vertexPipelineStoresAndAtomics y fragmentStoresAndAtomics están apagadas). */
@@ -1604,7 +2213,7 @@ tvk_lower_helper_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
 
 static void
-tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo, bool robust_img, bool fast)
+tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo, bool robust_img, unsigned fast)
 {
    /* robustImageAccess: el hardware no comprueba los límites de las superficies (g[] o TIC); cada acceso a una
     * imagen se compara con su tamaño (las lecturas de fuera dan 0, las escrituras se descartan) */
@@ -1672,8 +2281,7 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo,
    }
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_descriptors_instr,
             nir_metadata_control_flow, (void *)map);
-   NIR_PASS(_, nir, nir_shader_instructions_pass, tvk_lower_tex_instr,
-            nir_metadata_control_flow, (void *)map);
+   NIR_PASS(_, nir, tvk_lower_tex_agrupado, (void *)map);
    NIR_PASS(_, nir, nir_shader_instructions_pass, tvk_lower_gather_cmp_instr,
             nir_metadata_control_flow, map->sh);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_image_instr,
@@ -1701,7 +2309,7 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo,
          NIR_PASS(progress, nir, nir_opt_loop_unroll);
       } while (progress);
       /* Match consumers before replacing any 32-bit table words. */
-      struct tvk_promotion pass = { map->sh, true };
+      struct tvk_promotion pass = { map->sh, true, fast == 2 };
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_promote_constant,
                nir_metadata_control_flow, &pass);
       NIR_PASS(_, nir, nir_opt_dce);
@@ -1717,7 +2325,7 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo,
    NIR_PASS(_, nir, nir_lower_int64);
    /* The fetches that replaced buffer reads: join equal ones, and take those whose address does not change
     * out of loops. The default filter only moves what the loop would run anyway. */
-   if (nir->info.stage != MESA_SHADER_COMPUTE && map->global >= 0) {
+   if (map->global_tex && map->global >= 0) {
       bool progress;
       do {
          progress = false;
@@ -1762,7 +2370,7 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo,
                nir_metadata_control_flow, NULL);
 
    NIR_PASS(_, nir, nir_opt_constant_folding);
-   NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_buf_dyn_instr, nir_metadata_none, map->sh);
+   NIR_PASS(_, nir, tvk_lower_buf_agrupado, map->sh);
    if (nir->info.stage != MESA_SHADER_COMPUTE)
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_ssbo_gfx_instr, nir_metadata_control_flow,
                map->sh);
@@ -2065,11 +2673,21 @@ tvk_assign_slots(struct nv50_ir_prog_info_out *info)
 
 static unsigned tvk_code_segment(mesa_shader_stage stage);
 
+static void tvk_const_ctx_mark_dead(struct tvk_device *dev, struct tvk_const_ctx *ctx);
+static void tvk_const_ctx_release(struct tvk_device *dev, struct tvk_const_ctx *ctx);
+
 static void
 tvk_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
                    const VkAllocationCallbacks *pAllocator)
 {
    struct tvk_shader *sh = container_of(vk_shader, struct tvk_shader, vk);
+   if (sh->const_ctx) {
+      struct tvk_device *dev = container_of(vk_dev, struct tvk_device, vk);
+      struct tvk_const_ctx *ctx = sh->const_ctx;
+      sh->const_ctx = NULL;
+      tvk_const_ctx_mark_dead(dev, ctx);
+      tvk_const_ctx_release(dev, ctx);
+   }
    if (sh->fast)
       tvk_shader_destroy(vk_dev, &sh->fast->vk, pAllocator);
    if (sh->code_in_seg) {
@@ -2124,8 +2742,17 @@ static const struct vk_shader_ops tvk_shader_ops = {
 static VkResult tvk_alloc_code(struct tvk_device *dev, struct tvk_shader *sh);
 static VkResult tvk_write_code(struct tvk_device *dev, struct tvk_shader *sh);
 
+/* The cache already writes children recursively. At most one extra
+ * child of a fast fragment shader, never another stage or deeper. */
+static bool
+tvk_literal_fs(void)
+{
+   const char *mode = getenv("TVK_LITERAL_FS");
+   return mode && !strcmp(mode, "1");
+}
+
 static VkResult
-tvk_read_shader(struct vk_device *vk_dev, struct blob_reader *blob, bool fast,
+tvk_read_shader(struct vk_device *vk_dev, struct blob_reader *blob, unsigned fast,
                 const VkAllocationCallbacks *pAllocator, struct vk_shader **shader_out)
 {
    struct tvk_device *dev = container_of(vk_dev, struct tvk_device, vk);
@@ -2144,7 +2771,8 @@ tvk_read_shader(struct vk_device *vk_dev, struct blob_reader *blob, bool fast,
    blob_copy_bytes(blob, (char *)sh + TVK_SHADER_DATA_OFFSET, sizeof(*sh) - TVK_SHADER_DATA_OFFSET);
    uint32_t extra = blob_read_uint32(blob);
    if (extra > 1 || (extra && stage != MESA_SHADER_VERTEX && stage != MESA_SHADER_FRAGMENT) ||
-       (fast && extra) || !!sh->constant_count != fast ||
+       (extra && fast && (fast >= 2 || stage != MESA_SHADER_FRAGMENT)) ||
+       !!sh->constant_count != !!fast ||
        sh->constant_count + sh->ubo_count > TVK_MAX_UBOS ||
        blob->overrun || !sh->code_size || (sh->reloc_size && tvk_reloc_size(reloc) != sh->reloc_size)) {
       vk_shader_free(&dev->vk, pAllocator, &sh->vk);
@@ -2177,19 +2805,25 @@ tvk_read_shader(struct vk_device *vk_dev, struct blob_reader *blob, bool fast,
    }
    if (extra) {
       struct vk_shader *child;
-      result = tvk_read_shader(vk_dev, blob, true, pAllocator, &child);
+      result = tvk_read_shader(vk_dev, blob, fast + 1, pAllocator, &child);
       if (result != VK_SUCCESS || child->stage != stage) {
          if (result == VK_SUCCESS)
             tvk_shader_destroy(vk_dev, child, pAllocator);
          tvk_shader_destroy(vk_dev, &sh->vk, pAllocator);
          return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
       }
-      sh->fast = container_of(child, struct tvk_shader, vk);
-      sh->vk.scratch_size = MAX2(sh->vk.scratch_size, child->scratch_size);
+      if (fast && !tvk_literal_fs()) {
+         tvk_shader_destroy(vk_dev, child, pAllocator);
+      } else {
+         sh->fast = container_of(child, struct tvk_shader, vk);
+         sh->vk.scratch_size = MAX2(sh->vk.scratch_size, child->scratch_size);
+      }
    }
    if (getenv("TVK_DEBUG_CACHE"))
       fprintf(stderr, "tesla: shader %s de la caché (%u bytes en 0x%x)\n", mesa_shader_stage_name(stage),
               sh->code_size, sh->code_base);
+   if (!fast)
+      tvk_watch_facts(&sh->vk);
    *shader_out = &sh->vk;
    return VK_SUCCESS;
 }
@@ -2363,6 +2997,40 @@ tvk_report(const char *format, ...)
    va_end(args);
 }
 
+/* One line per pipeline stage, on a fresh compile and on a cache hit alike. The layer prints it with its job
+ * number, which ties it to the pipeline label. Code bytes tie it to the draw line below. Counts only. */
+static void
+tvk_watch_facts(const struct vk_shader *vk)
+{
+   if (!tvk_watch)
+      return;
+   const struct tvk_shader *sh = container_of(vk, struct tvk_shader, vk);
+   char line[192];
+   snprintf(line, sizeof line, "code %u regs %u tex %u fast-code %u fast-regs %u slots %u "
+            "instrs %u fetches %u loops %u fast-instrs %u fast-fetches %u fast-loops %u", sh->code_size,
+            sh->max_gpr, sh->tex_count, sh->fast ? sh->fast->code_size : 0, sh->fast ? sh->fast->max_gpr : 0,
+            sh->fast ? sh->fast->constant_count : 0, sh->instrs, sh->fetches, sh->loops,
+            sh->fast ? sh->fast->instrs : 0, sh->fast ? sh->fast->fetches : 0, sh->fast ? sh->fast->loops : 0);
+   tvk_watch(line, vk->stage);
+}
+
+void
+tvk_watch_draw(const struct tvk_shader *sh, int missing)
+{
+   const uint8_t bit = missing == -2 ? 4 : missing < 0 ? 1 : 2;
+   if (!tvk_watching || (sh->watched & bit))
+      return;
+   ((struct tvk_shader *)sh)->watched |= bit;   /* a lost race only repeats the line */
+   if (missing == -2)
+      tvk_report("tvk: draw code %u literal %u regs %u slots %u", sh->code_size,
+                 sh->fast->fast->code_size, sh->fast->fast->max_gpr, sh->fast->fast->constant_count);
+   else if (missing < 0)
+      tvk_report("tvk: draw code %u fast, fast-code %u", sh->code_size, sh->fast->code_size);
+   else
+      tvk_report("tvk: draw code %u slow, no address for slot %d (push %u field %u)", sh->code_size, missing,
+                 sh->fast->constants[missing].push, sh->fast->constants[missing].field);
+}
+
 /* Size of a shader at each stage of our own lowering, to see which step makes it grow. Counts only. */
 struct tvk_size { unsigned blocks, instrs, tex, loops; };
 extern void (*tvk_codegen_log)(const char *format, ...);
@@ -2385,8 +3053,23 @@ tvk_measure(nir_shader *nir)
    return n;
 }
 
+/* Válvula de tamaño: el coste de generar código crece más que linealmente con el nº de
+ * instrucciones NIR ya bajadas (medido: ver el informe de la pieza). Por encima de
+ * TVK_MAX_INSTRS_OK la variante rápida se salta;
+ * por encima de TVK_MAX_INSTRS_ERROR se devuelve un error limpio en tiempo acotado en vez de
+ * dejar la aplicación colgada dentro del compilador. TVK_BIG=1 lo apaga (depuración). */
+#define TVK_MAX_INSTRS_OK    10000
+#define TVK_MAX_INSTRS_ERROR 40000
+
+static bool
+tvk_valve_disabled(void)
+{
+   const char *e = getenv("TVK_BIG");
+   return e && *e == '1';
+}
+
 static VkResult
-tvk_compile_variant(struct tvk_device *dev, struct vk_shader_compile_info *info, bool fast,
+tvk_compile_variant(struct tvk_device *dev, struct vk_shader_compile_info *info, unsigned fast,
                    const struct vk_graphics_pipeline_state *state,
                    const VkAllocationCallbacks *pAllocator, struct vk_shader **out)
 {
@@ -2420,8 +3103,17 @@ tvk_compile_variant(struct tvk_device *dev, struct vk_shader_compile_info *info,
 
    struct tvk_slot_map map;
    const bool global = tvk_usa_global(nir);
-   tvk_build_slots(sh, &map, info->set_layout_count, info->set_layouts, global);
+   const bool global_tex = stage != MESA_SHADER_COMPUTE || tvk_global_only_read(nir);
+   tvk_build_slots(sh, &map, info->set_layout_count, info->set_layouts, global, global_tex);
    map.sh = sh;
+   /* g[15] is reserved for the code generator's memory barrier. */
+   if (stage == MESA_SHADER_COMPUTE &&
+       (map.overflow || sh->ssbo_count + sh->img_count > TVK_MAX_SSBOS ||
+        (global && map.global < 0))) {
+      ralloc_free(nir);
+      vk_shader_free(&dev->vk, pAllocator, &sh->vk);
+      return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT, "compute descriptor slots exhausted");
+   }
    /* con nullDescriptor se acota siempre: un descriptor nulo tiene tamaño 0 y su ranura no lleva a ninguna memoria */
    const bool nulos = dev->vk.enabled_features.nullDescriptor;
    const struct tvk_size first = tvk_measure(nir);
@@ -2436,6 +3128,14 @@ tvk_compile_variant(struct tvk_device *dev, struct vk_shader_compile_info *info,
    }
 
    if (stage == MESA_SHADER_COMPUTE) {
+      const uint32_t x = nir->info.workgroup_size[0], y = nir->info.workgroup_size[1],
+                     z = nir->info.workgroup_size[2];
+      if (!x || !y || !z || x > 512 || y > 512 || z > 64 || x * y * z > 512 ||
+          nir->info.shared_size > 16384 - TVK_SHARED_BASE) {
+         ralloc_free(nir);
+         vk_shader_free(&dev->vk, pAllocator, &sh->vk);
+         return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT, "compute block or shared memory exceeds NV50 limits");
+      }
       sh->block[0] = nir->info.workgroup_size[0];
       sh->block[1] = nir->info.workgroup_size[1];
       sh->block[2] = nir->info.workgroup_size[2];
@@ -2456,10 +3156,10 @@ tvk_compile_variant(struct tvk_device *dev, struct vk_shader_compile_info *info,
    pi.bin.smemSize = stage == MESA_SHADER_COMPUTE ? nir->info.shared_size + TVK_SHARED_BASE : 0;
    /* con memoria global (direcciones de buffer) alguna pasada del nivel 1 del codegen estropea los accesos (datos en
     * el registro de dirección, escrituras perdidas): sin optimizar van bien. TVK_OPT: para depurar el codegen.
-    * Only compute has those accesses: drawing shaders read global memory through a texture
+    * Only compute that writes by address has those accesses: other shaders read global memory through a texture
     * (tvk_lower_global_instr), so they keep the optimizer. Without it one of WindowServer's
     * shaders took 38 s and then failed to compile (2026-12-28). */
-   pi.optLevel = getenv("TVK_OPT") ? atoi(getenv("TVK_OPT")) : global && stage == MESA_SHADER_COMPUTE && !getenv("TVK_GOPT") ? 0 : 3;
+   pi.optLevel = getenv("TVK_OPT") ? atoi(getenv("TVK_OPT")) : global && !global_tex && !getenv("TVK_GOPT") ? 0 : 3;
    pi.dbgFlags = (getenv("TVK_DEBUG_SHADER") ? NV50_IR_DEBUG_BASIC : 0);
    pi.io.auxCBSlot = 15;
    pi.io.bufInfoBase = TVK_CB_AUX_BUF_INFO(0);
@@ -2494,11 +3194,32 @@ tvk_compile_variant(struct tvk_device *dev, struct vk_shader_compile_info *info,
       nir_foreach_block(block, impl)
          instrs += exec_list_length(&block->instr_list);
    const struct tvk_size last = tvk_measure(nir);
+   sh->instrs = last.instrs;
+   sh->fetches = last.tex;   /* pictures sampled, plus buffer reads that go through a texture unit */
+   sh->loops = last.loops;
+   if (!tvk_valve_disabled() && last.instrs > TVK_MAX_INSTRS_ERROR) {
+      ralloc_free(nir);
+      free(xfb);
+      vk_shader_free(&dev->vk, pAllocator, &sh->vk);
+      return vk_errorf(dev, VK_ERROR_UNKNOWN,
+                       "shader demasiado grande: %u instrucciones NIR (máximo %u)",
+                       last.instrs, (unsigned)TVK_MAX_INSTRS_ERROR);
+   }
+   if (tvk_watch) {
+      /* Log before entering the compiler. The ordinary timing log needs it to return. */
+      char phase[128];
+      snprintf(phase, sizeof phase, "nv50%s %u instructions %u blocks %u loops, before lowering %u %u %u tex %u to %u",
+               fast ? "-fast" : "", instrs, last.blocks, last.loops, first.instrs, first.blocks, first.loops,
+               first.tex, last.tex);
+      tvk_watch(phase, stage);
+   }
    tvk_codegen_log = tvk_report;
    const int64_t before = os_time_get_nano();
    int ret = nv50_ir_generate_code(&pi, &po);
    const int64_t took = (os_time_get_nano() - before) / 1000000;
+   if (tvk_watch) tvk_watch("release-nir", stage);
    ralloc_free(nir);
+   if (tvk_watch) tvk_watch("upload", stage);
    if (ret || took > 200)
       tvk_report("tvk: %s shader, %u instructions, optimizer %d: %lld ms, result %d, %u bytes, %u registers, %u spill",
                  mesa_shader_stage_name(stage), instrs, pi.optLevel, (long long)took, ret,
@@ -2524,6 +3245,10 @@ tvk_compile_variant(struct tvk_device *dev, struct vk_shader_compile_info *info,
    sh->smem_size = po.bin.smemSize;
    sh->num_barriers = po.numBarriers;
    sh->vk.scratch_size = po.bin.tlsSpace;
+   if (stage == MESA_SHADER_COMPUTE && getenv("TVK_CHECK_FIELDS"))
+      fprintf(stderr, "tvk size: %ux%ux%u, %u bytes, %u registers (highest half %u), %u spill, %u shared, %u buffers %u pictures %u textures\n",
+              sh->block[0], sh->block[1], sh->block[2], sh->code_size, sh->max_gpr, po.bin.maxGPR, sh->tls_space, sh->smem_size,
+              sh->ssbo_count, sh->img_count, sh->tex_count);
 
    sh->gfx.clip_enable = (1 << po.io.clipDistances) - 1;
    sh->gfx.cull_enable = ((1 << po.io.cullDistances) - 1) << po.io.clipDistances;
@@ -2580,7 +3305,652 @@ tvk_compile_variant(struct tvk_device *dev, struct vk_shader_compile_info *info,
    }
 
    *out = &sh->vk;
+   if (tvk_watch) tvk_watch("runtime-cache", stage);
    return VK_SUCCESS;
+}
+
+/* ---- Constant texture/sampler index variants (TVK_CONST_INDEX) ----
+ *
+ * Round 3 measured the cost of a runtime texture index: when the index
+ * into a texture/sampler array is not a NIR constant, tvk_cadena builds
+ * one access per array element and the chip picks per pixel (+40 dynamic
+ * instructions per pixel and 13.5x the code size on the login blur,
+ * versus a constant index, which collapses to the plain-copy kernel).
+ * WindowServer's blur supplies the index as data: it is constant for a
+ * whole draw but differs between draws, so it cannot fold at pipeline
+ * creation. This block bakes it instead:
+ *
+ * - At pipeline creation (only with TVK_CONST_INDEX=1) the pristine NIR
+ *   is cloned and scanned. A "site" is a dynamic texture/sampler array
+ *   index whose SSA value traces in a straight line (adds/subtracts of
+ *   constants, movs, width-preserving casts) to ONE load of a 32-bit
+ *   word from the push constants or from a UBO field at a constant byte
+ *   offset. Anything else (per-pixel values, phis, buffer/global loads,
+ *   non-constant offsets) is not a site and keeps today's shader.
+ * - At draw time the words are read (see tvk_const_fetch_word for the
+ *   finality argument) and form the variant key. A hit uses the baked
+ *   variant; a miss uses the plain shader and queues ONE background
+ *   compile. No draw ever compiles or waits. At most
+ *   TVK_MAX_CONST_VARIANTS variants per shader, no eviction.
+ * - tvk_const_index_bake re-runs the finder on a fresh clone of the
+ *   template and refuses unless it reproduces the recorded sites
+ *   exactly, then replaces each site's index def with the constant.
+ *   The ordinary pre-lowering fold then collapses the selection tree.
+ */
+
+static VkResult tvk_compile_shader(struct tvk_device *dev,
+                                   struct vk_shader_compile_info *info,
+                                   const struct vk_graphics_pipeline_state *state,
+                                   const VkAllocationCallbacks *allocator,
+                                   struct vk_shader **out);
+
+struct tvk_ci_found {
+   struct tvk_const_site site;
+   nir_def *index_def;            /* the SSA value used as the array index */
+   nir_intrinsic_instr *root;     /* the load the value comes from */
+};
+
+static bool
+tvk_const_index_on(void)
+{
+   const char *e = getenv("TVK_CONST_INDEX");
+   return e && !strcmp(e, "1");
+}
+
+/* Constant byte offset of a load_deref, walking the deref chain from the
+ * variable down. Only var/struct/constant-array steps over types with
+ * explicit layout are accepted; anything dynamic returns -1. */
+static int64_t
+tvk_ci_deref_offset(nir_deref_instr *deref)
+{
+   nir_deref_instr *chain[16];
+   unsigned n = 0;
+   for (nir_deref_instr *d = deref; d; d = nir_deref_instr_parent(d)) {
+      if (n >= ARRAY_SIZE(chain))
+         return -1;
+      chain[n++] = d;
+      if (d->deref_type == nir_deref_type_var)
+         break;
+   }
+   if (!n || chain[n - 1]->deref_type != nir_deref_type_var)
+      return -1;
+   int64_t off = 0;
+   for (int i = (int)n - 2; i >= 0; i--) {
+      nir_deref_instr *d = chain[i];
+      const struct glsl_type *parent_type = chain[i + 1]->type;
+      if (d->deref_type == nir_deref_type_struct) {
+         int o = glsl_get_struct_field_offset(parent_type, d->strct.index);
+         if (o < 0)
+            return -1;
+         off += o;
+      } else if (d->deref_type == nir_deref_type_array) {
+         if (!nir_src_is_const(d->arr.index))
+            return -1;
+         unsigned stride = glsl_get_explicit_stride(parent_type);
+         if (!stride)
+            return -1;
+         off += (int64_t)stride * (int64_t)nir_src_as_uint(d->arr.index);
+      } else {
+         return -1;
+      }
+   }
+   return off;
+}
+
+/* Classify a root load. On success fills kind/set/binding/offset of the
+ * site (delta and len are the caller's) and returns true. */
+static bool
+tvk_ci_root(nir_intrinsic_instr *load, struct tvk_const_site *site)
+{
+   if (load->intrinsic == nir_intrinsic_load_deref) {
+      nir_deref_instr *deref = nir_src_as_deref(load->src[0]);
+      if (!deref)
+         return false;
+      nir_variable *var = nir_deref_instr_get_variable(deref);
+      if (!var)
+         return false;
+      int64_t off = tvk_ci_deref_offset(deref);
+      if (off < 0)
+         return false;
+      if (var->data.mode == nir_var_mem_push_const) {
+         site->kind = TVK_CONST_SITE_PUSH;
+         site->set = 0;
+         site->binding = 0;
+      } else if (var->data.mode == nir_var_mem_ubo) {
+         site->kind = TVK_CONST_SITE_UBO;
+         site->set = var->data.descriptor_set;
+         site->binding = var->data.binding;
+      } else {
+         return false;
+      }
+      site->offset = (uint32_t)off;
+      return true;
+   }
+   if (load->intrinsic == nir_intrinsic_load_push_constant) {
+      if (!nir_src_is_const(load->src[0]))
+         return false;
+      site->kind = TVK_CONST_SITE_PUSH;
+      site->set = 0;
+      site->binding = 0;
+      site->offset = nir_intrinsic_base(load) + nir_src_as_uint(load->src[0]);
+      return true;
+   }
+   return false;
+}
+
+/* Trace an array-index value back to its root load. Only a straight line
+ * of constant adds/subtracts and movs over one 32-bit load is a site. */
+static bool
+tvk_ci_trace(nir_def *def, struct tvk_ci_found *out)
+{
+   int64_t delta = 0;
+   nir_scalar s = nir_scalar_chase_movs(nir_get_scalar(def, 0));
+   for (unsigned step = 0; step < 24; step++) {
+      if (nir_scalar_is_intrinsic(s)) {
+         nir_intrinsic_instr *load = nir_scalar_as_intrinsic(s);
+         if (load->def.bit_size != 32 || s.comp >= load->def.num_components)
+            return false;
+         if (!tvk_ci_root(load, &out->site))
+            return false;
+         out->site.offset += 4 * s.comp;
+         out->site.delta = (int32_t)delta;
+         out->root = load;
+         out->index_def = def;
+         return true;
+      }
+      if (!nir_scalar_is_alu(s))
+         return false;
+      nir_op op = nir_scalar_as_alu(s)->op;
+      if (op == nir_op_iadd) {
+         nir_scalar x = nir_scalar_chase_alu_src(s, 0);
+         nir_scalar y = nir_scalar_chase_alu_src(s, 1);
+         bool xc = nir_scalar_is_const(x), yc = nir_scalar_is_const(y);
+         if (xc == yc)
+            return false;
+         delta += (int64_t)(int32_t)nir_scalar_as_uint(xc ? x : y);
+         s = nir_scalar_chase_movs(xc ? y : x);
+      } else if (op == nir_op_isub) {
+         nir_scalar x = nir_scalar_chase_alu_src(s, 0);
+         nir_scalar y = nir_scalar_chase_alu_src(s, 1);
+         if (nir_scalar_is_const(x) || !nir_scalar_is_const(y))
+            return false;
+         delta -= (int64_t)(int32_t)nir_scalar_as_uint(y);
+         s = nir_scalar_chase_movs(x);
+      } else {
+         return false;
+      }
+   }
+   return false;
+}
+
+static unsigned
+tvk_ci_find_full(nir_shader *nir, struct tvk_ci_found *found)
+{
+   unsigned n = 0;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl)
+      return 0;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_tex)
+            continue;
+         nir_tex_instr *tex = nir_instr_as_tex(instr);
+         for (unsigned si = 0; si < tex->num_srcs; si++) {
+            if (tex->src[si].src_type != nir_tex_src_texture_deref &&
+                tex->src[si].src_type != nir_tex_src_sampler_deref)
+               continue;
+            nir_deref_instr *deref = nir_src_as_deref(tex->src[si].src);
+            if (!deref || deref->deref_type != nir_deref_type_array)
+               continue;
+            if (nir_src_is_const(deref->arr.index))
+               continue;
+            nir_deref_instr *parent = nir_deref_instr_parent(deref);
+            const struct glsl_type *at = parent ? parent->type : NULL;
+            unsigned len = at && glsl_type_is_array(at) ? glsl_get_length(at) : 0;
+            if (!len)
+               continue;
+            struct tvk_ci_found f;
+            memset(&f, 0, sizeof(f));
+            if (!tvk_ci_trace(deref->arr.index.ssa, &f)) {
+               /* Which kind of value picks the texture? Kinds and numbers only. Said a few times per program. */
+               static unsigned said;
+               if (tvk_watch && __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 40) {
+                  nir_instr *from = nir_def_instr(deref->arr.index.ssa);
+                  tvk_report("tvk: texture index not constant: instruction type %u, %s, array %u, stage %u", from->type,
+                             from->type == nir_instr_type_alu ? nir_op_infos[nir_instr_as_alu(from)->op].name :
+                             from->type == nir_instr_type_intrinsic ?
+                                nir_intrinsic_infos[nir_instr_as_intrinsic(from)->intrinsic].name : "-",
+                             len, nir->info.stage);
+               }
+               continue;
+            }
+            f.site.len = len;
+            unsigned j = 0;
+            for (; j < n; j++) {
+               if (found[j].index_def == f.index_def) {
+                  found[j].site.len = MIN2(found[j].site.len, len);
+                  break;
+               }
+            }
+            if (j == n && n < TVK_MAX_CONST_SITES)
+               found[n++] = f;
+         }
+      }
+   }
+   return n;
+}
+
+unsigned
+tvk_const_index_find(nir_shader *nir, struct tvk_const_site *sites)
+{
+   struct tvk_ci_found found[TVK_MAX_CONST_SITES];
+   unsigned n = tvk_ci_find_full(nir, found);
+   for (unsigned i = 0; i < n; i++)
+      sites[i] = found[i].site;
+   return n;
+}
+
+/* Replace every site's index def with the baked constant (word + delta).
+ * Refuses unless the finder reproduces the recorded sites exactly on
+ * this shader and every value is in range. */
+bool
+tvk_const_index_bake(nir_shader *nir, const struct tvk_const_site *sites,
+                     unsigned count, const uint32_t *words)
+{
+   struct tvk_ci_found found[TVK_MAX_CONST_SITES];
+   unsigned n = tvk_ci_find_full(nir, found);
+   if (n != count)
+      return false;
+   uint32_t values[TVK_MAX_CONST_SITES];
+   for (unsigned i = 0; i < n; i++) {
+      const struct tvk_const_site *a = &found[i].site, *b = &sites[i];
+      if (a->kind != b->kind || a->offset != b->offset ||
+          a->delta != b->delta || a->len != b->len ||
+          (a->kind == TVK_CONST_SITE_UBO &&
+           (a->set != b->set || a->binding != b->binding)))
+         return false;
+      int64_t value = (int64_t)(int32_t)words[i] + b->delta;
+      if (value < 0 || value >= (int64_t)b->len)
+         return false;
+      values[i] = (uint32_t)value;
+   }
+   for (unsigned i = 0; i < n; i++) {
+      nir_builder b = nir_builder_at(nir_before_def(found[i].index_def));
+      nir_def_rewrite_uses(found[i].index_def, nir_imm_int(&b, values[i]));
+   }
+   return true;
+}
+
+/* ---- Variant contexts, background compile, draw-time selection ---- */
+
+struct tvk_const_variant {
+   uint32_t key[TVK_MAX_CONST_SITES];
+   struct tvk_shader *shader;
+};
+
+struct tvk_const_ctx {
+   unsigned refs;                 /* the base shader plus one per queued job */
+   bool dead;                     /* base destroyed: publish nothing more */
+   nir_shader *tmpl;              /* pristine NIR, cloned per job */
+   struct vk_shader_compile_info info;   /* copied compile info (nir NULL) */
+   struct vk_descriptor_set_layout **layouts;
+   struct vk_pipeline_robustness_state robustness;
+   struct VkPushConstantRange *push_ranges;
+   struct vk_sampler_state *embedded;
+   struct tvk_const_site sites[TVK_MAX_CONST_SITES];
+   unsigned site_count;
+   struct tvk_const_variant variants[TVK_MAX_CONST_VARIANTS];
+   unsigned variant_count;
+   uint32_t pending[TVK_MAX_CONST_VARIANTS][TVK_MAX_CONST_SITES];
+   unsigned pending_count;
+};
+
+#define TVK_CONST_QUEUE 16
+struct tvk_const_job {
+   struct tvk_const_ctx *ctx;
+   uint32_t key[TVK_MAX_CONST_SITES];
+};
+struct tvk_const_state {
+   mtx_t lock;
+   cnd_t cond;
+   struct tvk_const_job queue[TVK_CONST_QUEUE];
+   unsigned q_head, q_count;
+};
+
+static __thread bool tvk_const_busy;   /* the worker is compiling a variant */
+
+/* A flag on the BO, not a list on the device (2026-12-29): several threads record at once, and this runs for every
+ * write even with the feature off. */
+void
+tvk_const_index_note_write(struct tvk_bo *bo)
+{
+   if (bo && !__atomic_load_n(&bo->gpu_written, __ATOMIC_RELAXED))
+      __atomic_store_n(&bo->gpu_written, true, __ATOMIC_RELAXED);
+}
+
+static bool
+tvk_const_bo_written(const struct tvk_bo *bo)
+{
+   return __atomic_load_n(&bo->gpu_written, __ATOMIC_RELAXED);
+}
+
+/* Read one site's word at record time.
+ *
+ * Finality: a PUSH word is memcpy'd out of the command buffer's own
+ * recorded push storage (ds->push), which only vkCmdPushConstants writes,
+ * on this CPU, during recording; the chip only ever reads the uploaded
+ * copy. A UBO word is read from the descriptor BO's host mapping, and
+ * only if that BO has never been referenced for a GPU write: every GPU
+ * write in this driver (shader stores, copies, fills, clears, render
+ * targets, transform feedback) passes through tvk_cmd_ref_bo with
+ * write=true at record time, which sets bo->gpu_written, never cleared.
+ * What remains is the
+ * ordinary Vulkan contract: the host does not rewrite a buffer
+ * unsynchronised while recorded draws using it are still pending.
+ * Anything unknown -- missing descriptor, unmapped or ever-written BO,
+ * out-of-range word -- returns false and the draw uses the plain shader. */
+static bool
+tvk_const_fetch_word(struct tvk_device *dev, const struct tvk_desc_state *ds,
+                     const struct tvk_const_site *site, uint32_t *word)
+{
+   if (site->kind == TVK_CONST_SITE_PUSH) {
+      if (site->offset + 4 > TVK_MAX_PUSH)
+         return false;
+      memcpy(word, ds->push + site->offset, 4);
+      return true;
+   }
+   if (site->set >= TVK_MAX_SETS)
+      return false;
+   const struct tvk_descriptor_set *set = ds->sets[site->set];
+   if (!set || !set->layout || site->binding >= set->layout->binding_count)
+      return false;
+   const struct tvk_descriptor_set_binding *bd = &set->layout->binding[site->binding];
+   struct tvk_bo *bo;
+   uint64_t at;   /* GPU address of the word */
+   if (bd->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+      bo = &set->inl;
+      if (!bo->map || tvk_const_bo_written(bo))
+         return false;
+      if (bd->inline_off + site->offset + 4 > set->inl.size)
+         return false;
+      memcpy(word, (const char *)bo->map + bd->inline_off + site->offset, 4);
+      return true;
+   }
+   if (bd->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+       bd->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
+      return false;
+   if (bd->count != 1 || bd->desc_index >= set->layout->desc_count)
+      return false;
+   const struct tvk_descriptor *d = &set->desc[bd->desc_index];
+   if (!d->bo || !d->range)
+      return false;
+   at = d->addr + site->offset;
+   if (bd->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+      if (bd->dynamic_index >= TVK_MAX_DYNAMIC)
+         return false;
+      at += ds->dynamic[site->set][bd->dynamic_index];
+   }
+   if (at < d->addr || at - d->addr + 4 > d->range)
+      return false;
+   bo = d->bo;
+   if (tvk_const_bo_written(bo))
+      return false;
+   const char *base = bo->map ? (const char *)bo->map : (const char *)bo->host;
+   if (!base)
+      return false;
+   memcpy(word, base + (at - bo->offset), 4);
+   return true;
+}
+
+static void
+tvk_const_ctx_free(struct tvk_device *dev, struct tvk_const_ctx *ctx)
+{
+   for (unsigned i = 0; i < ctx->variant_count; i++)
+      vk_shader_destroy(&dev->vk, &ctx->variants[i].shader->vk, &dev->vk.alloc);
+   ralloc_free(ctx->tmpl);
+   if (ctx->layouts) {
+      for (uint32_t i = 0; i < ctx->info.set_layout_count; i++)
+         if (ctx->layouts[i])
+            vk_descriptor_set_layout_unref(&dev->vk, ctx->layouts[i]);
+      free(ctx->layouts);
+   }
+   free(ctx->push_ranges);
+   free(ctx->embedded);
+   free(ctx);
+}
+
+static void
+tvk_const_ctx_mark_dead(struct tvk_device *dev, struct tvk_const_ctx *ctx)
+{
+   struct tvk_const_state *st = dev->const_state;
+   if (!st)
+      return;
+   mtx_lock(&st->lock);
+   ctx->dead = true;
+   mtx_unlock(&st->lock);
+}
+
+static void
+tvk_const_ctx_release(struct tvk_device *dev, struct tvk_const_ctx *ctx)
+{
+   struct tvk_const_state *st = dev->const_state;
+   if (!st)
+      return;
+   mtx_lock(&st->lock);
+   bool last = --ctx->refs == 0;
+   mtx_unlock(&st->lock);
+   if (last)
+      tvk_const_ctx_free(dev, ctx);
+}
+
+static void
+tvk_const_compile_job(struct tvk_device *dev, struct tvk_const_ctx *ctx,
+                      const uint32_t *key)
+{
+   nir_shader *nir = nir_shader_clone(NULL, ctx->tmpl);
+   struct vk_shader *out = NULL;
+   VkResult result = VK_ERROR_UNKNOWN;
+   if (nir && tvk_const_index_bake(nir, ctx->sites, ctx->site_count, key)) {
+      struct vk_shader_compile_info info = ctx->info;
+      info.nir = nir;
+      tvk_const_busy = true;
+      result = tvk_compile_shader(dev, &info, NULL, &dev->vk.alloc, &out);
+      tvk_const_busy = false;
+      /* tvk_compile_shader consumes info.nir */
+   } else {
+      ralloc_free(nir);
+   }
+   struct tvk_const_state *st = dev->const_state;
+   unsigned ready_instrs = 0, ready_bytes = 0;
+   mtx_lock(&st->lock);
+   for (unsigned i = 0; i < ctx->pending_count; i++) {
+      if (!memcmp(ctx->pending[i], key, ctx->site_count * sizeof(uint32_t))) {
+         if (i + 1 < ctx->pending_count)
+            memmove(ctx->pending[i], ctx->pending[i + 1],
+                    (ctx->pending_count - i - 1) * sizeof(ctx->pending[0]));
+         ctx->pending_count--;
+         break;
+      }
+   }
+   if (result == VK_SUCCESS && out) {
+      struct tvk_shader *variant = container_of(out, struct tvk_shader, vk);
+      if (!ctx->dead && ctx->variant_count < TVK_MAX_CONST_VARIANTS) {
+         memcpy(ctx->variants[ctx->variant_count].key, key, sizeof(ctx->variants[0].key));
+         ctx->variants[ctx->variant_count].shader = variant;
+         ctx->variant_count++;
+         ready_instrs = variant->instrs;
+         ready_bytes = variant->code_size;
+      } else {
+         vk_shader_destroy(&dev->vk, out, &dev->vk.alloc);
+      }
+   }
+   mtx_unlock(&st->lock);
+   if (ready_instrs)
+      tvk_report("tvk: const-index variant ready, %u instructions, %u bytes",
+                 ready_instrs, ready_bytes);
+   tvk_const_ctx_release(dev, ctx);
+}
+
+static int
+tvk_const_worker(void *data)
+{
+   struct tvk_device *dev = data;
+   struct tvk_const_state *st = dev->const_state;
+   for (;;) {
+      mtx_lock(&st->lock);
+      while (!st->q_count)
+         cnd_wait(&st->cond, &st->lock);
+      struct tvk_const_job job = st->queue[st->q_head];
+      st->q_head = (st->q_head + 1) % TVK_CONST_QUEUE;
+      st->q_count--;
+      mtx_unlock(&st->lock);
+      tvk_const_compile_job(dev, job.ctx, job.key);
+   }
+   return 0;
+}
+
+/* Creates the worker state on first use. Pipeline creation is
+ * single-threaded in this layer, so the check-and-create needs no lock;
+ * the draw path never creates state. */
+static bool
+tvk_const_ensure_state(struct tvk_device *dev)
+{
+   if (dev->const_state)
+      return true;
+   struct tvk_const_state *st = calloc(1, sizeof(*st));
+   if (!st)
+      return false;
+   mtx_init(&st->lock, mtx_plain);
+   cnd_init(&st->cond);
+   dev->const_state = st;
+   thrd_t thread;
+   if (thrd_create(&thread, tvk_const_worker, dev) != thrd_success) {
+      dev->const_state = NULL;
+      free(st);
+      return false;
+   }
+   thrd_detach(thread);
+   return true;
+}
+
+/* Attach a variant context to a freshly compiled shader. Takes ownership
+ * of tmpl either way. */
+static void
+tvk_const_attach(struct tvk_device *dev, struct vk_shader *vk_shader,
+                 struct vk_shader_compile_info *info, nir_shader *tmpl,
+                 const struct tvk_const_site *sites, unsigned count)
+{
+   struct tvk_shader *sh = container_of(vk_shader, struct tvk_shader, vk);
+   struct tvk_const_ctx *ctx = NULL;
+   if (sh->gfx.min_sample_shading != 0.0f || !tvk_const_ensure_state(dev))
+      goto out;
+   ctx = calloc(1, sizeof(*ctx));
+   if (!ctx)
+      goto out;
+   ctx->refs = 1;
+   ctx->tmpl = tmpl;
+   tmpl = NULL;
+   ctx->info = *info;
+   ctx->info.nir = NULL;   /* the worker clones the template per job */
+   if (info->set_layout_count) {
+      ctx->layouts = malloc(info->set_layout_count * sizeof(*ctx->layouts));
+      if (!ctx->layouts)
+         goto fail;
+      for (uint32_t i = 0; i < info->set_layout_count; i++) {
+         ctx->layouts[i] = info->set_layouts[i];
+         if (ctx->layouts[i])
+            vk_descriptor_set_layout_ref(ctx->layouts[i]);
+      }
+      ctx->info.set_layouts = (struct vk_descriptor_set_layout * const *)ctx->layouts;
+   }
+   if (info->robustness) {
+      ctx->robustness = *info->robustness;
+      ctx->info.robustness = &ctx->robustness;
+   }
+   if (info->push_constant_range_count) {
+      ctx->push_ranges = malloc(info->push_constant_range_count * sizeof(*ctx->push_ranges));
+      if (!ctx->push_ranges)
+         goto fail;
+      memcpy(ctx->push_ranges, info->push_constant_ranges,
+             info->push_constant_range_count * sizeof(*ctx->push_ranges));
+      ctx->info.push_constant_ranges = ctx->push_ranges;
+   }
+   if (info->embedded_sampler_count) {
+      ctx->embedded = malloc(info->embedded_sampler_count * sizeof(*ctx->embedded));
+      if (!ctx->embedded)
+         goto fail;
+      memcpy(ctx->embedded, info->embedded_samplers,
+             info->embedded_sampler_count * sizeof(*ctx->embedded));
+      ctx->info.embedded_samplers = ctx->embedded;
+   }
+   memcpy(ctx->sites, sites, count * sizeof(*sites));
+   ctx->site_count = count;
+   memcpy(sh->const_sites, sites, count * sizeof(*sites));
+   sh->const_site_count = (uint8_t)count;
+   sh->const_ctx = ctx;
+   return;
+fail:
+   if (ctx->layouts) {
+      for (uint32_t i = 0; i < info->set_layout_count; i++)
+         if (ctx->layouts[i])
+            vk_descriptor_set_layout_unref(&dev->vk, ctx->layouts[i]);
+      free(ctx->layouts);
+   }
+   free(ctx->push_ranges);
+   free(ctx->embedded);
+   ralloc_free(ctx->tmpl);
+   free(ctx);
+out:
+   ralloc_free(tmpl);
+}
+
+/* Draw-time selection: fetch the key words, return the baked variant if
+ * one is ready, else the plain shader (queueing one background compile).
+ * Never compiles, never waits. */
+const struct tvk_shader *
+tvk_const_index_select(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh,
+                       const struct tvk_desc_state *ds)
+{
+   if (!sh || !sh->const_ctx)
+      return sh;
+   struct tvk_device *dev = container_of(cmd->vk.base.device, struct tvk_device, vk);
+   struct tvk_const_state *st = dev->const_state;
+   if (!st)
+      return sh;
+   struct tvk_const_ctx *ctx = sh->const_ctx;
+   uint32_t key[TVK_MAX_CONST_SITES];
+   for (unsigned i = 0; i < ctx->site_count; i++) {
+      uint32_t w;
+      if (!tvk_const_fetch_word(dev, ds, &ctx->sites[i], &w))
+         return sh;
+      int64_t v = (int64_t)(int32_t)w + ctx->sites[i].delta;
+      if (v < 0 || v >= (int64_t)ctx->sites[i].len)
+         return sh;
+      key[i] = w;
+   }
+   const struct tvk_shader *hit = NULL;
+   mtx_lock(&st->lock);
+   for (unsigned i = 0; i < ctx->variant_count && !hit; i++)
+      if (!memcmp(ctx->variants[i].key, key, ctx->site_count * sizeof(uint32_t)))
+         hit = ctx->variants[i].shader;
+   if (!hit && ctx->variant_count + ctx->pending_count < TVK_MAX_CONST_VARIANTS) {
+      bool queued = false;
+      for (unsigned i = 0; i < ctx->pending_count; i++)
+         if (!memcmp(ctx->pending[i], key, ctx->site_count * sizeof(uint32_t)))
+            queued = true;
+      if (!queued && st->q_count < TVK_CONST_QUEUE) {
+         struct tvk_const_job *job = &st->queue[(st->q_head + st->q_count) % TVK_CONST_QUEUE];
+         job->ctx = ctx;
+         memcpy(job->key, key, sizeof(job->key));
+         st->q_count++;
+         memcpy(ctx->pending[ctx->pending_count], key, sizeof(ctx->pending[0]));
+         ctx->pending_count++;
+         ctx->refs++;
+         cnd_signal(&st->cond);
+      }
+   }
+   mtx_unlock(&st->lock);
+   return hit ? hit : sh;
 }
 
 /* Always keep the ordinary shader. No draw may trigger compilation. */
@@ -2589,21 +3959,69 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
                    const struct vk_graphics_pipeline_state *state,
                    const VkAllocationCallbacks *allocator, struct vk_shader **out)
 {
+   if (tvk_watch) tvk_watch("nir-clone", info->stage);
+   /* Constant-index variants: keep a pristine clone to specialise from. */
+   nir_shader *ci_tmpl = NULL;
+   struct tvk_const_site ci_sites[TVK_MAX_CONST_SITES];
+   unsigned ci_count = 0;
+   if (!tvk_const_busy && tvk_const_index_on() && info->nir) {
+      ci_tmpl = nir_shader_clone(NULL, info->nir);
+      if (ci_tmpl) {
+         ci_count = tvk_const_index_find(ci_tmpl, ci_sites);
+         if (!ci_count) {
+            ralloc_free(ci_tmpl);
+            ci_tmpl = NULL;
+         }
+      }
+   }
    struct vk_shader_compile_info alt = *info;
    mesa_shader_stage stage = info->nir->info.stage;
    alt.nir = (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_FRAGMENT) &&
              tvk_usa_global(info->nir) ? nir_shader_clone(NULL, info->nir) : NULL;
    VkResult result = tvk_compile_variant(dev, info, false, state, allocator, out);
-   if (result != VK_SUCCESS || !alt.nir) {
+   /* la variante rápida duplica el trabajo de generación: con un shader grande se salta */
+   const bool grande = result == VK_SUCCESS && alt.nir && !tvk_valve_disabled() &&
+                       container_of(*out, struct tvk_shader, vk)->instrs > TVK_MAX_INSTRS_OK;
+   if (result != VK_SUCCESS || !alt.nir || grande) {
       ralloc_free(alt.nir);
+      if (result == VK_SUCCESS) {
+         tvk_watch_facts(*out);
+         if (ci_tmpl)
+            tvk_const_attach(dev, *out, info, ci_tmpl, ci_sites, ci_count);
+      } else {
+         ralloc_free(ci_tmpl);
+      }
       return result;
    }
    struct vk_shader *child;
+   struct vk_shader_compile_info literal = alt;
+   literal.nir = NULL;
+   /* Limit extra compilation to small fragment programs. Both measured
+    * passes fit in 8 KiB. Keep normal and unaligned paths on every miss. */
+   if (stage == MESA_SHADER_FRAGMENT && tvk_literal_fs() &&
+       container_of(*out, struct tvk_shader, vk)->code_size <= 8192)
+      literal.nir = nir_shader_clone(NULL, alt.nir);
    if (tvk_compile_variant(dev, &alt, true, state, allocator, &child) == VK_SUCCESS) {
       struct tvk_shader *sh = container_of(*out, struct tvk_shader, vk);
       sh->fast = container_of(child, struct tvk_shader, vk);
       sh->vk.scratch_size = MAX2(sh->vk.scratch_size, child->scratch_size);
+      if (literal.nir) {
+         struct vk_shader *third;
+         VkResult r = tvk_compile_variant(dev, &literal, 2, state, allocator, &third);
+         literal.nir = NULL; /* compile consumes the clone even on failure */
+         if (r == VK_SUCCESS) {
+            struct tvk_shader *variant = container_of(third, struct tvk_shader, vk);
+            if (!variant->tls_space && variant->code_size <= sh->fast->code_size)
+               sh->fast->fast = variant;
+            else
+               tvk_shader_destroy(&dev->vk, third, allocator);
+         }
+      }
    }
+   ralloc_free(literal.nir);
+   tvk_watch_facts(*out);
+   if (ci_tmpl)
+      tvk_const_attach(dev, *out, info, ci_tmpl, ci_sites, ci_count);
    return result;
 }
 

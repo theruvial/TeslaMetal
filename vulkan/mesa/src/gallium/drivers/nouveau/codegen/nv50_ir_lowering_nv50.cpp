@@ -268,6 +268,27 @@ NV50LegalizePostRA::visit(Function *fn)
 void
 NV50LegalizePostRA::replaceZero(Instruction *i)
 {
+   /* 63 and 127 name whole registers. For a 16-bit source they are the upper halves of $r31 and $r63, which hold
+    * values in a large shader (Apple's tent filter wrote outside the picture, 320M, 2026-12-29). A move takes the
+    * zero as a constant; anything else reads the free $r63, if it is free.
+    * TVK_SKIP_PASSES bit 18 brings the old behaviour back for a comparison. */
+   static const bool old = getenv("TVK_SKIP_PASSES") && (atoi(getenv("TVK_SKIP_PASSES")) & 1 << 18);
+   if (!old && typeSizeof(i->sType) == 2 && !i->isPseudo()) {
+      if (i->op == OP_MOV)
+         return;
+      for (int s = 0; i->srcExists(s); ++s) {
+         ImmediateValue *imm = i->getSrc(s)->asImm();
+         if (!imm || imm->reg.data.u64)
+            continue;
+         if (r63->reg.data.id != 63)
+            ERROR("no free register for a 16-bit zero, operation %u\n", i->op);
+         LValue *half = new_LValue(i->bb->getFunction(), FILE_GPR);
+         half->reg.size = 2;
+         half->reg.data.id = 126;
+         i->setSrc(s, half);
+      }
+      return;
+   }
    for (int s = 0; i->srcExists(s); ++s) {
       ImmediateValue *imm = i->getSrc(s)->asImm();
       if (imm && imm->reg.data.u64 == 0)

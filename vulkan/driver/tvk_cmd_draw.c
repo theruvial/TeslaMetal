@@ -1,7 +1,7 @@
 /*
  * Gráficos: renderizado dinámico (framebuffer y borrados), estado 3D y dibujado. Es una traducción del
  * driver OpenGL nv50 (nv50_state_validate.c, nv50_shader_state.c, nv50_vbo.c, nv50_surface.c) al
- * estado de Vulkan. De momento se vuelve a mandar todo el estado en cada draw: sencillo y correcto.
+ * estado de Vulkan. Optional reuse compares emitted state, including dynamic bindings.
  * SPDX-License-Identifier: MIT
  */
 #include "tvk_private.h"
@@ -30,6 +30,7 @@ void
 tvk_cmd_serialize(struct tvk_cmd_buffer *cmd)
 {
    tvk_cmd_1(cmd, S3D, NV50_GRAPH_SERIALIZE, 0);
+   cmd->serialized_end = cmd->cmds.size;
 }
 
 /* ---- Renderizado dinámico ---- */
@@ -194,6 +195,8 @@ tvk_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *pInf
 
    memset(&cmd->gfx.rp, 0, sizeof(cmd->gfx.rp));
    cmd->gfx.rp.active = true;
+   const char *reuse = getenv("TVK_PASS_TABLES");
+   cmd->gfx.rp.reuse_tables = reuse && !strcmp(reuse, "1");
    cmd->gfx.rp.area = pInfo->renderArea;
    cmd->gfx.rp.layers = pInfo->layerCount;
    /* multiview: cada vista es la capa de su índice (layerCount no cuenta) */
@@ -896,8 +899,6 @@ tvk_emit_programs(struct tvk_cmd_buffer *cmd, bool points,
    const struct tvk_shader *gs = cmd->gfx.gs;
    uint32_t *p;
 
-   tvk_cmd_1(cmd, S3D, NV50_3D_CODE_CB_FLUSH, 0);
-
    p = tvk_cmd_mthd(cmd, S3D, NV50_3D_VP_ATTR_EN(0), 2);
    p[0] = vs->gfx.attrs[0];
    p[1] = vs->gfx.attrs[1];
@@ -1086,11 +1087,29 @@ tvk_select_constants(const struct tvk_shader *sh, const struct tvk_direct_list *
 {
    if (!sh->fast)
       return sh;
+   /* Check the actual variant's entire slot list, including length and
+    * guest bias. A single unaligned address requires the regular fast path. */
+   const struct tvk_shader *literal = sh->fast->fast;
+   if (literal) {
+      unsigned i = 0;
+      for (; i < literal->constant_count; ++i) {
+         addresses[i] = tvk_constant_address(list, literal->constants[i]);
+         if (!addresses[i] || (addresses[i] & 255))
+            break;
+      }
+      if (i == literal->constant_count) {
+         tvk_watch_draw(sh, -2);
+         return literal;
+      }
+   }
    for (unsigned i = 0; i < sh->fast->constant_count; i++) {
       addresses[i] = tvk_constant_address(list, sh->fast->constants[i]);
-      if (!addresses[i])
+      if (!addresses[i]) {
+         tvk_watch_draw(sh, i);
          return sh;
+      }
    }
+   tvk_watch_draw(sh, -1);
    return sh->fast;
 }
 
@@ -1156,8 +1175,46 @@ tvk_emit_resources(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, unsi
    (void)dev;
 }
 
+/* The queue restarts the 255-index budget after every indirect range.
+ * More than one instance can cross a boundary inside a single draw. */
+static uint32_t
+tvk_draw_batch(struct tvk_cmd_buffer *cmd)
+{
+   uint32_t base = cmd->indirect.size ?
+      util_dynarray_top_ptr(&cmd->indirect, struct tvk_cmd_indirect)->ib_at : 0;
+   return (util_dynarray_num_elements(&cmd->ibs, struct tvk_cmd_ib) - base) / 255;
+}
+
+static void
+tvk_keep_changed(struct tvk_cmd_buffer *cmd, unsigned slot, uint32_t *start)
+{
+   struct tvk_draw_cache *cache = &cmd->reuse;
+   const uint32_t size = cmd->cmds.size - *start;
+   const char *data = cmd->cmds.data;
+   if (size && size == cache->group[slot].bytes &&
+       !memcmp(data + cache->group[slot].start, data + *start, size)) {
+      cmd->cmds.size = *start;
+   } else {
+      cache->group[slot].start = *start;
+      cache->group[slot].bytes = size;
+   }
+   *start = cmd->cmds.size;
+}
+
+/* CPU-written table entries are resident before submission. Keep texture
+ * data barriers and program flushes separate from descriptor invalidation. */
+static void
+tvk_flush_tables(struct tvk_cmd_buffer *cmd)
+{
+   if (cmd->gfx.rp.active && cmd->gfx.rp.reuse_tables && cmd->gfx.rp.tables_flushed)
+      return;
+   tvk_cmd_1(cmd, S3D, NV50_3D_TIC_FLUSH, 0);
+   tvk_cmd_1(cmd, S3D, NV50_3D_TSC_FLUSH, 0);
+   cmd->gfx.rp.tables_flushed = true;
+}
+
 static bool
-tvk_flush_gfx(struct tvk_cmd_buffer *cmd)
+tvk_flush_gfx(struct tvk_cmd_buffer *cmd, bool direct)
 {
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    if (!cmd->gfx.fs)
@@ -1174,33 +1231,69 @@ tvk_flush_gfx(struct tvk_cmd_buffer *cmd)
                           : dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ||
                             dyn->rs.polygon_mode == VK_POLYGON_MODE_POINT;
 
+   /* Variantes de indice constante: si las palabras indice del draw son
+    * conocidas y finales, entra la variante ya compilada; si no, el
+    * shader de siempre (y la compilacion queda encargada en segundo
+    * plano). La condicion de TIC/TSC de abajo sigue leyendo los conteos
+    * del shader base: la variante enlaza los mismos slots, solo menos. */
+   const struct tvk_shader *vs0 = tvk_const_index_select(cmd, cmd->gfx.vs, &cmd->gfx.d);
+   const struct tvk_shader *gs0 = tvk_const_index_select(cmd, gs, &cmd->gfx.d);
+   const struct tvk_shader *fs0 = tvk_const_index_select(cmd, cmd->gfx.fs, &cmd->gfx.d);
    uint64_t vertex[TVK_MAX_UBOS], fragment[TVK_MAX_UBOS];
-   const struct tvk_shader *vs = tvk_select_constants(cmd->gfx.vs, &cmd->gfx.direct[0], vertex);
-   const struct tvk_shader *fs = tvk_select_constants(cmd->gfx.fs, &cmd->gfx.direct[1], fragment);
+   const struct tvk_shader *vs = tvk_select_constants(vs0, &cmd->gfx.direct[0], vertex);
+   const struct tvk_shader *fs = tvk_select_constants(fs0, &cmd->gfx.direct[1], fragment);
    if ((cmd->gfx.direct[0].count || cmd->gfx.direct[1].count) && getenv("TVK_DEBUG_SHADER"))
       fprintf(stderr, "tesla: draw direct slots VS %u FS %u\n", vs->constant_count, fs->constant_count);
    cmd->gfx.direct[0].count = cmd->gfx.direct[1].count = 0;
+   struct tvk_draw_cache *cache = &cmd->reuse;
+   const bool track = cache->enabled && direct && !gs && !cmd->gfx.rp.view_mask &&
+                      !cmd->gfx.xfb.active;
+   /* Any intervening packet (copy, clear, pass change, barrier) ends reuse.
+    * Only timestamps explicitly advance the checkpoint without a draw. */
+   if (track) {
+      uint32_t batch = tvk_draw_batch(cmd);
+      if (!cache->end || cache->end != cmd->cmds.size ||
+          cache->indirect_bytes != cmd->indirect.size || cache->batch != batch)
+         memset(cache->group, 0, sizeof(cache->group));
+      cache->indirect_bytes = cmd->indirect.size;
+      cache->batch = batch;
+   }
+   cache->end = 0;
+   tvk_cmd_1(cmd, S3D, NV50_3D_CODE_CB_FLUSH, 0);
+   uint32_t start = cmd->cmds.size;
    tvk_emit_programs(cmd, points, vs, fs);
+   if (track) tvk_keep_changed(cmd, 0, &start);
    tvk_emit_resources(cmd, vs, 0, vertex);
+   if (track) tvk_keep_changed(cmd, 1, &start);
    if (gs)
-      tvk_emit_resources(cmd, gs, 1, NULL);
+      tvk_emit_resources(cmd, gs0, 1, NULL);
    tvk_emit_resources(cmd, fs, 2, fragment);
+   if (track) tvk_keep_changed(cmd, 2, &start);
    if (cmd->gfx.vs->tex_count || cmd->gfx.fs->tex_count || (gs && (gs->tex_count || gs->smp_count)) ||
        cmd->gfx.vs->smp_count || cmd->gfx.fs->smp_count) {
-      tvk_cmd_1(cmd, S3D, NV50_3D_TIC_FLUSH, 0);
-      tvk_cmd_1(cmd, S3D, NV50_3D_TSC_FLUSH, 0);
+      tvk_flush_tables(cmd);
    }
+   start = cmd->cmds.size;
    tvk_emit_vertex_input(cmd, dyn);
+   if (track) tvk_keep_changed(cmd, 3, &start);
    tvk_emit_viewport(cmd, dyn);
+   if (track) tvk_keep_changed(cmd, 4, &start);
    tvk_emit_raster(cmd, dyn);
+   if (track) tvk_keep_changed(cmd, 5, &start);
    tvk_emit_zsa(cmd, dyn);
+   if (track) tvk_keep_changed(cmd, 6, &start);
    tvk_emit_blend(cmd, dyn);
+   if (track) tvk_keep_changed(cmd, 7, &start);
 
    tvk_cmd_1(cmd, S3D, NV50_3D_PRIM_RESTART_ENABLE, dyn->ia.primitive_restart_enable);
    if (dyn->ia.primitive_restart_enable)
       tvk_cmd_1(cmd, S3D, NV50_3D_PRIM_RESTART_INDEX,
                 cmd->gfx.ib.size == 1 ? 0xff : cmd->gfx.ib.size == 2 ? 0xffff : 0xffffffff);
 
+   if (track) {
+      tvk_keep_changed(cmd, 8, &start);
+      cache->end = cmd->cmds.size;
+   }
    vk_dynamic_graphics_state_clear_dirty(dyn);
    cmd->gfx.dirty = 0;
    return true;
@@ -1287,6 +1380,9 @@ tvk_emit_draw_view(struct tvk_cmd_buffer *cmd, const struct tvk_draw *d, uint32_
          tvk_cmd_1(cmd, S3D, NV50_3D_VB_ELEMENT_U8_SETUP, 0);
       }
       tvk_cmd_1(cmd, S3D, NV50_3D_VERTEX_END_GL, 0);
+      if (d->indexed)
+         util_dynarray_top_ptr(&cmd->ibs, struct tvk_cmd_ib)->end =
+            util_dynarray_num_elements(&cmd->cmds, uint32_t);
       prim |= NV50_3D_VERTEX_BEGIN_GL_INSTANCE_NEXT;
    }
 }
@@ -1314,7 +1410,7 @@ tvk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount, uint32_t instan
             uint32_t firstVertex, uint32_t firstInstance)
 {
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
-   if (!vertexCount || !instanceCount || !tvk_flush_gfx(cmd))
+   if (!vertexCount || !instanceCount || !tvk_flush_gfx(cmd, true))
       return;
    tvk_emit_draw(cmd, &(struct tvk_draw) {
       .prim = tvk_prim(cmd->vk.dynamic_graphics_state.ia.primitive_topology),
@@ -1322,6 +1418,7 @@ tvk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount, uint32_t instan
       .count = vertexCount, .instances = instanceCount,
       .first = firstVertex, .first_instance = firstInstance,
    });
+   if (cmd->reuse.end) cmd->reuse.end = cmd->cmds.size;
 }
 
 static void
@@ -1339,7 +1436,7 @@ tvk_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount, uint32_t 
                    uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance)
 {
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
-   if (!indexCount || !instanceCount || !cmd->gfx.ib.bo || !tvk_flush_gfx(cmd))
+   if (!indexCount || !instanceCount || !cmd->gfx.ib.bo || !tvk_flush_gfx(cmd, true))
       return;
    struct tvk_draw d = {
       .prim = tvk_prim(cmd->vk.dynamic_graphics_state.ia.primitive_topology),
@@ -1349,6 +1446,7 @@ tvk_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount, uint32_t 
    };
    tvk_index_draw(cmd, &d);
    tvk_emit_draw(cmd, &d);
+   if (cmd->reuse.end) cmd->reuse.end = cmd->cmds.size;
 }
 
 static void
@@ -1358,7 +1456,7 @@ tvk_draw_indirect(struct tvk_cmd_buffer *cmd, VkBuffer _buffer, VkDeviceSize off
    VK_FROM_HANDLE(tvk_buffer, buf, _buffer);
    VK_FROM_HANDLE(tvk_buffer, cbuf, _count);
    if (!drawCount || !buf->mem || (cbuf && !cbuf->mem) || (indexed && !cmd->gfx.ib.bo) ||
-       !tvk_flush_gfx(cmd))
+       !tvk_flush_gfx(cmd, false))
       return;
    struct tvk_cmd_indirect ind = {
       .at = util_dynarray_num_elements(&cmd->cmds, uint32_t),
@@ -1573,7 +1671,7 @@ tvk_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer, uint32_t instance
 {
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(tvk_buffer, cbuf, counterBuffer);
-   if (!instanceCount || !vertexStride || !cbuf->mem || !tvk_flush_gfx(cmd))
+   if (!instanceCount || !vertexStride || !cbuf->mem || !tvk_flush_gfx(cmd, false))
       return;
    struct tvk_cmd_indirect ind = {
       .at = util_dynarray_num_elements(&cmd->cmds, uint32_t),

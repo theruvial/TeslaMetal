@@ -472,9 +472,10 @@ tvk_QueuePresentKHR(VkQueue q, const VkPresentInfoKHR *p)
 {
    struct vk_device *dev = vk_queue_from_handle(q)->base.device;
    if (vk_device_is_lost_no_report(dev)) return VK_ERROR_DEVICE_LOST;
+   const uint64_t deadline = os_time_get_nano() + 15000000000ull;
    for (unsigned i = 0; i < p->waitSemaphoreCount; ++i) {
       struct vk_sync *sync = vk_semaphore_get_active_sync(vk_semaphore_from_handle(p->pWaitSemaphores[i]));
-      VkResult r = vk_sync_wait(dev,sync,0,VK_SYNC_WAIT_COMPLETE,UINT64_MAX);
+      VkResult r = vk_sync_wait(dev,sync,0,VK_SYNC_WAIT_COMPLETE,deadline);
       if (!r) r = vk_sync_reset(dev,sync);
       if (r) return r;
    }

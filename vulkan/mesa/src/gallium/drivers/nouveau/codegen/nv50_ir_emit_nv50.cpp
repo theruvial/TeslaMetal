@@ -1926,6 +1926,60 @@ CodeEmitterNV50::emitATOM(const Instruction *i)
    srcId(i->getIndirect(0, 0), 9);
 }
 
+/* TVK_CHECK_FIELDS: asserts are off in the shipped build, so an operand too large for its field silently spills into
+ * the next one. Says which rule broke and the operation number, never the code (2026-12-29, stray image writes). */
+static void
+tvk_check_fields(const Instruction *i)
+{
+   static const bool on = getenv("TVK_CHECK_FIELDS") != NULL;
+   if (!on)
+      return;
+   /* The narrow-form rules apply whenever an immediate is present, in any source slot (2026-12-29,
+    * piece 3-register-fields). Not for MOV: it has no saturate bit above the register number, and
+    * isShortRegOp (nv50_ir_ra.cpp) lets it reach all registers. */
+   bool imm = false;
+   for (int s = 0; i->op != OP_MOV && i->srcExists(s); ++s)
+      if (i->src(s).getFile() == FILE_IMMEDIATE && i->getSrc(s)->reg.data.u64)
+         imm = true;
+   /* l[] and g[] name whole registers, also for 16-bit data. */
+   if ((i->op == OP_LOAD || i->op == OP_STORE) &&
+       (i->src(0).getFile() == FILE_MEMORY_LOCAL || i->src(0).getFile() == FILE_MEMORY_GLOBAL)) {
+      const Storage &r = i->op == OP_LOAD ? i->def(0).rep()->reg : i->src(1).rep()->reg;
+      if (r.file == FILE_GPR && r.size < 4)
+         ERROR("tvk field: op %u half register %d in a %s access\n", i->op, r.data.id,
+               i->src(0).getFile() == FILE_MEMORY_LOCAL ? "l[]" : "g[]");
+   }
+   /* Shifts have a wide form for halves. */
+   const int least = i->op == OP_SHL || i->op == OP_SHR ? 4 : 2;
+   for (int d = 0; i->defExists(d); ++d) {
+      const Storage &r = i->def(d).rep()->reg;
+      if (r.file == FILE_GPR && (r.data.id > 127 || (imm && r.data.id > 63 && r.size >= least)))
+         ERROR("tvk field: op %u def %d id %d size %u imm %d\n", i->op, d, r.data.id, r.size, imm);
+   }
+   for (int s = 0; i->srcExists(s); ++s) {
+      const Storage &r = i->src(s).rep()->reg;
+      if (r.file == FILE_GPR && (r.data.id < 0 || r.data.id > 127 || (imm && s == 0 && r.data.id > 63 && r.size >= least)))
+         ERROR("tvk field: op %u src %d id %d size %u imm %d\n", i->op, s, r.data.id, r.size, imm);
+      /* emitCVT has a bit for 8-bit data in a whole register (2026-12-29, 330 false alarms in Apple's filters). */
+      if (r.file == FILE_GPR && r.size == 4 && (typeSizeof(i->sType) == 2 || (typeSizeof(i->sType) == 1 && i->op != OP_CVT)) && !i->getIndirect(s, 0) && s != i->predSrc &&
+          i->op != OP_STORE && !(i->op == OP_MAD && s == 2) && i->op != OP_LOAD && i->op != OP_EXPORT && i->op != OP_ATOM)
+         ERROR("tvk field: op %u src %d id %d whole register in a 16-bit operation\n", i->op, s, r.data.id);
+      if (r.file == FILE_MEMORY_CONST && i->op != OP_LOAD && i->op != OP_MOV &&
+          (r.data.offset < 0 || r.data.offset % r.size || r.data.offset / r.size > 127))
+         ERROR("tvk field: op %u src %d constant offset %d size %u\n", i->op, s, r.data.offset, r.size);
+      /* A local address offset goes into a signed 16-bit field; above 0x7fff it spills into the
+       * opcode byte (piece 3, gap 1). */
+      if (r.file == FILE_MEMORY_LOCAL && s == 0 && (i->op == OP_LOAD || i->op == OP_STORE) &&
+          (r.data.offset < -0x8000 || r.data.offset > 0x7fff))
+         ERROR("tvk field: op %u src %d local offset %d does not fit its 16-bit field\n", i->op, s, r.data.offset);
+      /* setSrc scales a memory operand by size >> 1, which is wrong for size 8 (>> 4 instead of
+       * >> 3): a folded 64-bit memory operand would read the wrong slot (piece 3, gap 2). */
+      if ((r.file == FILE_MEMORY_CONST || r.file == FILE_MEMORY_SHARED) && r.size == 8 &&
+          i->op != OP_LOAD && i->op != OP_STORE)
+         ERROR("tvk field: op %u src %d 64-bit memory operand cannot be encoded by setSrc\n", i->op, s);
+   }
+}
+
 bool
 CodeEmitterNV50::emitInstruction(Instruction *insn)
 {
@@ -1937,6 +1991,21 @@ CodeEmitterNV50::emitInstruction(Instruction *insn)
       ERROR("code emitter output buffer too small\n");
       return false;
    }
+
+   /* A local address offset is emitted into a signed 16-bit field (srcAddr16). A larger one
+    * spills into the opcode bits and silently changes the instruction; the assert that used to
+    * guard it is compiled out in shipped builds. Fail the compile instead (2026-12-29,
+    * piece 3-register-fields, gap 1). */
+   if ((insn->op == OP_LOAD || insn->op == OP_STORE) && insn->srcExists(0) &&
+       insn->src(0).getFile() == FILE_MEMORY_LOCAL) {
+      const int32_t off = insn->getSrc(0)->reg.data.offset;
+      if (off < -0x8000 || off > 0x7fff) {
+         ERROR("tvk field: local offset %d does not fit its field\n", off);
+         return false;
+      }
+   }
+
+   tvk_check_fields(insn);
 
    if (insn->bb->getProgram()->dbgFlags & NV50_IR_DEBUG_BASIC) {
       INFO("EMIT: "); insn->print();
@@ -2136,8 +2205,14 @@ CodeEmitterNV50::emitInstruction(Instruction *insn)
    case OP_POPCNT:
    case OP_INSBF:
    case OP_EXTBF:
-      ERROR("operation should have been lowered\n");
-      return false;
+      /* An empty instruction of the same size keeps every later branch target right. Until 2026-12-29 it was left
+       * out, so the code after it moved; failing the compile makes WindowServer abort instead. */
+      ERROR("operation %u should have been lowered: types %u %u, sources %d, loop %d\n", insn->op, insn->sType,
+            insn->dType, insn->srcCount(), insn->bb->cfg.incidentCount());
+      if (insn->encSize != 8)
+         return false;
+      emitNOP();
+      break;
    default:
       ERROR("unknown op: %u\n", insn->op);
       return false;

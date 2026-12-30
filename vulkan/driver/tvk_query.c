@@ -16,6 +16,9 @@
  * SPDX-License-Identifier: MIT
  */
 #include "tvk_private.h"
+#ifdef __APPLE__
+#include <syslog.h>
+#endif
 
 #include "util/bitscan.h"
 #include "util/os_time.h"
@@ -300,6 +303,8 @@ tvk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stag
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(tvk_query_pool, pool, queryPool);
 
+   /* Timestamp packets only serialize and write the query result. */
+   const bool adjacent = cmd->reuse.end && cmd->reuse.end == cmd->cmds.size;
    if (stage != VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT)
       tvk_cmd_serialize(cmd);
    query_get(cmd, pool, query, 0, 0x00005002);
@@ -307,6 +312,8 @@ tvk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stag
    if (cmd->gfx.rp.active && cmd->gfx.rp.view_mask)
       for (uint32_t k = 1; k < util_bitcount(cmd->gfx.rp.view_mask); k++)
          query_get(cmd, pool, query + k, 0, 0x00005002);
+   if (adjacent)
+      cmd->reuse.end = cmd->cmds.size;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -337,10 +344,16 @@ tvk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool, uint32_t firstQu
              * un tiempo agotado del backend solo dice «aún no», cualquier otro
              * error es de verdad y no se sigue leyendo. */
             int wret = tvk_bo_wait(dev->fd, &pool->bo, false, false);
+            if (wret == TVK_BATCH_FAILED)
+               return VK_ERROR_UNKNOWN;
             if (wret == -ETIMEDOUT)
                break;
-            if (wret)
+            if (wret) {
+#ifdef __APPLE__
+               syslog(LOG_ERR, "TVK submit step=query-wait errno=%d pushes=0 buffers=1", -wret);
+#endif
                return vk_error(dev, VK_ERROR_DEVICE_LOST);
+            }
             avail = *seq == 1;
             if (!avail)
                os_time_sleep(1000);
