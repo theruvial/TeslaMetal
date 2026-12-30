@@ -187,7 +187,7 @@ static int unwire_one(struct gpu_system *s) {
 }
 API int client_lifetime(void)
 {
-    static const struct tvk_ops ops = {gpu_alloc, gpu_release, channel, stop, submit, 0};
+    static const struct tvk_ops ops = {gpu_alloc, gpu_release, channel, stop, submit, 0, 0};
     struct tvk_config cfg = {.max_buffer_size = 1 << 20, .vram_quota = 69632,
         .max_buffers = 8, .max_channels = 1, .max_pending = 1, .max_generation = 100};
     struct tvk_core *core = &dev.core;

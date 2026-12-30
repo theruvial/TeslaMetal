@@ -17,8 +17,9 @@ static BOOL writablePixel(MTLPixelFormat pixel){
 }
 static BOOL imageInfo(MTLTextureDescriptor *d,VkImageCreateInfo *ci){
     VkFormat f=format(d.pixelFormat);
-    BOOL cube=d.textureType==MTLTextureTypeCube,array=d.textureType==MTLTextureType2DArray;
-    if(!f||(!cube&&!array&&d.textureType!=MTLTextureType2D)||!d.arrayLength||
+    BOOL line=d.textureType==MTLTextureType1D||d.textureType==MTLTextureType1DArray;
+    BOOL cube=d.textureType==MTLTextureTypeCube,array=d.textureType==MTLTextureType2DArray||d.textureType==MTLTextureType1DArray;
+    if(!f||(!cube&&!array&&!line&&d.textureType!=MTLTextureType2D)||!d.arrayLength||(line&&d.height!=1)||
        d.arrayLength>limits.maxImageArrayLayers||(!array&&d.arrayLength!=1)||
        (cube&&(d.width!=d.height||d.width>limits.maxImageDimensionCube))||
        d.sampleCount!=1||d.depth!=1||!d.width||!d.height||d.width>8192||d.height>8192||
@@ -30,7 +31,7 @@ static BOOL imageInfo(MTLTextureDescriptor *d,VkImageCreateInfo *ci){
     unsigned layers=cube?6:d.arrayLength;
     // Reject impossible allocations before the ICD computes padded layer strides.
     if(d.width*d.height*layers*(depth?4:texelBytes(d.pixelFormat))>32u*1024*1024)return NO;
-    *ci=(VkImageCreateInfo){.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,.imageType=VK_IMAGE_TYPE_2D,
+    *ci=(VkImageCreateInfo){.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,.imageType=line?VK_IMAGE_TYPE_1D:VK_IMAGE_TYPE_2D,
         .flags=(cube?VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT:0)|(depth?0:VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT),
         .format=f,.extent={d.width,d.height,1},.mipLevels=d.mipmapLevelCount,.arrayLayers=layers,.samples=1,
         .usage=VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|
@@ -40,6 +41,7 @@ static BOOL imageInfo(MTLTextureDescriptor *d,VkImageCreateInfo *ci){
 }
 static BOOL createView(TVTexture *t,BOOL attachment){
     VkImageViewType type=t->kind==MTLTextureTypeCube?VK_IMAGE_VIEW_TYPE_CUBE:
+        t->kind==MTLTextureType1D?VK_IMAGE_VIEW_TYPE_1D:t->kind==MTLTextureType1DArray?VK_IMAGE_VIEW_TYPE_1D_ARRAY:
         t->kind==MTLTextureType2DArray?VK_IMAGE_VIEW_TYPE_2D_ARRAY:VK_IMAGE_VIEW_TYPE_2D;
     VkImageViewCreateInfo ci={.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,.image=t->image,
         .viewType=type,.format=format(t->pixel),
@@ -57,6 +59,10 @@ static TVTexture *subview(TVTexture *b,MTLPixelFormat pixel,MTLTextureType kind,
        (pixel==MTLPixelFormatDepth32Float)!=(b->pixel==MTLPixelFormatDepth32Float))return nil;
     if(kind==MTLTextureTypeCube){
         if(b->kind!=MTLTextureTypeCube||a.length!=6)return nil;
+    }else if(kind==MTLTextureType1D||kind==MTLTextureType1DArray||b->kind==MTLTextureType1D||b->kind==MTLTextureType1DArray){
+        // A line stays a line: Vulkan gives no 2D view of a 1D image.
+        if((b->kind!=MTLTextureType1D&&b->kind!=MTLTextureType1DArray)||(kind!=MTLTextureType1D&&kind!=MTLTextureType1DArray)||
+           (kind==MTLTextureType1D&&a.length!=1))return nil;
     }else if(kind!=MTLTextureType2DArray&&(kind!=MTLTextureType2D||a.length!=1))return nil;
     if(attachment&&b->levels==1&&b->kind==MTLTextureType2D&&pixel!=MTLPixelFormatA8Unorm)return b;
     TVTexture *t=lend(b);

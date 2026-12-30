@@ -13,6 +13,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <sys/kauth.h>
+#include <pexpert/pexpert.h>
 #include "agdc/AppleGraphicsDeviceControl_re.h"
 #include "agdc/nvrm-agdc-k5.h"
 #include "agdc/Timing.h"
@@ -55,6 +56,14 @@ IOReturn TVKDeviceControl::vendor_doDeviceAttribute(unsigned int cmd, unsigned l
                                                     IOExternalMethodArguments *) {
     static unsigned logged;
     const bool say = __atomic_fetch_add(&logged, 1u, __ATOMIC_RELAXED) < 48;
+    tvkStartSee();
+    {
+        // The first words of a short question, to tell what the refused ones are about.
+        uint32_t word[3] = {};
+        if (in && inSize <= sizeof word) __builtin_memcpy(word, in, inSize);
+        STARTLOG(48, "device control 0x%x, %lu in %lu out, uid %u, input %08x %08x %08x", cmd, inSize,
+                 outSize ? *outSize : 0, unsigned(kauth_getuid()), word[0], word[1], word[2]);
+    }
     if (cmd == 1) {
         if (!out || !outSize || *outSize != sizeof(TVKVendorInfo)) return kIOReturnBadArgument;
         auto v = reinterpret_cast<TVKVendorInfo *>(out);
@@ -90,6 +99,7 @@ IOReturn TVKDeviceControl::vendor_doDeviceAttribute(unsigned int cmd, unsigned l
         int why = 0;
         const int r = nvk5_answer(cmd, in, inSize, out, outSize ? *outSize : 0, timing, sizeof timing, &why);
         if (say) IOLog("TVKAccel agdc: command 0x%x answered %d (why 0x%x)\n", cmd, r, why);
+        STARTLOG(16, "device control 0x%x answered %d", cmd, r);
         if (r == NVK5_R_LINK || r == NVK5_R_CAPS) return kIOReturnSuccess;
         if (r == NVK5_R_BADARG) return kIOReturnBadArgument;
         if (r == NVK5_R_NOTFOUND) return kIOReturnNotFound;
@@ -97,6 +107,7 @@ IOReturn TVKDeviceControl::vendor_doDeviceAttribute(unsigned int cmd, unsigned l
     }
     if (say) IOLog("TVKAccel agdc: command 0x%x (%lu bytes in, %lu out) unsupported\n",
                    cmd, inSize, outSize ? *outSize : 0);
+    STARTLOG(16, "device control 0x%x unsupported", cmd);
     return kIOReturnUnsupported;
 }
 

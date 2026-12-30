@@ -19,20 +19,21 @@ The kernel extension checks requests and memory pages. It does **not** check the
 
 ## Which version this is
 
-This is kext **1.3.13** with its Vulkan driver, Metal layer, translator and the add-on in `accel-driver/` (2026-12-30).
+This is kext **1.3.21** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2026-12-30).
 
 What the private build of this code did on the test Mac:
 
-- A logged-in desktop showed on the MacBook's own display, drawn through the add-on. Resizing and moving windows, menus, scrolling, typing and a remote desktop session were tried by hand. It ran at about 30 frames a second and felt a little slow.
-- A wait for the right moment in the screen refresh stopped the tearing. It is off until you run `tvkacceldesktop beam`.
-- **WindowServer still puts the panel's picture together with the processor.** The chip draws into the pictures that go into it. That limits the speed, most of all with see-through windows.
-- Still wrong: see-through areas can be plain gray on the display though a screenshot shows them tinted, and some title bars turn gray where the pointer moved.
-- A YouTube video that crashed WindowServer before now plays. In one test it then froze to one picture every 12 to 26 seconds. The cause is unknown.
+- **The GPU now draws the whole desktop.** WindowServer puts the picture together with our Metal layer, the chip copies it into one of four pictures in graphics memory, and the screen switches to it between two refreshes.
+- A plain window that moves all the time ran at about 53 to 56 pictures a second. A see-through one with blur ran at about 34. Before, with the processor doing the last part, it was about 22 and 20.
+- No tearing was seen by eye with four pictures. With three it tore.
+- 60 windows of 1000x700 stayed open with `tvkmove=1`. Without it WindowServer crashed at about 43.
+- Our own small screen driver, TVKScreen, stands in for macOS's boot framebuffer.
 
 Not proven on the chip:
 
-- Moving pictures to normal memory when graphics memory is full (`tvkspill=1`), the retry under memory pressure, and the top of the 184 MiB range. The most seen in use was 82 MiB.
-- Recovery from a stalled shader (`tvkrecover=1`). The chip was not made to fail. System sleep does not happen.
+- Going back to the processor's path after a fault, and recovery from a stalled shader (`tvkrecover=1`). The chip was not made to fail. `tvkrecover` also doesn't save the page table of the `tvkmove` range.
+- Video. In an earlier version a YouTube video froze to one picture every 12 to 26 seconds. It hasn't been tried again.
+- Several programs using the driver at once, a second screen, mode changes and system sleep.
 - Compute. Its tests passed on the test Mac at earlier private builds, not at this one.
 
 **This published copy itself hasn't been built or run on the Mac.** It passed the checks that run on a PC.
@@ -92,7 +93,7 @@ bash build-on-mac.sh live
 
 The kernel extension has no Apple developer signature. Loading it requires weaker System Integrity Protection settings. macOS may also ask for approval in Security & Privacy. **Keep a recovery boot entry with `tvkoff=1`.**
 
-Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.13 for a first install or upgrade 1.3.9. Check the loaded version after a restart.
+Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.21 for a first install or upgrade 1.3.13. Check the loaded version after a restart.
 
 The driver leaves the chip alone unless you set a level. By default only root can open it. The demos check for root too.
 
@@ -111,6 +112,10 @@ The driver leaves the chip alone unless you set a level. By default only root ca
 | `tvkpressure=1` | Log how full graphics memory is when a request for it fails |
 | `tvkrecover=1` | Experimental. Restart the graphics engine after a stalled shader, and keep the driver running through display sleep. Never tried with a real stall |
 | `tvkscatter=0` or `2` | Never, or always, place tiled pictures in scattered pages. For testing |
+| `tvkflip=1` | Let the chip copy finished pictures for the screen and let the add-on switch between them. Needs level 3 and `tvkdesktop=1`. It writes graphics memory from 16 to 41 MiB |
+| `tvklate=1` | With `tvkflip=1`: leave a finished picture in graphics memory and write it to normal memory only when something else needs it |
+| `tvkmove=1` | When graphics memory is full, copy pictures nobody is using to normal memory, at the same address for shaders. Pictures the size of the screen stay |
+| `tvkmoveout=384` | How many MiB of normal memory `tvkmove` may use, up to 448 |
 | `tvkoff=1` | Keep the driver off, whatever else is set |
 
 For the full tests use `tvkgpu=3 tvkmb=32 tvksys=64 tvkimport=1`. Leave the other switches off. Run these checks from the repo root. Stop at the first failure. Use a new output directory each time.

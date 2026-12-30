@@ -5,7 +5,7 @@ use metal2vulkan::{
     library::{FunctionConstantValue, FunctionConstantValues, FunctionStage, Library},
     metal,
     pipeline::*,
-    vk, Budget,
+    stitch, vk, Budget,
 };
 use std::{
     ffi::{c_char, c_void, CStr, CString},
@@ -118,39 +118,167 @@ pub unsafe extern "C" fn tvk_m2v_open(data: *const u8, len: usize, error: *mut c
         if data.is_null() || !(1..=16 * 1024 * 1024).contains(&len) {
             return Err("invalid AIR/metallib input (limit 16 MiB)".into());
         }
-        let library = Library::parse(std::slice::from_raw_parts(data, len))?;
-        let mut functions = vec![];
-        let budget = budget();
-        for (i, f) in library.functions().enumerate() {
-            if i >= 16384 {
-                return Err("library exceeds 16384 functions".into());
-            }
-            let name = CString::new(f.name)?;
-            let reflection = CString::new(serde_json::to_vec(
-                &library.function_at(i as u32)?.reflection(&budget)?,
-            )?)?;
-            let stage = match f.stage {
-                FunctionStage::Vertex => 1,
-                FunctionStage::Fragment => 2,
-                FunctionStage::Kernel => 3,
-                _ => 0,
-            };
-            functions.push((
-                FnInfo {
-                    name: name.as_ptr(),
-                    reflection: reflection.as_ptr(),
-                    stage,
-                },
-                name,
-                reflection,
-            ))
-        }
-        if functions.is_empty() {
-            return Err("library has no functions".into());
-        }
-        Ok(Lib { library, functions })
+        opened(Library::parse(std::slice::from_raw_parts(data, len))?)
     })
 }
+
+/// The handle for `library`, with each function's name, reflection and type.
+fn opened(library: Library) -> Result<Lib> {
+    let mut functions = vec![];
+    let budget = budget();
+    for (i, f) in library.functions().enumerate() {
+        if i >= 16384 {
+            return Err("library exceeds 16384 functions".into());
+        }
+        let name = CString::new(f.name)?;
+        let reflection = CString::new(serde_json::to_vec(
+            &library.function_at(i as u32)?.reflection(&budget)?,
+        )?)?;
+        let stage = match f.stage {
+            FunctionStage::Vertex => 1,
+            FunctionStage::Fragment => 2,
+            FunctionStage::Kernel => 3,
+            FunctionStage::Visible => 5, // MTLFunctionTypeVisible: linked, never a stage
+            _ => 0,
+        };
+        functions.push((
+            FnInfo {
+                name: name.as_ptr(),
+                reflection: reflection.as_ptr(),
+                stage,
+            },
+            name,
+            reflection,
+        ))
+    }
+    if functions.is_empty() {
+        return Err("library has no functions".into());
+    }
+    Ok(Lib { library, functions })
+}
+/// `TVKStitchFn` in tvk_m2v.h: one function a graph may call.
+#[repr(C)]
+pub struct StitchFn {
+    lib: *const Lib,
+    index: usize,
+}
+
+/// `TVKStitchArg`: kind 0 is an argument of the stitched function, 1 another node.
+#[repr(C)]
+pub struct StitchArg {
+    kind: u32,
+    index: u32,
+}
+
+/// `TVKStitchNode`.
+#[repr(C)]
+pub struct StitchNode {
+    function: *const c_char,
+    args: *const StitchArg,
+    nargs: usize,
+    after: *const u32,
+    nafter: usize,
+}
+
+/// `TVKStitchGraph`; `output` is -1 where the graph has no output node.
+#[repr(C)]
+pub struct StitchGraph {
+    name: *const c_char,
+    nodes: *const StitchNode,
+    count: usize,
+    output: i64,
+}
+
+unsafe fn list<'a, T>(items: *const T, count: usize) -> Result<&'a [T]> {
+    if count > 1024 || (count != 0 && items.is_null()) {
+        return Err("function stitching: invalid list (limit 1024)".into());
+    }
+    Ok(if count == 0 { &[] } else { std::slice::from_raw_parts(items, count) })
+}
+
+unsafe fn text(s: *const c_char) -> Result<String> {
+    if s.is_null() {
+        return Err("function stitching: missing name".into());
+    }
+    Ok(CStr::from_ptr(s).to_str()?.to_owned())
+}
+
+/// A library of one visible function per graph.
+#[no_mangle]
+pub unsafe extern "C" fn tvk_m2v_stitch(
+    functions: *const StitchFn,
+    nfunctions: usize,
+    graphs: *const StitchGraph,
+    ngraphs: usize,
+    error: *mut c_char,
+) -> *mut Lib {
+    guarded(error, || {
+        let mut held = vec![];
+        for f in list(functions, nfunctions)? {
+            let library = &f.lib.as_ref().ok_or("function stitching: missing library")?.library;
+            let function = library.function_at(f.index.try_into()?)?;
+            if function.info().stage != FunctionStage::Visible {
+                return Err("function stitching: a function is not a visible function".into());
+            }
+            held.push(function);
+        }
+        let mut modules: Vec<&[u8]> = vec![];
+        let mut names: Vec<(&str, u32)> = vec![];
+        for function in &held {
+            let code = function.bitcode();
+            let at = match modules.iter().position(|m| *m == code) {
+                Some(at) => at,
+                None => {
+                    modules.push(code);
+                    modules.len() - 1
+                }
+            } as u32;
+            let name = function.info().name;
+            match names.iter().find(|(n, _)| *n == name) {
+                Some(&(_, other)) if other != at => {
+                    return Err(format!("function stitching: two functions named `{name}`").into());
+                }
+                Some(_) => {}
+                None => names.push((name, at)),
+            }
+        }
+        let mut made = vec![];
+        for g in list(graphs, ngraphs)? {
+            let mut nodes = vec![];
+            for n in list(g.nodes, g.count)? {
+                let mut args = vec![];
+                for a in list(n.args, n.nargs)? {
+                    args.push(match a.kind {
+                        0 => stitch::Arg::Input(a.index),
+                        1 => stitch::Arg::Node(a.index),
+                        _ => return Err("function stitching: unknown argument kind".into()),
+                    });
+                }
+                nodes.push(stitch::Node {
+                    function: text(n.function)?,
+                    args,
+                    after: list(n.after, n.nafter)?.to_vec(),
+                });
+            }
+            made.push(stitch::Graph {
+                name: text(g.name)?,
+                nodes,
+                output: match g.output {
+                    -1 => None,
+                    n => Some(u32::try_from(n)?),
+                },
+            });
+        }
+        let code = stitch::encode(&modules, &names, &made);
+        if code.len() > 64 * 1024 * 1024 {
+            return Err("function stitching: the functions are too large".into());
+        }
+        // Built once here for its reason; the library builds it again from the same bytes.
+        stitch::check(&code, &budget()).map_err(|e| e.to_string())?;
+        opened(Library::stitched(&code)?)
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn tvk_m2v_count(lib: *const Lib) -> usize {
     lib.as_ref().map_or(0, |l| l.functions.len())
@@ -220,6 +348,58 @@ unsafe fn specialized(
     d.constants = constants(list, n)?;
     Ok(StageSource::Function(d))
 }
+/// `TVKLinked` in tvk_m2v.h: one function of `MTLLinkedFunctions`.
+#[repr(C)]
+pub struct Linked {
+    lib: *const Lib,
+    index: usize,
+    constants: *const Constant,
+    count: usize,
+    name: *const c_char,
+    specialized: u32,
+    private_function: u32,
+}
+
+/// `TVKLinks` in tvk_m2v.h.
+#[repr(C)]
+pub struct Links {
+    list: *const Linked,
+    count: usize,
+}
+
+/// Add the functions of `links` to the stage. The translator merges and inlines them.
+unsafe fn link(stage: &mut StageSource, links: *const Links) -> Result<()> {
+    let Some(links) = links.as_ref() else { return Ok(()) };
+    if links.count == 0 {
+        return Ok(());
+    }
+    if links.count > 256 || links.list.is_null() {
+        return Err("invalid linked function list".into());
+    }
+    let StageSource::Function(d) = stage else {
+        return Err("linked functions need a function stage".into());
+    };
+    for i in 0..links.count {
+        let l = &*links.list.add(i);
+        let library = &l.lib.as_ref().ok_or("missing linked library")?.library;
+        let mut f = LinkedFunction::new(library.function_at(l.index.try_into()?)?);
+        if f.function.info().stage != FunctionStage::Visible {
+            return Err("linked function is not a visible function".into());
+        }
+        f.constants = constants(l.constants, l.count)?;
+        f.specialized = l.specialized != 0 || l.count != 0;
+        if !l.name.is_null() {
+            f.specialized_name = Some(CStr::from_ptr(l.name).to_str()?.into());
+        }
+        if l.private_function != 0 {
+            d.linked.private_functions.push(f);
+        } else {
+            d.linked.functions.push(f);
+        }
+    }
+    Ok(())
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn tvk_m2v_render(
     v: *const Lib,
@@ -300,10 +480,34 @@ pub unsafe extern "C" fn tvk_m2v_render_targets(
     formats: *const [u32; 8],
     error: *mut c_char,
 ) -> *mut Pipe {
+    tvk_m2v_render_linked(v, vi, vc, nvc, ptr::null(), f, fi, fc, nfc, ptr::null(), r, formats, error)
+}
+
+/// `tvk_m2v_render_targets` with each stage's linked functions.
+#[no_mangle]
+pub unsafe extern "C" fn tvk_m2v_render_linked(
+    v: *const Lib,
+    vi: usize,
+    vc: *const Constant,
+    nvc: usize,
+    vl: *const Links,
+    f: *const Lib,
+    fi: usize,
+    fc: *const Constant,
+    nfc: usize,
+    fl: *const Links,
+    r: *const Render,
+    formats: *const [u32; 8],
+    error: *mut c_char,
+) -> *mut Pipe {
     guarded(error, || {
         let r = r.as_ref().ok_or("missing render descriptor")?;
-        let mut d = RenderPipelineDescriptor::new(specialized(v, vi, vc, nvc)?);
-        d.fragment = Some(specialized(f, fi, fc, nfc)?);
+        let mut vertex = specialized(v, vi, vc, nvc)?;
+        link(&mut vertex, vl)?;
+        let mut fragment = specialized(f, fi, fc, nfc)?;
+        link(&mut fragment, fl)?;
+        let mut d = RenderPipelineDescriptor::new(vertex);
+        d.fragment = Some(fragment);
         let single = [r.color, 0, 0, 0, 0, 0, 0, 0];
         for (index, &format) in formats.as_ref().unwrap_or(&single).iter().enumerate() {
             if format != 0 {
@@ -364,8 +568,24 @@ pub unsafe extern "C" fn tvk_m2v_compute_constants(
     limits: *mut [u32; 3],
     error: *mut c_char,
 ) -> *mut Pipe {
+    tvk_m2v_compute_linked(lib, index, values, count, ptr::null(), limits, error)
+}
+
+/// `tvk_m2v_compute_constants` with linked functions.
+#[no_mangle]
+pub unsafe extern "C" fn tvk_m2v_compute_linked(
+    lib: *const Lib,
+    index: usize,
+    values: *const Constant,
+    count: usize,
+    links: *const Links,
+    limits: *mut [u32; 3],
+    error: *mut c_char,
+) -> *mut Pipe {
     guarded(error, || {
-        let d = ComputePipelineDescriptor::new(specialized(lib, index, values, count)?);
+        let mut stage = specialized(lib, index, values, count)?;
+        link(&mut stage, links)?;
+        let d = ComputePipelineDescriptor::new(stage);
         let p = profile::device()?.compile_compute_pipeline(&d, &budget())?;
         if let Some(out) = limits.as_mut() {
             let info = &p.metal_info;
@@ -567,6 +787,10 @@ fn make_pipe(
                     });
                     (14, p.samplers.len() as u32 - 1)
                 }
+                // The layer fills this word with the heap element of the snapshot it
+                // copies out of color attachment `color` before the draw
+                // (TVK_FETCHED_COLOR in tvk_m2v.h).
+                FetchedColor { color, .. } => (16, color),
                 // Name every gap at once: each try on the real machine is slow.
                 other => {
                     gaps.push(format!("{other:?}"));

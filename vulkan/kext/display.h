@@ -34,7 +34,7 @@ static inline unsigned surface(uint32_t size, uint32_t storage, uint32_t offset,
 static const uint32_t armed[] = {0x610a88, 0x610a94, 0x610b1c, 0x610b24, 0x610acc, 0x610a3c,
                                      0x610a28, 0x610c54, 0x610910, 0x610a0c, 0x61095c, 0x610c6c,
                                      0x610c60, 0x610a5c, 0x610870, 0x610804, 0x610810, 0x61081c};
-static inline unsigned display(gpu *d, bool observed) {
+static inline unsigned display(gpu *d, bool observed, uint32_t *iso = nullptr) {
     // Support only the captured core plane. Reject extra heads, formats and secondary users.
     uint32_t instance = RD(0x610010);
     if (instance != 1 && instance != 9)
@@ -58,7 +58,11 @@ static inline unsigned display(gpu *d, bool observed) {
     uint32_t size = RD(0x610b1c), storage = RD(0x610b24), first = RD(0x610a88), second = RD(0x610a94);
     // Allow only the two Monterey scanouts measured on this exact machine: 0x8003 after a
     // start with the lid open, 0x8000 with it closed (2026-12-28). Both end at 0x650000.
-    if (size != 0x03200500 || (storage != 0x8003 && storage != 0x8000) || first != 0x100 || second)
+    // or on one of the pictures we switch it to (2026-12-30).
+    const bool ours = d->show_slots && storage == 0x8003 && first >= GPU_SHOW_BASE >> 8 &&
+        !((first - (GPU_SHOW_BASE >> 8)) % (GPU_SHOW_BYTES >> 8)) &&
+        (first - (GPU_SHOW_BASE >> 8)) / (GPU_SHOW_BYTES >> 8) < d->show_slots;
+    if (size != 0x03200500 || (storage != 0x8003 && storage != 0x8000) || (first != 0x100 && !ours) || second)
         return Display;
     unsigned known = 0, unknown = 0;
     // engine/disp/nv50.c:628, core/ramht.c:81-94, engine/dma/usernv50.c:44-57.
@@ -93,6 +97,7 @@ static inline unsigned display(gpu *d, bool observed) {
             e = surface(size, storage, second, base, limit, d->limit);
         if (e)
             return e;
+        if (iso) for (unsigned j = 0; j < 6; ++j) iso[j] = MEM(obj + 4*j);
         known++;
     }
     if (known == 1 && !unknown)

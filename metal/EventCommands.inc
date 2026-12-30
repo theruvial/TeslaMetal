@@ -35,6 +35,8 @@
     }
     for(TVBoundary *part in parts){
         if(self.error)return;
+        // A signalled event may release a reader outside the Metal layer.
+        if(!settleAllPictures()){[self fail:@"late surface before event"];return;}
         if(!uploadSurfaces(part->inputs)){[self fail:@"event upload"];return;}
         for(TVTexture *t in discarded)t->seeded=NO;
         if(part->outputs.count){

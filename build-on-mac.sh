@@ -14,7 +14,7 @@ esac
 mkdir -p build
 if [[ "${2:-}" != layer ]]; then
     rm -f build/libvulkan_tesla.dylib
-    (cd vulkan && python3 -B build-tools/build.py --output ../build)
+    (cd vulkan && python3 -B build-tools/build.py ${TVK_REUSE:+--reuse} --output ../build)
 fi
 [[ -f build/libvulkan_tesla.dylib ]] || { echo "build/libvulkan_tesla.dylib is missing" >&2; exit 1; }
 rm -f build/*TVKMetal*.dylib build/libtvk_m2v.dylib build/tvk-metal-*
@@ -22,6 +22,7 @@ arch=(-arch x86_64 -mmacosx-version-min=12.0 -march=core2)
 common=("${arch[@]}" -O2 -fobjc-arc -fblocks -Wall -Wextra -Wno-unused-function -Wl,-rpath,@loader_path)
 # TVK_WATCH=1 adds a time and memory report every five seconds (metal/Watch.inc).
 [[ -z "${TVK_WATCH:-}" ]] || common+=(-DTVK_WATCH)
+[[ -z "${TVK_TIMELINE:-}" ]] || common+=(-DTVK_TIMELINE)
 # On by default since 2026-12-30: waits for finished work and tries once more when graphics memory is full
 # (a refused picture made WindowServer stop when a video opened). TVK_PRESSURE=0 leaves it out.
 [[ "${TVK_PRESSURE:-1}" == 0 ]] || common+=(-DTVK_PRESSURE)
@@ -35,15 +36,15 @@ clang "${arch[@]}" -O2 -fobjc-arc -fblocks -Wall -Wextra -Wno-unused-function "$
     -DTVKGPUPresenter=TVKMetalPresenter -DTVKGPUTick=TVKMetalTick -DTVK_LAYER_REF=__weak \
     -c vulkan/driver/tvk_layer.m -o build/metal-presenter.o
 clang "${common[@]}" "${inc[@]}" -dynamiclib metal/TVKMetal.m build/metal-presenter.o build/libtvk_m2v.dylib \
-    -Wl,-exported_symbol,_TVKMetalCreateDevice -Wl,-exported_symbol,_TVKMetalCreateLayer -Wl,-exported_symbol,_TVKMetalSetPublicDevice \
+    -Wl,-exported_symbol,_TVKMetalCreateDevice -Wl,-exported_symbol,_TVKMetalCreateLayer -Wl,-exported_symbol,_TVKMetalSetPublicDevice -Wl,-exported_symbol,_TVKMetalDelayPanelSchedule \
     -install_name @rpath/libTVKMetal.dylib -framework Foundation -framework Metal \
-    -framework QuartzCore -framework CoreGraphics -framework AppKit -framework IOSurface \
+    -framework QuartzCore -framework CoreGraphics -framework AppKit -framework IOSurface -framework IOKit \
     -framework CoreVideo -o build/libTVKMetal.dylib
 clang "${common[@]}" "${inc[@]}" -dynamiclib metal/Insert.m build/libTVKMetal.dylib \
     -install_name @rpath/libTVKMetalInsert.dylib -framework Foundation -framework Metal \
     -o build/libTVKMetalInsert.dylib
 # Included in TVKMetal.m and tests.m. Catch incomplete source bundles before the probes.
-for part in Heap HeapAllocation Events EventCommands Queue Pass Blend Texture Stencil PipelineCache Watch tests/compositor tests/round2; do
+for part in Heap HeapAllocation Events EventCommands Queue Pass Blend Texture Stencil PipelineCache Linked Stitch Lazy Watch tests/compositor tests/round2; do
     test -r "metal/$part.inc" || { echo "missing metal/$part.inc" >&2; exit 1; }
 done
 bash metal/tests/build.sh

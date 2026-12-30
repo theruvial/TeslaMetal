@@ -109,6 +109,32 @@ static uint32_t descriptor(struct gpu *g, uint32_t slot, uint32_t va, uint32_t b
     return (slot + 1) & (IB_COUNT - 1);
 }
 
+/* A zero sequence is reserved for a synchronous kernel-only copy. It
+ * advances the hardware semaphore but no user fence or core reference. */
+static int kick(struct gpu *g, uint32_t slot, uint64_t seq)
+{
+    /* Use a private counter for the hardware's 32-bit payload. Never accept
+     * zero or reuse the previous value, even at a 64-bit core sequence wrap
+     * of the low word. Host subchannel 0, VM DMA object 1, RELEASE, no IRQ. */
+    uint32_t fence = g->fence == UINT32_MAX ? 1 : g->fence + 1;
+    const uint32_t release[] = { (1u << 18) | 0x60, 1, (4u << 18) | 0x10,
+                                 0, GPU_SEM, fence, 2 };
+    for (unsigned i = 0; i < sizeof release / sizeof release[0]; ++i)
+        st(g, SUFFIX + i * 4, release[i]);
+    slot = descriptor(g, slot, SUFFIX, sizeof release);
+    if (gpu_flush(g)) return gpu_fault(g, 0x70000);
+    if (ld(g, SUFFIX + 20) != fence) return gpu_fault(g, SUFFIX + 20);
+    if (healthy(g)) return -1;
+
+    g->first = 0;
+    g->s.put = slot;
+    g->fence = fence;
+    if (seq) g->pending = g->s.submitted = seq;
+    g->deadline = now_ns(g) + WATCHDOG_NS;
+    wr(g, IB_PUT, slot);
+    return 0;
+}
+
 int gpu_submit(void *ctx, uint64_t cookie, uint64_t seq,
                const struct tvk_resolved_buffer *buffers, uint32_t count,
                const struct tvk_resolved_push *push, uint32_t n)
@@ -140,28 +166,7 @@ int gpu_submit(void *ctx, uint64_t cookie, uint64_t seq,
     for (uint32_t i = 0; i < n; ++i)
         slot = descriptor(g, slot, (uint32_t)push[i].gpu_va, push[i].length);
 
-    /* Use a private counter for the hardware's 32-bit payload. Never accept
-     * zero or reuse the previous value, even at a 64-bit core sequence wrap
-     * of the low word. Host subchannel 0, VM DMA object 1, RELEASE, no IRQ. */
-    uint32_t fence = g->fence == UINT32_MAX ? 1 : g->fence + 1;
-    const uint32_t release[] = { (1u << 18) | 0x60, 1, (4u << 18) | 0x10,
-                                 0, GPU_SEM, fence, 2 };
-    for (unsigned i = 0; i < sizeof release / sizeof release[0]; ++i)
-        st(g, SUFFIX + i * 4, release[i]);
-    slot = descriptor(g, slot, SUFFIX, sizeof release);
-    if (gpu_flush(g)) return gpu_fault(g, 0x70000);
-    if (ld(g, SUFFIX + 20) != fence) return gpu_fault(g, SUFFIX + 20);
-    if (healthy(g)) return -1;
-
-    g->first = 0;
-    g->s.put = slot;
-    g->fence = fence;
-    g->pending = g->s.submitted = seq;
-    g->deadline = now_ns(g) + WATCHDOG_NS;
-    wr(g, IB_PUT, slot);
-    /* At this point the batch is owned by hardware even on immediate fault.
-     * Let the core record all pins before gpu_poll can signal anything. */
-    return 0;
+    return kick(g, slot, seq);
 }
 
 /* A semaphore is client-GPU writable. Never release on the semaphore alone.
@@ -248,4 +253,91 @@ int gpu_sync(struct gpu *g)
     gpu_drain(g);
     if (gpu_poll(g)) return -1;
     return g->pending ? gpu_fault(g, IB_GET) : 0;
+}
+
+/* Match tvk_device.c initial state and tvk_cmd_meta.c eng2d_surface.
+ * NV50_2D tiled WIDTH sets the pitch, BLIT width limits visible pixels.
+ * Do not trust inherited clipping, conditional rendering or DMA selection. */
+#define M2(method,count) (((count) << 18) | (4u << 13) | (method))
+#define SERIALIZE ((1u << 18) | (3u << 13) | 0x110u), 0
+#define SHOW_PUSH (GPU_PUSH + 256u)
+static uint32_t show_copy(struct gpu *g, uint32_t at, uint32_t src, uint32_t tile,
+                          uint32_t width, uint32_t dst, uint32_t panel)
+{
+    const uint32_t words[] = {
+        SERIALIZE,
+        M2(0x88c,1), 0,                  /* point sampling */
+        M2(0x230,5), 0xcf, 0, tile, 1, 0,
+        M2(0x248,4), width, 800, 0, src,
+        M2(0x200,5), 0xcf, 0, panel, 1, 0,
+        M2(0x218,4), 2048, 800, 0, dst,
+        M2(0x8b0,4), 0, 0, 1280, 800,
+        M2(0x8c0,4), 0, 1, 0, 1,
+        M2(0x8d0,4), 0, 0, 0, 0,
+        SERIALIZE
+    };
+    _Static_assert(sizeof words <= 256, "copy packet");
+    for (unsigned i = 0; i < sizeof words / 4; ++i) st(g, at + i*4, words[i]);
+    return at + sizeof words;
+}
+
+/* The service has already resolved the generation and handle. Recheck
+ * the entire padded footprint against a live allocation in this VM. */
+static int show_source(struct gpu *g, uint64_t src, uint32_t tile)
+{
+    if ((tile != 0x30 && tile != 0x40) || (src & 255) || src < GPU_USER ||
+        src >= GPU_VA_END || (src >= g->limit && !gpu_is_scatter(g,src))) return 0;
+    uint32_t bytes = 5120u * (tile == 0x30 ? 800u : 832u);
+    for (unsigned i = 0; i < g->core.object_count; ++i) {
+        struct tvk_object *o = g->objects + i;
+        if (o->used && o->open && o->client + 1 == (g->s.active & 65535) &&
+            o->domain == TVK_DOMAIN_VRAM && o->kind == 0x70 &&
+            !(o->flags & TVK_BUF_SYSTEM) && src >= o->gpu_va &&
+            bytes <= o->size && src - o->gpu_va <= o->size - bytes)
+            return 1;
+    }
+    return 0;
+}
+
+int gpu_show(struct gpu *g, uint64_t src, uint32_t tile, uint32_t slot)
+{
+    /* Rebind the two known classes before issuing methods on their
+     * subchannels. No user-supplied packet, pitch or destination. */
+    const uint32_t setup[] = {
+        (1u << 18) | (3u << 13), 0xbeef5097,
+        M2(0,1), 0xbeef502d,
+        M2(0x180,4), 2, 1, 1, 1,
+        M2(0x2ac,1), 3, M2(0x290,1), 0, M2(0x29c,1), 0,
+        M2(0x888,1), 1, M2(0x26c,1), 1
+    };
+    _Static_assert(SHOW_PUSH + sizeof setup + 512 <= GPU_PUSH + TVK_PAGE_SIZE,
+                   "display commands fit read-only private page");
+    if (g->shutdown || g->s.lost || !g->s.up || !g->s.bound || !g->ref ||
+        g->s.level != 3 || g->first || g->pending || g->rebind ||
+        slot >= g->show_slots ||
+        !show_source(g, src, tile)) return -1;
+    unsigned bound = 0;
+    for (unsigned i = 0; i < g->binding_count; ++i) {
+        const struct tvk_engine_object *o = g->bindings + i;
+        if (o->handle == 0xbeef502d && o->oclass == TVK_CLASS_2D) bound |= 1;
+        if (o->handle == 0xbeef5097 && o->oclass == TVK_CLASS_3D) bound |= 2;
+    }
+    if (bound != 3 || g->s.put >= IB_COUNT || healthy(g) || waiting_for(g)) return -1;
+    for (unsigned i = 0; i < sizeof setup / 4; ++i) st(g, SHOW_PUSH + i*4, setup[i]);
+    /* Panel: tiles of 32 rows, 8192 bytes a row (0x610b24 = 0x8003 on the test Mac). */
+    uint32_t end = show_copy(g, SHOW_PUSH + sizeof setup, (uint32_t)src, tile, 1280,
+                             GPU_SHOW_BASE + slot * GPU_SHOW_BYTES, 0x30);
+    if (kick(g, descriptor(g, g->s.put, SHOW_PUSH, end - SHOW_PUSH), 0)) return -1;
+
+    /* Synchronous CHID 1. Hardware makes progress without the timer.
+     */
+    for (unsigned i = 0; i <= WATCHDOG_NS / 10000u; ++i) {
+        if (healthy(g)) return -1;
+        uint32_t reason = waiting_for(g);
+        if (!reason) return healthy(g) ? gpu_fault(g, IB_GET) : 0;
+        if (now_ns(g) - (g->deadline - WATCHDOG_NS) >= WATCHDOG_NS)
+            return gpu_fault(g, reason);
+        delay_us(g, 10);
+    }
+    return gpu_fault(g, IB_GET);
 }

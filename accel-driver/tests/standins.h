@@ -31,6 +31,7 @@ enum { KERN_SUCCESS, KERN_FAILURE, kIOReturnSuccess, kIOReturnBadArgument,
 extern int version_major, version_minor, version_revision;
 void bzero(void *, unsigned long);
 void proc_selfname(char *, unsigned);
+int proc_selfpid();
 void IOLog(const char *, ...) __attribute__((format(printf,1,2)));
 bool PE_parse_boot_argn(const char *, void *, int);
 struct OSMetaClass { unsigned getClassSize() const; };
@@ -41,6 +42,14 @@ struct OSObject {
     void retain();
     void release();
 };
+struct OSSymbol : OSObject {
+    static const OSSymbol *withCString(const char *);
+    void release() const;
+};
+struct IOSimpleLock;
+IOSimpleLock *IOSimpleLockAlloc();
+int IOSimpleLockLockDisableInterrupt(IOSimpleLock *);
+void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *, int);
 struct OSString : OSObject { const char *getCStringNoCopy(); };
 struct OSBoolean : OSObject { bool isTrue() const; };
 struct OSDictionary : OSObject {
@@ -76,6 +85,7 @@ struct IORegistryEntry : OSObject {
     bool setProperty(const char *, const char *);
     bool setProperty(const char *, bool);
     bool setProperty(const char *, uint64_t, unsigned);
+    bool setProperty(const char *, const void *, unsigned);
     void removeProperty(const char *);
     bool setProperty(const char *, OSObject *);
     IORegistryEntry *getParentEntry(const IORegistryPlane *) const;
@@ -95,6 +105,7 @@ struct IOService : IORegistryEntry {
     void registerService();
     static OSDictionary *serviceMatching(const char *);
     static OSIterator *getMatchingServices(OSDictionary *);
+    IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *);
     IOService *getProvider() const;
 };
 // 34 methods of its own, so its subclasses start where the kit's table does (300).
@@ -138,6 +149,11 @@ public:
 };
 enum { kIOPCIConfigBaseAddress0 = 0x10, kIOMapInhibitCache = 0x100, kIOMapReadOnly = 0x1000 };
 struct IOMemoryMap;
+using IOByteCount = unsigned long long;
+enum { kSecondScale = 1000000000 };
+void clock_interval_to_deadline(uint32_t, uint32_t, uint64_t *);
+bool thread_call_enter_delayed(thread_call_t, uint64_t);
+int proc_selfpid();
 struct IOPCIDevice : IOService { IOMemoryMap *mapDeviceMemoryWithRegister(unsigned char, IOOptionBits); };
 struct IORangeAllocator : OSObject {
     enum { kLocking = 1 };
@@ -153,7 +169,11 @@ struct IOBufferMemoryDescriptor : OSObject {
     void *getBytesNoCopy();
     uint64_t getPhysicalAddress();
 };
-struct IOMemoryMap : OSObject { uint64_t getVirtualAddress(); uint64_t getLength(); };
+struct IOMemoryMap : OSObject {
+    uint64_t getVirtualAddress();
+    uint64_t getLength();
+    uint64_t getPhysicalSegment(IOByteCount, IOByteCount *, IOOptionBits = 0);
+};
 struct IODeviceMemory : OSObject { IOMemoryMap *map(IOOptionBits); };
 struct IOMemoryDescriptor : OSObject {
     int prepare();

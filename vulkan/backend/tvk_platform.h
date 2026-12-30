@@ -68,6 +68,12 @@ struct tvk_bo {
    const void *host;     /* imported memory: the owner's pointer. It has no second mapping. */
 };
 
+/* Optional private Metal entry point. Only BO-relative offsets cross TVK1. */
+int tvk_platform_show(tvk_dev_t dev, uint32_t action, uint32_t surface,
+                      uint32_t seed, uint64_t generation, uint32_t handle,
+                      uint64_t offset, uint32_t pitch, uint32_t tile_mode,
+                      uint32_t host_handle, uint32_t stride);
+
 int tvk_bo_new(tvk_dev_t fd, uint64_t size, uint32_t align, uint32_t domain,
                uint32_t tile_mode, uint32_t tile_flags, struct tvk_bo *bo);
 /* Rellena bo a partir de un handle que ya existe (GEM_INFO); no toca map */

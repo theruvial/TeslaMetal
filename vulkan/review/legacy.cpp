@@ -19,6 +19,8 @@ int gpu_alloc(void*,uint32_t,uint64_t bytes,uint32_t,uint32_t,uint32_t,uint32_t,
 int gpu_import(void*,uint32_t,uint64_t,uint64_t,uint64_t*,uint64_t*) { return -1; }
 #endif
 void gpu_release(void*,uint64_t) { --used; }
+int gpu_relocate(void*,uint32_t,uint64_t,int,uint64_t*,uint64_t*) { return -1; } // nothing moves here
+int gpu_show(gpu*,uint64_t,uint32_t,uint32_t) { return -1; }
 int gpu_restart(gpu*,uint64_t) { return -1; } // recovery is off here
 int gpu_channel_create(void *ctx,uint32_t,uint64_t ref,const tvk_engine_object*,uint32_t n,uint64_t *cookie) {
     if (n != 4) return -1;

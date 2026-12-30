@@ -16,6 +16,7 @@
 #include "Family.h"
 #include "Objects.h"
 #include "Parents.h"
+#include "Flip.h"
 
 #if NM_ERA != 1200 || !defined(__x86_64__)
 #error Only the Monterey x86_64 tables were checked
@@ -50,6 +51,10 @@ static kern_return_t validateParents(kmod_info_t *, void *) {
         tvkPipeLevel = tvkPipe(mode(), wanted, pipeParentsMatch());
         tvkCompareRows = tvkPipeLevel == 2 && argument("tvkaccelrows") == 1;
         IOLog("TVKAccel tvkaccelpipe=%d, screen path level %d\n", wanted, tvkPipeLevel);
+        const int scan = argument("tvkscan"); // 1: the screen's memory. 2: and "yes, the mode is accelerator backed"
+        tvkScan = tvkPipeLevel == 2 && (scan == 1 || scan == 2) ? scan : 0;
+        tvkPresentMode = tvkPipeLevel == 2 && argument("tvkflip") == 1;
+        if (tvkScan) IOLog("TVKAccel tvkscan=%d\n", tvkScan);
     }
     return KERN_SUCCESS;
 }
@@ -130,6 +135,10 @@ public:
             IOGraphicsAccelerator2::stop(provider);
             return false;
         }
+        // WindowServer's plug-in then holds "frame scheduled" back until a staged screen picture is stored.
+        if (stage == TVKMetal && tvkPresentMode && argument("tvklate") == 1)
+            setProperty("TVKShowLate", true);
+        if (stage == TVKMetal && __atomic_load_n(&tvkScan, __ATOMIC_ACQUIRE)) setProperty("TVKPanelStore", true);
         __atomic_store_n(&published, stage == TVKMetal, __ATOMIC_RELEASE);
         if (stage == TVKMetal) { ONCE("register metal=1\n"); }
         else { ONCE("register metal=0\n"); }
@@ -148,6 +157,31 @@ public:
         caps->release();
     }
 
+    // Test only, root only: the family's own steps, one at a time on a running desktop, to see which one ends its
+    // kIOReturnNotReady for screen transactions. NullMoth delivers the mode change by hand (nvrm-accel.cpp:597).
+    TVKFlip flip;
+    IOReturn pokeMachine(unsigned step) {
+        if (step >= 20 && step < 25) return flip.step(step, OSDynamicCast(IOPCIDevice, card));
+        if (!machine || !machine->getFramebufferCount()) return kIOReturnNotReady;
+        IOLog("TVKAccel poke %u\n", step);
+        if (tvkFirstPipe) tvkFirstPipe->report("before");
+        switch (step) {
+        case 1: enableAccelerator(); break;
+        case 2: machine->display_mode_will_change(0); machine->display_mode_did_change(0); break;
+        case 3: machine->framebuffer_did_power_on(0); break;
+        case 4: machine->framebuffer_will_power_off(0); machine->framebuffer_did_power_on(0); break;
+        case 5: break; // only the report
+        case 6: case 7:
+            __atomic_store_n(&tvkGive, step == 6, __ATOMIC_RELEASE);
+            machine->display_mode_will_change(0); machine->display_mode_did_change(0);
+            break;
+        default: return kIOReturnBadArgument;
+        }
+        if (tvkFirstPipe) tvkFirstPipe->report("after");
+        IOLog("TVKAccel poke %u done\n", step);
+        return kIOReturnSuccess;
+    }
+
     // The only way the screen gets connected: root asks for it on a running
     // system. NullMoth re-runs the family's sweep the same way (nvrm-accel.cpp:712).
     IOReturn connectScreen() {
@@ -160,15 +194,35 @@ public:
             return kIOReturnError;
         }
         if (!machine->getFramebufferCount()) tvkOfferFramebuffers(card, machine);
+        if (machine->getFramebufferCount() == 1) tvkPresentConnect(card);
+        else tvkPresentOff();
         if (tvkPipeLevel == 2) publishPipeCapabilities();
+        // Until this call the family answers every screen transaction with kIOReturnNotReady (0x2d8 in CoreDisplay's log on
+        // the test Mac, 2026-12-30 09:52). NullMoth found the cause and calls it from its start (nvrm-accel.cpp:623, 806).
+        if (tvkPipeLevel == 2 && machine->getFramebufferCount()) {
+            enableAccelerator();
+            setProperty("TVKEnabled", true);
+            IOLog("TVKAccel enabled, screen transactions may come in\n");
+        }
+        // tvkgl=1: name the OpenGL renderer that Apple ships on top of Metal, and a renderer ID, as NullMoth does once a
+        // screen is there (nvrm-accel.cpp:693, 893). WindowServer still composes with the processor without them (2026-12-30).
+        if (argument("tvkgl") == 1 && tvkPipeLevel == 2) {
+            setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+            setProperty("IOVARendererID", 0x01020000ULL, 32);
+            IOLog("TVKAccel tvkgl=1, OpenGL renderer named\n");
+        }
         setProperty("TVKDeviceControl", tvkStartDeviceControl(card, tvkScreen));
         setProperty("TVKPipe", true);
+        extern IOService *tvkNode;
+        tvkNode = this;
+        if (tvkPipeLevel == 2 && __atomic_load_n(&desktop, __ATOMIC_ACQUIRE)) tvkPointerConnect(true);
         IOLog("TVKAccel screen connected, framebuffers %u\n", machine->getFramebufferCount());
         return kIOReturnSuccess;
     }
 
     void stop(IOService *provider) override {
         TRACE();
+        tvkPresentOff();
         __atomic_store_n(&published, false, __ATOMIC_RELEASE);
         IOGraphicsAccelerator2::stop(provider);
     }
@@ -191,9 +245,13 @@ public:
         *out = nullptr;
         char name[33] = {};
         proc_selfname(name, sizeof name);
+        tvkStartSee();
         if (!__atomic_load_n(&published, __ATOMIC_ACQUIRE) || !tvkProbe(name, __atomic_load_n(&desktop, __ATOMIC_ACQUIRE)))
             return kIOReturnUnsupported;
-        return IOGraphicsAccelerator2::newUserClient(task, security, type, out);
+        if (tvkEqual(name, "WindowServer")) tvkScanServer(proc_selfpid());
+        const IOReturn r = IOGraphicsAccelerator2::newUserClient(task, security, type, out);
+        STARTLOG(16, "user client type %u for %s -> 0x%x, given %d", unsigned(type), name, r, *out != nullptr);
+        return r;
     }
 
     // Root switches WindowServer on or off without a restart, and every boot
@@ -207,9 +265,13 @@ public:
         auto beam = wanted ? OSDynamicCast(OSBoolean, wanted->getObject("TVKBeam")) : nullptr;
         auto trial = wanted ? OSDynamicCast(OSNumber, wanted->getObject("TVKPanelTrial")) : nullptr;
         auto photo = wanted ? OSDynamicCast(OSNumber, wanted->getObject("TVKPhoto")) : nullptr;
-        if (!value && !pipe && !forward && !trace && !photo && !beam && !trial) return kIOReturnUnsupported;
+        auto poke = wanted ? OSDynamicCast(OSNumber, wanted->getObject("TVKPoke")) : nullptr;
+        auto show = wanted ? OSDynamicCast(OSBoolean, wanted->getObject("TVKShow")) : nullptr;
+        if (!show && !value && !pipe && !forward && !trace && !photo && !beam && !trial && !poke) return kIOReturnUnsupported;
         if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
             return kIOReturnNotPrivileged;
+        if (show) return show->isTrue() ? kIOReturnUnsupported : tvkPresentStop();
+        if (value && !value->isTrue() && tvkPresentOff() != kIOReturnSuccess) return kIOReturnIOError;
         if (beam) {
             auto pci = OSDynamicCast(IOPCIDevice, card);
             if (!registers && pci) registers = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache | kIOMapReadOnly);
@@ -219,6 +281,7 @@ public:
             IOLog("TVKAccel beam=%d\n", beam->isTrue());
             return kIOReturnSuccess;
         }
+        if (poke) return pokeMachine(poke->unsigned32BitValue());
         if (trial) return tvkPanelTrial(trial->unsigned64BitValue());
         if (photo) return tvkPhoto(photo->unsigned64BitValue());
         if (forward) {
@@ -232,6 +295,7 @@ public:
         __atomic_store_n(&desktop, value->isTrue() ? 1 : 0, __ATOMIC_RELEASE);
         setProperty("TVKDesktop", value->isTrue());
         IOLog("TVKAccel desktop=%d\n", value->isTrue());
+        if (tvkPipeLevel == 2 && __atomic_load_n(&tvkConnected, __ATOMIC_ACQUIRE)) tvkPointerConnect(value->isTrue());
         return kIOReturnSuccess;
     }
 
@@ -285,7 +349,9 @@ public:
     void teardownDevice(IOPCIDevice *) override { TRACE(); }
     bool configIsHeadless() override {
         TRACE();
-        return tvkPipeLevel ? IOGraphicsAccelerator2::configIsHeadless() : true;
+        const bool headless = tvkPipeLevel ? IOGraphicsAccelerator2::configIsHeadless() : true;
+        STARTLOG(4, "configIsHeadless -> %d", headless);
+        return headless;
     }
     OSObject *newDisplayMachine() override {
         TRACE();
@@ -300,17 +366,19 @@ public:
         TRACE();
         if (!tvkLive()) return nullptr;
         TVKSTEP("calling the family's createDisplayPipe");
-        return IOGraphicsAccelerator2::createDisplayPipe(fb, at);
+        OSObject *made = IOGraphicsAccelerator2::createDisplayPipe(fb, at);
+        STARTLOG(4, "create display pipe %u, given %d", at, made != nullptr);
+        return made;
     }
     OSObject *newDisplayPipe() override {
         TRACE();
         return tvkLive() ? OSTypeAlloc(TVKDisplayPipe) : nullptr;
     }
-    OSObject *newGLContext() override { TRACE(); return nullptr; }
-    OSObject *newCLContext() override { TRACE(); return nullptr; }
-    OSObject *new2DContext() override { TRACE(); return tvkMake2DContext(); }
-    OSObject *newVideoContext() override { TRACE(); return nullptr; }
-    OSObject *newSurface() override { TRACE(); return tvkMakeSurface(); }
+    OSObject *newGLContext() override { TRACE(); STARTLOG(4, "new GL context, none given"); return nullptr; }
+    OSObject *newCLContext() override { TRACE(); STARTLOG(4, "new CL context, none given"); return nullptr; }
+    OSObject *new2DContext() override { TRACE(); STARTLOG(4, "new 2D context"); return tvkMake2DContext(); }
+    OSObject *newVideoContext() override { TRACE(); STARTLOG(4, "new Video context, none given"); return nullptr; }
+    OSObject *newSurface() override { TRACE(); STARTLOG(8, "new surface"); return tvkMakeSurface(); }
     OSObject *newSysMemory() override {
         TRACE();
         if (!tvkLive()) return nullptr;

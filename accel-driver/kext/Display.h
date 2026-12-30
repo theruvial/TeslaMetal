@@ -6,6 +6,7 @@
 // The class shape follows NullMoth Systems' NVDisplayPipe (nvaccel_stubs.h and
 // nvrm-accel.cpp at 9b26f256, 2026-12-18). SPDX-License-Identifier: GPL-3.0-only
 #pragma once
+#include <sys/proc.h>
 #include "Strokes.h"
 #include "re/IOGraphicsAccelerator2.h"
 #include "iofam/IOAccelLegacyDisplayPipe.h"
@@ -14,6 +15,10 @@
 // 0 off, 1 the pipe exists and every transaction is left to Apple's base class,
 // 2 finished frames are copied to the screen. Written once at module load.
 extern int tvkPipeLevel;
+extern int tvkPresentMode;
+void tvkPresentConnect(IOService *card);
+IOReturn tvkPresentOff();
+IOReturn tvkPresentStop();
 extern bool tvkCompareRows;
 IOReturn tvkPanelTrial(uint64_t which);
 bool tvkPanelAnswer(unsigned which, unsigned index, bool base);
@@ -37,8 +42,26 @@ void tvkStep(const char *what);
 struct TVKBurst { uint64_t since; unsigned said; };
 bool tvkBurst(TVKBurst *b, unsigned most);
 
+// The start log (Start.cpp). A line from any place in the 20 s after a new WindowServer first calls us, at most
+// `most` from each place. It takes no lock and never sleeps.
+void tvkStartReady();
+void tvkStartSee(); // is this a new WindowServer?
+bool tvkStartLine(unsigned long long *site, unsigned most, unsigned *start, unsigned *number, unsigned *ms);
+#define STARTLOG(most, fmt, ...) do { static unsigned long long site; unsigned s_, n_, ms_; \
+    if (tvkStartLine(&site, most, &s_, &n_, &ms_)) \
+        IOLog("TVKAccel start %u #%u +%u ms pid %d: " fmt "\n", s_, n_, ms_, proc_selfpid(), ##__VA_ARGS__); } while (0)
+
 class IOFramebuffer;
 class IOMemoryMap;
+
+// tvkscan=1, off by default: the pipe gives the family a resource for the picture on the screen.
+extern int tvkScan;
+// A WindowServer opened the accelerator. Two restarts within a minute end tvkscan for this boot.
+void tvkScanServer(int pid);
+// Objects.h: a video memory over the screen's picture, which nothing allocates, clears or gives back.
+IOAccelMemory *tvkScanoutMemory(IOGraphicsAccelerator2 *accel, IOAccelResource2 *resource,
+                                unsigned long long address, unsigned long long bytes, unsigned row);
+bool tvkIsScanout(OSObject *object);
 
 class TVKDisplayPipe : public IOAccelLegacyDisplayPipe {
     OSDeclareDefaultStructors(TVKDisplayPipe)
@@ -62,11 +85,43 @@ public:
     void setupFullScreen(IOAccelResource2 *, IOAccelResource2 *) APPLE_KEXT_OVERRIDE;
     void setupScanout(IOAccelResource2 *, IOAccelResource2 *) APPLE_KEXT_OVERRIDE;
     bool isCurrentModeAcceleratorBacked() APPLE_KEXT_OVERRIDE;
+    // The rest of the two pipe classes, only for the start log: each is passed on to Apple's class unchanged.
+    void destroyFramebufferResource(unsigned int, IOAccelResource2 *) APPLE_KEXT_OVERRIDE;
+    void displayModeWillChange() APPLE_KEXT_OVERRIDE;
+    void displayModeDidChange() APPLE_KEXT_OVERRIDE;
+    void disableVBLInterrupt() APPLE_KEXT_OVERRIDE;
+    void disableTransactionInterrupt() APPLE_KEXT_OVERRIDE;
+    void getDisplayModePipeScalerSetup(IOAccelDisplayPipeScaler *) APPLE_KEXT_OVERRIDE;
+    OSObject *createWorkLoop() APPLE_KEXT_OVERRIDE;
+    void copyCapabilities() APPLE_KEXT_OVERRIDE;
+    void framebufferTerminated() APPLE_KEXT_OVERRIDE;
+    void wsaaEnterDefer(int) APPLE_KEXT_OVERRIDE;
+    void wsaaWillExitDefer(int) APPLE_KEXT_OVERRIDE;
+    void wsaaDidExitDefer(int) APPLE_KEXT_OVERRIDE;
+    void wsaaWillEnterDefer(int) APPLE_KEXT_OVERRIDE;
+    void wsaaDidEnterDefer(int) APPLE_KEXT_OVERRIDE;
+    void willPowerOff() APPLE_KEXT_OVERRIDE;
+    void didPowerOn() APPLE_KEXT_OVERRIDE;
+    void getStampIndex() const APPLE_KEXT_OVERRIDE;
+    void framebuffer_will_power_off() APPLE_KEXT_OVERRIDE;
+    void framebuffer_did_power_on() APPLE_KEXT_OVERRIDE;
+    void framebuffer_terminated() APPLE_KEXT_OVERRIDE;
+    bool initScanoutResource(unsigned int, IOAccelResource2 *) APPLE_KEXT_OVERRIDE;
+    void destroyScanoutResource(unsigned int, IOAccelResource2 *) APPLE_KEXT_OVERRIDE;
+    void setStereo(IOAccelStereoMode) APPLE_KEXT_OVERRIDE;
+    void needsSecondaryFramebufferResources() APPLE_KEXT_OVERRIDE;
+    bool isHardwareMirrorOfPipe(IOAccelLegacyDisplayPipe *) APPLE_KEXT_OVERRIDE;
+    void resetFullScreen(IOAccelEvent *, IOAccelResource2 *, IOAccelResource2 *) APPLE_KEXT_OVERRIDE;
+    void resetScanout(IOAccelEvent *, IOAccelResource2 *, IOAccelResource2 *) APPLE_KEXT_OVERRIDE;
 private:
     // Belongs to the boot display. We never release or reconfigure it.
     IOFramebuffer *screen;
     unsigned index;
+    IOGraphicsAccelerator2 *owner;
     IOReturn copyFrame(IOAccelDisplayPipeTransaction2 *txn);
+public:
+    void report(const char *when);
+private:
 };
 
 // Hands every framebuffer on our own graphics card to the display machine. Used
@@ -110,3 +165,6 @@ IOReturn tvkPhoto(uint64_t address);
 // Surface.cpp: nullptr until the screen is connected.
 OSObject *tvkMakeSurface();
 OSObject *tvkMake2DContext();
+extern int tvkGive;
+extern TVKDisplayPipe *tvkFirstPipe;
+void tvkPointerConnect(bool on); // the screen driver hands the pointer over, or not any more

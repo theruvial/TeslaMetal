@@ -3,6 +3,7 @@
 #ifdef TVK_OFFLINE
 #include "standins.h"
 #else
+#include <libkern/c++/OSSymbol.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOLib.h>
@@ -25,7 +26,7 @@
 extern "C" {
 extern kern_return_t _start(kmod_info_t *, void *);
 extern kern_return_t _stop(kmod_info_t *, void *);
-KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.13", _start, _stop);
+KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.21", _start, _stop);
 __private_extern__ kmod_start_func_t *_realmain = nullptr;
 __private_extern__ kmod_stop_func_t *_antimain = nullptr;
 __private_extern__ int _kext_apple_cc = __APPLE_CC__;
@@ -142,6 +143,40 @@ static int unwire(gpu_system *entry) {
     IOFree(w, sizeof(Wired) + w->size / TVK_PAGE_SIZE * sizeof(uint64_t));
     return 0;
 }
+// The CPU copy behind a relocation (round 9, piece 2): one page between the
+// arena aperture and a wired buffer, scalar 64-bit like transfer(). Tiling
+// lives in the page-table kind, not in the bytes, so a verbatim copy
+// preserves a tiled picture exactly.
+static int moveCopy(void *ctx, uint32_t stolen, gpu_system *entry, uint32_t off, int toSystem) {
+    auto m = static_cast<Apertures *>(ctx);
+    auto w = static_cast<Wired *>(entry);
+    // wire() only ever creates IOBufferMemoryDescriptors; Wired just
+    // stores the base class.
+    auto *buffer = static_cast<IOBufferMemoryDescriptor *>(w->buffer);
+    if (!m->arena || !buffer || !buffer->getBytesNoCopy() ||
+        stolen < GPU_USER || stolen >= m->arenaEnd || TVK_PAGE_SIZE > m->arenaEnd - stolen ||
+        off > entry->size || TVK_PAGE_SIZE > entry->size - off)
+        return -1;
+    auto raw = reinterpret_cast<volatile uint64_t *>(words(m->arena) + (stolen - GPU_BASE) / 4);
+    auto sys = static_cast<uint64_t *>(buffer->getBytesNoCopy()) + off / 8;
+    if (toSystem)
+        for (uint32_t i = 0; i < TVK_PAGE_SIZE / 8; i++) sys[i] = raw[i];
+    else
+        for (uint32_t i = 0; i < TVK_PAGE_SIZE / 8; i++) raw[i] = sys[i];
+    __sync_synchronize();
+    return 0;
+}
+#include "TVKPresent.h"
+// Retained only after a real pipe transaction. Under the device lock.
+struct Picture {
+    IOMemoryDescriptor *identity;
+    IOMemoryMap *host;
+    uint32_t surface, stride, resets;
+    uint64_t write, before;
+    tvk_show_req request;
+    enum State { Empty, Pending, Published, Poisoned } state;
+};
+
 class TVKGPUClient;
 // A retained service owns the quarantine for the rest of this boot.
 // Never start another allocator over pages that might still have aliases.
@@ -180,6 +215,15 @@ class TVKGPU : public IOService, public Apertures {
     Shadow *shadows = nullptr;
     bool opened = false, online = false, observed = false, armed = false, pinned = false;
     bool allowConsole = false, allowDirect = false, allowDesktop = false, exposed = false;
+    Picture pictures[16] = {};
+    uint64_t latest = 0;
+    unsigned replace = 0;
+    bool enabled = false;
+    int publish(uint32_t, const tvk_show_req &);
+    IOReturn present(TVKPresent &);
+    int settle(Picture &, bool discard = false);
+    int settleAll(uint32_t handle = 0);
+    void releasePictures();
     bool desktopImport = false; // tvkimport=2: WindowServer may import too
     // Set only while a privileged import request of this very task is handled.
     task_t importTask = nullptr;
@@ -207,6 +251,7 @@ class TVKGPU : public IOService, public Apertures {
     IOReturn addMap(uint32_t, uint32_t, task_t, uint64_t *, bool);
     IOReturn dropMap(uint32_t, uint32_t, bool);
   public:
+    IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *) override;
     IOService *probe(IOService *, SInt32 *) override;
     bool start(IOService *) override;
     void stop(IOService *) override;
@@ -245,6 +290,8 @@ class TVKGPUClient : public IOUserClient {
     void free() override;
 };
 OSDefineMetaClassAndStructors(TVKGPUClient, IOUserClient)
+
+#include "Present.inc"
 
 // Reject even an apparently identity-mapped command if the service plane
 // contains a DMA mapper. A changing registry is inconclusive. This conservative
@@ -721,6 +768,7 @@ void TVKGPU::closeID(uint32_t client) {
     }
     if (g->s.active == client) {
         finish(true);
+        releasePictures();
         while (shadows) dropMap(shadows->client, shadows->type, false);
     }
     gpu_close(g, client);
@@ -759,6 +807,7 @@ void TVKGPU::park() {
     if (parked || !g->s.up || g->s.lost) return;
     finish(true); // retire and merge under the same lock as the timer
     if (g->s.lost) return;
+    if (g->show_slots) settleAll();
     resumeRef = g->s.bound ? g->ref : 0;
     if ((resumeRef && !gpu_channel_stop(g, resumeRef)) || gpu_down(g)) {
         g->s.lost = 1;
@@ -846,6 +895,7 @@ void TVKGPU::halt() {
     IOLockLock(lock);
     if (online) {
         online = false;
+        if (!g->s.active) releasePictures();
         if (parked) { parked = false; g->s.lost = 1; }
         if (g->s.active) closeID(g->s.active);
         gpu_shutdown(g);
@@ -930,6 +980,13 @@ bool TVKGPU::start(IOService *provider) {
         }
         if (ok) {
             g->core.spill_images = arg("tvkspill") == 1;
+            g->core.move_images = arg("tvkmove") == 1;
+            if (g->core.move_images)
+{
+                int most = arg("tvkmoveout"); // MiB of normal memory for moved pictures
+                g->core.move_limit = uint64_t(most > 0 && most <= 448 ? most : 384) << 20;
+                IOLog("TVKGPU: tvkmove=1, movable pictures are born in the move window and may move to system memory\n");
+            }
             g->log_refusal = logRefusal;
             g->log_arena = logArena;
             int mode = 1;
@@ -943,6 +1000,7 @@ bool TVKGPU::start(IOService *provider) {
             auto probe = sys > 0 && sys <= 256 ? wire(io.ctx, TVK_PAGE_SIZE) : nullptr;
             if (probe && !unwire(probe)) {
                 gpu_enable_system(g, sys, wire, unwire);
+                g->move_copy = moveCopy;
                 if (mb > 96 && sys > 128)
                     IOLog("TVKGPU: tvkmb=%d caps tvksys at 128 MiB for scatter VA\n", mb);
                 // Root only: with console programs allowed there is no import at all.
@@ -953,6 +1011,10 @@ bool TVKGPU::start(IOService *provider) {
                     IOLog("TVKGPU: import of caller memory enabled%s\n", desktopImport ? ", WindowServer included" : "");
                 }
             } else IOLog("TVKGPU: tvksys=%d refused, arena only\n", sys);
+        }
+        if (ok && level == 3 && allowDesktop && !allowConsole && arg("tvkflip") == 1 && !gpu_show_enable(g)) {
+            enabled = true;
+            IOLog("TVKGPU: the chip copies finished pictures for the screen, %u places\n", g->show_slots);
         }
         if (ok && arenaEnd != g->limit) {
             arenaEnd = g->limit;
@@ -1084,6 +1146,39 @@ int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
             q->op == TVK_OP_BUFFER_CLOSE || q->op == TVK_OP_CHANNEL_CREATE ||
             q->op == TVK_OP_CHANNEL_DESTROY || q->op == TVK_OP_IMPORT) dev->finish(true);
     }
+    if (q->op == TVK_OP_SHOW) {
+        if (m || n != sizeof(tvk_show_req) || n != q->size || q->reserved) return TVK_E_INVALID;
+        if (q->magic != TVK_MAGIC || q->version != TVK_ABI_VERSION) return TVK_E_VERSION;
+        if (!dev->allowDesktop || direct || kauth_cred_getuid(kauth_cred_get()) != 88 ||
+            !id || id != g->s.active) return TVK_E_PERM;
+        return dev->publish(id, *reinterpret_cast<const tvk_show_req *>(q));
+    }
+    if (id == g->s.active && g->show_slots && n == sizeof(tvk_handle_req) &&
+        (q->op == TVK_OP_CHANNEL_DESTROY || q->op == TVK_OP_BUFFER_CLOSE)) {
+        auto handle = reinterpret_cast<const tvk_handle_req *>(q)->handle;
+        if (q->op == TVK_OP_BUFFER_CLOSE) {
+            if (handle && dev->settleAll(handle)) return TVK_E_BUSY;
+        } else dev->settleAll();
+    }
+    // A write outside DROP cannot continue to advertise a prior publication.
+    // Validate bounds before inspecting hostile counts. Even a rejected
+    // submission may conservatively retire a frame into its own backing.
+    if (g->show_slots && id == g->s.active && q->op == TVK_OP_SUBMIT &&
+        n == sizeof(tvk_submit_req)) {
+        auto submit = reinterpret_cast<const tvk_submit_req *>(q);
+        if (submit->buffer_count > TVK_MAX_SUBMIT_BUFFERS) return TVK_E_INVALID;
+        for (auto &p : dev->pictures) {
+            if (p.state != Picture::Published) continue;
+            for (unsigned i = 0; i < submit->buffer_count; ++i) {
+                auto &b = submit->buffers[i];
+                if ((b.access & TVK_ACCESS_WRITE) &&
+                    (b.handle == p.request.handle || b.handle == p.request.host_handle)) {
+                    if (dev->settle(p)) return TVK_E_BUSY;
+                    break;
+                }
+            }
+        }
+    }
     if (q->op == TVK_OP_STATUS && (m == sizeof(gpu_status_ext) || m == sizeof(gpu_status_clocks))) {
         auto &snapshot = dev->metrics;
         int rc = gpu_request(g, id, q, n, &snapshot.base, sizeof(snapshot.base));
@@ -1134,6 +1229,14 @@ int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
         (void)used; (void)images; // stand-in IOLog discards arguments
         IOLog("TVKGPU: create rc=%d arena_used_KiB=%u largest_free_KiB=%u tiled=%u\n",
               rc, used*4, largest*4, images);
+        if (g->core.move_images) {
+            struct tvk_move_report r;
+            tvk_move_report(&g->core, &r);
+            (void)r;
+            IOLog("TVKGPU: moves out %llu back %llu refused %llu. arena %u (fixed %u pinned %u unused %u new %u failed %u busy %u free %u) spilled %u moved %u, %llu KiB\n",
+                  g->core.moves_out, g->core.moves_back, g->core.moves_refused, r.arena, r.fixed, r.pinned, r.unused, r.floor,
+                  r.failed, r.busy, r.free, r.spilled, r.moved, r.moved_bytes >> 10);
+        }
     }
     dev->importTask = nullptr;
     g->prefer_direct = 0;

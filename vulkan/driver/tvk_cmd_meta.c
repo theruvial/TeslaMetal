@@ -8,6 +8,7 @@
 #include <math.h>
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "util/format/u_format.h"
@@ -147,6 +148,61 @@ tvk_resolve(struct tvk_cmd_buffer *cmd, struct tvk_image *src, uint32_t slevel, 
    p[1] = srcx >> 32;
    p[2] = srcy;
    p[3] = srcy >> 32;
+}
+
+/* Raw copy between one image level and linear memory with the 2D engine. M2MF moves about 290 MB/s on the 320M, so
+ * each whole desktop picture cost 14 ms, four times per frame (2026-12-30). TVK_COPY2D=0 goes back to M2MF.
+ * False: the engine's rules do not allow this one, use M2MF. */
+bool
+tvk_copy_2d(struct tvk_cmd_buffer *cmd, struct tvk_image *img, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
+            uint32_t w, uint32_t h, uint64_t linear, uint32_t pitch, bool to_linear)
+{
+   static int allowed = -1;
+   if (allowed < 0) {
+      const char *v = getenv("TVK_COPY2D");
+      allowed = !(v && v[0] == '0');
+   }
+   const struct tvk_format *f = img->fmt;
+   if (!allowed || (f->flags & (TVK_FMT_ZS | TVK_FMT_EMUL)) || vk_format_is_compressed(img->vk.format) ||
+       img->ms_x || img->ms_y || img->vk.image_type != VK_IMAGE_TYPE_2D || (linear & 255) || (pitch & 63) ||
+       pitch < w * f->bpp || w > 8192 || h > 8192 || (uint64_t)w * h * f->bpp < 65536)
+      return false;
+   uint32_t raw;   /* no conversion: the same plain format on both sides */
+   switch (f->bpp) {
+   case 1: raw = G80_SURFACE_FORMAT_R8_UNORM; break;
+   case 4: raw = G80_SURFACE_FORMAT_BGRA8_UNORM; break;
+   default: return false;
+   }
+   tvk_cmd_serialize(cmd);
+   tvk_cmd_1(cmd, S2D, NV50_2D_BLIT_CONTROL, NV50_2D_BLIT_CONTROL_FILTER_POINT_SAMPLE);
+   eng2d_surface(cmd, !to_linear, img, level, layer, raw);
+   const uint32_t mthd = to_linear ? NV50_2D_DST_FORMAT : NV50_2D_SRC_FORMAT;
+   uint32_t *p = tvk_cmd_mthd(cmd, S2D, mthd, 2);
+   p[0] = raw;
+   p[1] = 1;
+   p = tvk_cmd_mthd(cmd, S2D, mthd + 0x14, 5);
+   p[0] = pitch;
+   p[1] = w;
+   p[2] = h;
+   p[3] = linear >> 32;
+   p[4] = linear;
+   p = tvk_cmd_mthd(cmd, S2D, NV50_2D_BLIT_DST_X, 4);
+   p[0] = to_linear ? 0 : x;
+   p[1] = to_linear ? 0 : y;
+   p[2] = w;
+   p[3] = h;
+   p = tvk_cmd_mthd(cmd, S2D, NV50_2D_BLIT_DU_DX_FRACT, 4);
+   p[0] = 0;
+   p[1] = 1;
+   p[2] = 0;
+   p[3] = 1;
+   p = tvk_cmd_mthd(cmd, S2D, NV50_2D_BLIT_SRC_X_FRACT, 4);   /* the last one starts it */
+   p[0] = 0;
+   p[1] = to_linear ? x : 0;
+   p[2] = 0;
+   p[3] = to_linear ? y : 0;
+   tvk_cmd_serialize(cmd);
+   return true;
 }
 
 VKAPI_ATTR void VKAPI_CALL

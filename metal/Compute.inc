@@ -132,8 +132,11 @@ static id computeState(id function,MTLComputePipelineDescriptor *d,MTLPipelineOp
     if(d.supportIndirectCommandBuffers)return refuse(error,@"compute indirect command buffers unavailable");
     TVComputeState *p=[TVComputeState new];p->kernel=f.name;p.label=d.label;
     char why[1024]={0};
-    p->pipe=tvk_m2v_compute_constants(f->library->lib,f->index,f->constants.bytes,
-        f->constants.length/sizeof(TVKConstant),p->info,why);
+    NSMutableData *rows=[NSMutableData data];
+    TVKLinks links;
+    if(!linkRows(d.linkedFunctions,rows,[NSMutableArray array],&links,error))return nil;
+    p->pipe=tvk_m2v_compute_linked(f->library->lib,f->index,f->constants.bytes,
+        f->constants.length/sizeof(TVKConstant),&links,p->info,why);
     if(!p->pipe)return refuse(error,[NSString stringWithFormat:@"kernel %@: %s",f.name,why]);
     if(!p->info[0]||p->info[2]>16352||!layoutFor(p)||!shader(p->out->compute,&p->vs))
         return refuse(error,@"unsupported compute layout, module or shared memory size");

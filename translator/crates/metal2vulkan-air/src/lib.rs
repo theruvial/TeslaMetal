@@ -61,6 +61,8 @@ pub mod ir;
 pub mod metal;
 #[cfg_attr(not(test), deny(clippy::unwrap_used, clippy::indexing_slicing))]
 pub mod tensor_ops;
+#[cfg_attr(not(test), deny(clippy::unwrap_used, clippy::indexing_slicing))]
+pub mod stitch;
 
 pub use bitcode::{decode, Decoded};
 pub use canon::{ConstValue, DynamicLinks, DynamicModule, Entry, LinkedModule};

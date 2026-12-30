@@ -33,6 +33,17 @@ extern "C" {
 #define GPU_VA_END 0x20000000u
 #define GPU_HIGH_SCATTER 0x18000000u
 #define GPU_SLOTS ((GPU_VA_END - GPU_HIGH_SCATTER) / GPU_CHUNK)
+/* The move window (round 9, piece 2): a second page directory entry covers
+ * [GPU_MOVE_BASE, GPU_MOVE_END), where movable pictures get their address.
+ * The address is divorced from the backing: entries point at whatever
+ * stolen pages are free, or at wired system pages while moved out. */
+#define GPU_MOVE_BASE GPU_VA_END
+#define GPU_MOVE_END 0x40000000u
+#define GPU_MOVE_SLOTS ((GPU_MOVE_END - GPU_MOVE_BASE) / GPU_CHUNK)
+struct gpu_move {
+ uint32_t pages; /* pages in the allocation, only on its first slot */
+ struct gpu_system *sys; /* wired backing while moved out, first slot only */
+};
 struct gpu_chunk {
  uint16_t first; /* physical page index, zero means free (full PT occupies index 0) */
  uint16_t count; /* mapped pages in the entire buffer, only on its first slot */
@@ -65,6 +76,8 @@ struct gpu {
  uint64_t occupied[(GPU_MAX_END-GPU_USER)/TVK_PAGE_SIZE/64];
  /* Direct grants survive allocator resets as permanently excluded pages. */
  uint64_t exposed[(GPU_DIRECT_END-GPU_END)/TVK_PAGE_SIZE/64];
+ /* Pinned across successive clients and VM rebuilds. Zero disables presentation. */
+ uint32_t show_slots;
  uint32_t prefer_direct;
  uint32_t scatter_mode; /* 0 disabled, 1 fallback, 2 forced shuffle */
  struct gpu_chunk chunks[GPU_SLOTS];
@@ -76,6 +89,13 @@ struct gpu {
  int (*unwire)(struct gpu_system *); /* both kinds; nonzero when the pages had to be kept */
  uint32_t system_lost; /* pages were kept: no more system memory until a restart */
  struct gpu_system *(*wire_user)(void *,uint64_t,uint32_t); /* null unless tvkimport=1 */
+ /* CPU copy for a relocation: one page between a stolen offset and a wired
+  * system allocation, through the glue's own mappings of both.
+  * to_system != 0 copies stolen -> system. Null until the glue offers it. */
+ int (*move_copy)(void *,uint32_t,struct gpu_system *,uint32_t,int);
+ uint32_t move_pt; /* stolen address of the move window's page table, 0 if none */
+ uint32_t moving; /* a relocation is in flight; relocations never nest */
+ struct gpu_move move[GPU_MOVE_SLOTS];
  void (*log_refusal)(void *,const char *,uint64_t); /* refusal rule and page, may be null */
  uint32_t refusals_logged; /* refusal lines emitted; hw/memory.c caps the total */
  void (*prepare_submit)(void *,const struct tvk_resolved_buffer *,uint32_t);
@@ -91,6 +111,15 @@ static inline uint32_t gpu_scatter_base(const struct gpu *g) {
 static inline int gpu_is_scatter(const struct gpu *g, uint64_t addr) {
  return addr >= gpu_scatter_base(g) && addr < (g->limit > GPU_96_END ? GPU_VA_END : GPU_SYS);
 }
+/* The end of the addresses the channel may use. The move window lies above the first 512 MiB: with the old end every
+ * picture born there would have faulted, and no PC test has a chip to say so (2026-12-30). */
+static inline uint32_t gpu_vm_end(const struct gpu *g) {
+ return g->move_pt ? GPU_MOVE_END : g->limit > GPU_96_END ? GPU_VA_END :
+        g->core.system_limit ? GPU_SYS + (uint32_t)g->core.system_limit : g->limit;
+}
+/* The screen path reads finished pictures in the arena by address (kext/Present.inc), so a picture that could be shown
+ * keeps an identity address: 1280x800, 4 bytes a pixel, in tiles of 32 or 64 rows. */
+static inline int gpu_showable(uint64_t size) { return size >= 5120u * 800u && size <= 5120u * 832u; }
 static inline void gpu_expose(struct gpu *g, uint32_t index) {
  g->exposed[index / 64] |= 1ull << (index % 64);
 }
@@ -122,9 +151,16 @@ int gpu_vm(struct gpu*);
 int gpu_tlb(struct gpu*);
 int gpu_alloc(void*,uint32_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint64_t*,uint64_t*);
 void gpu_release(void*,uint64_t);
+int gpu_relocate(void*,uint32_t,uint64_t,int,uint64_t*,uint64_t*);
 int gpu_channel_create(void*,uint32_t,uint64_t,const struct tvk_engine_object*,uint32_t,uint64_t*);
 int gpu_channel_stop(void*,uint64_t); /* 1 stopped, 0 retain */
 int gpu_submit(void*,uint64_t,uint64_t,const struct tvk_resolved_buffer*,uint32_t,const struct tvk_resolved_push*,uint32_t);
+/* Called only by the kernel display adapter with the device lock held. */
+#define GPU_SHOW_BYTES 0x640000u
+#define GPU_SHOW_BASE  0x01000000u /* unused by macOS and the firmware, checked on the test Mac 2026-12-30 */
+#define GPU_SHOW_SLOTS 4u
+int gpu_show_enable(struct gpu *);
+int gpu_show(struct gpu *, uint64_t src_va, uint32_t src_tile, uint32_t slot);
 int gpu_poll(struct gpu*);
 int gpu_drain(struct gpu*);
 int gpu_fault(struct gpu*,uint32_t reason); /* sets lost, returns -1 */

@@ -309,6 +309,8 @@ uint32_t tvk_memory_type_bits(struct tvk_physical_device *pdev, uint8_t kind);
 uint8_t tvk_ms_kind(const struct tvk_format *f);
 struct tvk_cmd_buffer;
 struct tvk_image;
+bool tvk_copy_2d(struct tvk_cmd_buffer *cmd, struct tvk_image *img, uint32_t level, uint32_t layer, uint32_t x,
+                 uint32_t y, uint32_t w, uint32_t h, uint64_t linear, uint32_t pitch, bool to_linear);
 void tvk_resolve(struct tvk_cmd_buffer *cmd, struct tvk_image *src, uint32_t slevel, uint32_t slayer,
                  VkOffset2D so, struct tvk_image *dst, uint32_t dlevel, uint32_t dlayer, VkOffset2D dof,
                  VkExtent2D ext);

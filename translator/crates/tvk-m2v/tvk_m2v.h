@@ -9,7 +9,7 @@ typedef struct TVKLib TVKLib;
 typedef struct TVKPipe TVKPipe;
 typedef struct {
     const char *name, *reflection; /* UTF-8, JSON */
-    uint32_t stage; /* 1 vertex, 2 fragment, 3 kernel, 0 other */
+    uint32_t stage; /* 1 vertex, 2 fragment, 3 kernel, 5 visible, 0 other */
 } TVKFn;
 typedef struct {
     uint32_t format, offset, buffer; /* MTLVertexFormat, zero for unused */
@@ -44,7 +44,9 @@ enum { TVK_ADDRESS=1, TVK_TEXTURE, TVK_SAMPLER, TVK_OFFSET, TVK_LEVELS, TVK_LEVE
        TVK_ZEROS, /* address of 64 zero bytes, multiple of 16 */
        TVK_TABLE, /* address of this stage's table: minimum bytes, multiple of 16 */
        TVK_CONSTANTS, /* address of the stage's constant data, multiple of 16 */
-       TVK_STORAGE_IMAGE=15, TVK_BUILTIN_SAMPLER=14 /* heap index of tvk_m2v_samplers()[index], never 0 */ };
+       TVK_STORAGE_IMAGE=15, TVK_BUILTIN_SAMPLER=14, /* heap index of tvk_m2v_samplers()[index], never 0 */
+       TVK_FETCHED_COLOR=16 /* heap element of the snapshot of color attachment index,
+                               copied out of the attachment before the draw */ };
 /* Set in TVKPush.offset when the value goes into the stage's table instead of the push block. */
 #define TVK_IN_TABLE 0x80000000u
 typedef struct {
@@ -107,6 +109,49 @@ TVKPipe *tvk_m2v_render_targets(const TVKLib *v, size_t vi, const TVKConstant *v
 TVKPipe *tvk_m2v_normalized(const TVKPipe *original, const TVKLib *v, size_t vi, const TVKConstant *vc, size_t nvc,
                                 const TVKLib *f, size_t fi, const TVKConstant *fc, size_t nfc,
                                 const TVKRender *, const uint32_t formats[8], char *error);
+/* One visible function of MTLLinkedFunctions, merged into the stage that names it and inlined.
+ * name is MTLFunctionDescriptor.specializedName, else NULL for the function's own. */
+typedef struct {
+    const TVKLib *lib;
+    size_t index;
+    const TVKConstant *constants;
+    size_t count;
+    const char *name;
+    uint32_t specialized, private_function;
+} TVKLinked;
+typedef struct {
+    const TVKLinked *list;
+    size_t count;
+} TVKLinks;
+TVKPipe *tvk_m2v_compute_linked(const TVKLib *, size_t, const TVKConstant *, size_t, const TVKLinks *,
+                                uint32_t limits[3], char *error);
+/* tvk_m2v_render_targets with linked functions per stage. NULL links mean none. */
+TVKPipe *tvk_m2v_render_linked(const TVKLib *v, size_t vi, const TVKConstant *vc, size_t nvc, const TVKLinks *vl,
+                               const TVKLib *f, size_t fi, const TVKConstant *fc, size_t nfc, const TVKLinks *fl,
+                               const TVKRender *, const uint32_t formats[8], char *error);
+/* Function stitching. A node argument is (0, argument of the stitched function) or
+ * (1, node index). output is a node index, or -1. */
+typedef struct {
+    const TVKLib *lib;
+    size_t index;
+} TVKStitchFn;
+typedef struct {
+    uint32_t kind, index;
+} TVKStitchArg;
+typedef struct {
+    const char *function;
+    const TVKStitchArg *args;
+    size_t nargs;
+    const uint32_t *after;
+    size_t nafter;
+} TVKStitchNode;
+typedef struct {
+    const char *name;
+    const TVKStitchNode *nodes;
+    size_t count;
+    int64_t output;
+} TVKStitchGraph;
+TVKLib *tvk_m2v_stitch(const TVKStitchFn *, size_t, const TVKStitchGraph *, size_t, char *error);
 void tvk_m2v_free(TVKPipe *);
 #ifdef __cplusplus
 }

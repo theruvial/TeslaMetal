@@ -55,11 +55,13 @@ public:
         if (!tvkLive() || swept) return pci != nullptr;
         TVKSTEP("display machine: calling the family's start (framebuffer sweep)");
         swept = IOAccelLegacyDisplayMachine::start(pci);
+        STARTLOG(4, "machine start -> %d", swept);
         IOLog("TVKAccel display machine: sweep -> %d, framebuffers %u\n", swept, getFramebufferCount());
         return swept;
     }
     void stop() override {
         TRACE();
+        STARTLOG(4, "machine stop");
         if (swept) IOAccelLegacyDisplayMachine::stop();
         swept = false;
     }
@@ -67,22 +69,115 @@ public:
         TRACE();
         if (!tvkLive()) return;
         TVKSTEP("display machine: calling the family's found_framebuffer");
+        STARTLOG(4, "machine found framebuffer, given %d", fb != nullptr);
         IOAccelLegacyDisplayMachine::found_framebuffer(fb);
         IOLog("TVKAccel display machine: found a framebuffer, count %u\n", getFramebufferCount());
     }
     bool isCurrentFramebufferModeAcceleratorBacked(unsigned at) override {
         const bool base = IOAccelLegacyDisplayMachine::isCurrentFramebufferModeAcceleratorBacked(at);
-        return tvkPanelAnswer(2, at, base);
+        const bool answer = tvkPanelAnswer(2, at, base);
+        tvkStartSee();
+        STARTLOG(8, "machine mode backed, head %u: %d -> %d", at, base, answer);
+        return answer;
     }
-    bool displayModeWillChange() override { TRACE(); tvkInvalidateRows(); return tvkLive(); }
-    bool displayModeDidChange() override { TRACE(); tvkInvalidateRows(); return tvkLive(); }
+    bool displayModeWillChange() override {
+        TRACE();
+        tvkInvalidateRows();
+        tvkStartSee();
+        STARTLOG(4, "machine displayModeWillChange -> %d", tvkLive());
+        return tvkLive();
+    }
+    bool displayModeDidChange() override {
+        TRACE();
+        tvkInvalidateRows();
+        tvkStartSee();
+        STARTLOG(4, "machine displayModeDidChange -> %d", tvkLive());
+        return tvkLive();
+    }
     bool initFramebufferResource(unsigned a, unsigned b, IOFramebuffer *fb, IOAccelResource2 *res) override {
         TRACE();
-        return tvkLive() && IOAccelLegacyDisplayMachine::initFramebufferResource(a, b, fb, res);
+        const bool ok = tvkLive() && IOAccelLegacyDisplayMachine::initFramebufferResource(a, b, fb, res);
+        tvkStartSee();
+        STARTLOG(4, "machine framebuffer resource %u %u, framebuffer %d resource %d -> %d", a, b, fb != nullptr, res != nullptr, ok);
+        return ok;
     }
     bool initScanoutResource(unsigned a, unsigned b, IOFramebuffer *fb, IOAccelResource2 *res) override {
         TRACE();
-        return tvkLive() && IOAccelLegacyDisplayMachine::initScanoutResource(a, b, fb, res);
+        const bool ok = tvkLive() && IOAccelLegacyDisplayMachine::initScanoutResource(a, b, fb, res);
+        tvkStartSee();
+        STARTLOG(4, "machine scanout resource %u %u, framebuffer %d resource %d -> %d", a, b, fb != nullptr, res != nullptr, ok);
+        return ok;
+    }
+    // Only for the start log: each is passed on to Apple's class unchanged.
+    void destroyFramebufferResource(unsigned a, unsigned b, IOFramebuffer *fb, IOAccelResource2 *res) override {
+        STARTLOG(4, "machine destroy framebuffer resource %u %u", a, b);
+        IOAccelLegacyDisplayMachine::destroyFramebufferResource(a, b, fb, res);
+    }
+    void framebuffer_will_power_off(unsigned at) override {
+        STARTLOG(4, "machine framebuffer_will_power_off %u", at);
+        IOAccelLegacyDisplayMachine::framebuffer_will_power_off(at);
+    }
+    void framebuffer_did_power_on(unsigned at) override {
+        STARTLOG(4, "machine framebuffer_did_power_on %u", at);
+        IOAccelLegacyDisplayMachine::framebuffer_did_power_on(at);
+    }
+    void display_mode_will_change(unsigned at) override {
+        STARTLOG(4, "machine display_mode_will_change %u", at);
+        IOAccelLegacyDisplayMachine::display_mode_will_change(at);
+    }
+    void display_mode_did_change(unsigned at) override {
+        STARTLOG(4, "machine display_mode_did_change %u", at);
+        IOAccelLegacyDisplayMachine::display_mode_did_change(at);
+    }
+    void destroyScanoutResource(unsigned a, unsigned b, IOFramebuffer *fb, IOAccelResource2 *res) override {
+        STARTLOG(4, "machine destroy scanout resource %u %u", a, b);
+        IOAccelLegacyDisplayMachine::destroyScanoutResource(a, b, fb, res);
+    }
+    void setStereo(unsigned at, IOAccelStereoMode mode) override {
+        STARTLOG(4, "machine stereo, head %u", at);
+        IOAccelLegacyDisplayMachine::setStereo(at, mode);
+    }
+    void setupFullScreen(unsigned at, IOAccelResource2 *a, IOAccelResource2 *b) override {
+        STARTLOG(4, "machine set up full screen %u, given %d %d", at, a != nullptr, b != nullptr);
+        IOAccelLegacyDisplayMachine::setupFullScreen(at, a, b);
+    }
+    void resetFullScreen(IOAccelEvent *e, unsigned at, IOAccelResource2 *a, IOAccelResource2 *b) override {
+        STARTLOG(4, "machine reset full screen %u", at);
+        IOAccelLegacyDisplayMachine::resetFullScreen(e, at, a, b);
+    }
+    void submitFlipBuffer(IOAccelEvent *e, unsigned at, unsigned n, IOAccelResource2 *a, IOAccelResource2 *b) override {
+        STARTLOG(4, "machine flip %u %u, given %d %d", at, n, a != nullptr, b != nullptr);
+        IOAccelLegacyDisplayMachine::submitFlipBuffer(e, at, n, a, b);
+    }
+    void setupScanout(unsigned at, IOAccelResource2 *a, IOAccelResource2 *b) override {
+        STARTLOG(4, "machine set up scanout %u, given %d %d", at, a != nullptr, b != nullptr);
+        IOAccelLegacyDisplayMachine::setupScanout(at, a, b);
+    }
+    void resetScanout(IOAccelEvent *e, unsigned at, IOAccelResource2 *a, IOAccelResource2 *b) override {
+        STARTLOG(4, "machine reset scanout %u", at);
+        IOAccelLegacyDisplayMachine::resetScanout(e, at, a, b);
+    }
+    void submitScanoutFlipBuffer(IOAccelEvent *e, unsigned at, unsigned n, IOAccelResource2 *a, IOAccelResource2 *b) override {
+        STARTLOG(4, "machine scanout flip %u %u, given %d %d", at, n, a != nullptr, b != nullptr);
+        IOAccelLegacyDisplayMachine::submitScanoutFlipBuffer(e, at, n, a, b);
+    }
+    void enableFlipInterrupt(unsigned at) override {
+        STARTLOG(4, "machine enable flip interrupt %u", at);
+        IOAccelLegacyDisplayMachine::enableFlipInterrupt(at);
+    }
+    void disableFlipInterrupt(unsigned at) override {
+        STARTLOG(4, "machine disable flip interrupt %u", at);
+        IOAccelLegacyDisplayMachine::disableFlipInterrupt(at);
+    }
+    bool isFramebufferHardwareMirrorOfFramebuffer(unsigned a, unsigned b) override {
+        const bool r = IOAccelLegacyDisplayMachine::isFramebufferHardwareMirrorOfFramebuffer(a, b);
+        STARTLOG(4, "machine hardware mirror %u %u -> %d", a, b, r);
+        return r;
+    }
+    bool needsSecondaryFramebufferResources() override {
+        const bool r = IOAccelLegacyDisplayMachine::needsSecondaryFramebufferResources();
+        STARTLOG(4, "machine needs secondary framebuffer resources -> %d", r);
+        return r;
     }
 };
 OSDefineMetaClassAndStructors(TVKDisplay, IOAccelLegacyDisplayMachine)

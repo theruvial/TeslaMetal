@@ -65,7 +65,8 @@ static void reap(struct tvk_core *core, struct tvk_client *c) {
             continue;
         }
         core->ops->release(core->ctx, o->cookie);
-        if (o->flags & TVK_BUF_SYSTEM) c->system_used -= o->size;
+        if (o->moved) c->moved_used -= o->size;
+        else if (o->flags & TVK_BUF_SYSTEM) c->system_used -= o->size;
         else if (o->domain == TVK_DOMAIN_VRAM) c->vram_used -= o->size;
         else c->gart_used -= o->size;
         uint32_t generation = o->generation;
@@ -241,6 +242,186 @@ static int buffer_import(struct tvk_core *core, struct tvk_client *c, uint32_t c
                    TVK_BUF_SYSTEM | TVK_BUF_IMPORT, cookie, va, r);
 }
 
+// The move policy (round 9, piece 2). Ages are in submission-sequence units:
+// the core has no wall clock, and every comparison below is one the WAIT path
+// or reap() already makes. Only the requesting client's own pictures are ever
+// moved: the back end serves one client's address space at a time, and another
+// client's pictures are not ours to relocate.
+
+// Submissions summed over the client's channels: the policy's clock, used for
+// the residency floor and the thrash window.
+static uint64_t move_clock(const struct tvk_client *c) {
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < TVK_CLIENT_CHANNELS; i++) total += c->channels[i].submitted;
+    return total;
+}
+
+static uint64_t newest_use(const struct tvk_object *o) {
+    uint64_t newest = 0;
+    for (uint32_t i = 0; i < TVK_CLIENT_CHANNELS; i++) {
+        if (o->last_use[i] > newest) newest = o->last_use[i];
+        if (o->last_write[i] > newest) newest = o->last_write[i];
+    }
+    return newest;
+}
+
+// The dual of reap()'s busy test: every channel has completed past the
+// object's last use, so nothing in flight can still touch its pages.
+static int move_idle(const struct tvk_client *c, const struct tvk_object *o) {
+    for (uint32_t i = 0; i < TVK_CLIENT_CHANNELS; i++)
+        if (o->last_use[i] > c->channels[i].completed ||
+            o->last_write[i] > c->channels[i].completed) return 0;
+    return 1;
+}
+
+// Submissions between the object's most recent activity and the channels'
+// completion points; the minimum over channels is the object's age.
+// Channels that were never created are skipped: they report completed == 0
+// and last_use == 0, which would pin every age at 0 and make "coldest"
+// meaningless (this driver configures a single channel per client, so the
+// other channels are always in that state).
+static uint64_t move_age(const struct tvk_client *c, const struct tvk_object *o) {
+    uint64_t age = UINT64_MAX;
+    for (uint32_t i = 0; i < TVK_CLIENT_CHANNELS; i++) {
+        if (c->channels[i].state == kChannelFree) continue;
+        uint64_t last = o->last_use[i] > o->last_write[i] ? o->last_use[i] : o->last_write[i];
+        if (last > c->channels[i].completed) return UINT64_MAX; // not idle
+        if (c->channels[i].completed - last < age) age = c->channels[i].completed - last;
+    }
+    return age;
+}
+
+// Three moves inside 1024 summed submissions pin the object against further
+// eviction until the window passes.
+static void move_note(struct tvk_client *c, struct tvk_object *o) {
+    uint64_t now = move_clock(c);
+    if (now - o->move_window > 1024) { o->move_window = now; o->move_count = 0; }
+    o->move_count++;
+}
+
+static int move_pinned(const struct tvk_client *c, const struct tvk_object *o) {
+    return o->move_count >= 3 && move_clock(c) - o->move_window <= 1024;
+}
+
+// May this object be moved out now? The v1 class is the client's own arena
+// images: tiled (kind != 0, which also keeps out every buffer a shader can
+// address as data and the kind-0 direct grants), open, unmapped, never
+// failed, idle, and either never moved back in or past its residency floor
+// (32 summed submissions since the move-in). Objects that were never
+// submitted are not victims: they are most likely being filled for their
+// first use. Pictures born in system memory (spilled) carry the SYSTEM flag
+// and are already where a move would put them.
+static int move_candidate(const struct tvk_client *c, const struct tvk_object *o) {
+    if (!o->used || !o->open || o->moved || o->domain != TVK_DOMAIN_VRAM || !o->kind ||
+        (o->flags & (TVK_BUF_SYSTEM | TVK_BUF_IMPORT)) || o->map_state != kUnmapped)
+        return 0;
+    if (move_pinned(c, o)) return 0;
+    if (!newest_use(o)) return 0;
+    if (o->move_stamp && move_clock(c) - o->move_stamp < 32) return 0;
+    for (uint32_t i = 0; i < TVK_CLIENT_CHANNELS; i++)
+        if (o->failed_use[i] || o->failed_write[i]) return 0;
+    return move_idle(c, o);
+}
+
+void tvk_move_report(const struct tvk_core *core, struct tvk_move_report *r) {
+    clear(r, sizeof(*r));
+    for (uint32_t i = 0; i < core->object_count; i++) {
+        const struct tvk_object *o = &core->objects[i];
+        if (!o->used || !o->kind) continue;
+        const struct tvk_client *c = &core->clients[o->client];
+        if (o->moved) { r->moved++; r->moved_bytes += o->size; continue; }
+        if (o->flags & TVK_BUF_SYSTEM) { r->spilled++; continue; }
+        r->arena++;
+        int bad = 0;
+        for (uint32_t j = 0; j < TVK_CLIENT_CHANNELS; j++) bad |= o->failed_use[j] | o->failed_write[j];
+        if (o->gpu_va < core->move_from) r->fixed++;
+        else if (move_pinned(c, o)) r->pinned++;
+        else if (!newest_use(o)) r->unused++;
+        else if (o->move_stamp && move_clock(c) - o->move_stamp < 32) r->floor++;
+        else if (bad) r->failed++;
+        else if (!move_idle(c, o)) r->busy++;
+        else r->free++;
+    }
+}
+
+// The back end moved the backing; the object and the accounts follow it.
+// The SYSTEM flag switch is the same one publish() and reap() make.
+static void move_apply(struct tvk_client *c, struct tvk_object *o, int to_system,
+                       uint64_t cookie, uint64_t va) {
+    o->cookie = cookie;
+    o->gpu_va = va;
+    if (to_system) {
+        o->flags |= TVK_BUF_SYSTEM;
+        c->vram_used -= o->size;
+        c->moved_used += o->size;
+        o->moved = 1;
+        o->move_stamp = 0;
+    } else {
+        o->flags &= ~(uint32_t)TVK_BUF_SYSTEM;
+        c->moved_used -= o->size;
+        c->vram_used += o->size;
+        o->moved = 0;
+        o->move_stamp = move_clock(c);
+    }
+    o->wanted = 0;
+    move_note(c, o);
+}
+
+// Move cold pictures of this client to system memory until `target` bytes
+// have left the VRAM accounts or the per-create budget (4 victims) is spent.
+// Coldest first (largest age), ties broken by largest size. A victim is
+// skipped when it would breach the system limit, with the same
+// underflow-safe comparison shape as the spill check in buffer_create.
+static uint32_t evict_cold(struct tvk_core *core, struct tvk_client *c, uint32_t client,
+                           uint64_t target) {
+    // 60 windows filled the 128 MiB of system addresses as well as the arena, and WindowServer
+    // stopped (2026-12-30). A moved picture keeps its own address, so it gets its own limit.
+    const uint64_t limit = core->move_limit ? core->move_limit : core->system_limit;
+    uint32_t moved = 0;
+    uint64_t freed = 0;
+    while (moved < 4 && freed < target) {
+        struct tvk_object *best = 0;
+        uint64_t best_age = 0;
+        for (uint32_t i = 0; i < core->object_count; i++) {
+            struct tvk_object *o = &core->objects[i];
+            // One refused picture ends the search, so one that can never move must not be chosen:
+            // a screen-size picture at a fixed address blocked all 260 others (2026-12-30).
+            if (o->client != client_index(core, c) || o->gpu_va < core->move_from || !move_candidate(c, o)) continue;
+            if (o->size > limit || c->moved_used > limit - o->size) continue;
+            uint64_t age = move_age(c, o);
+            if (!best || age > best_age || (age == best_age && o->size > best->size)) {
+                best = o;
+                best_age = age;
+            }
+        }
+        if (!best) break;
+        uint64_t cookie = 0, va = 0;
+        if (core->ops->relocate(core->ctx, client, best->cookie, 1, &cookie, &va)) { core->moves_refused++; break; }
+        core->moves_out++;
+        freed += best->size;
+        move_apply(c, best, 1, cookie, va);
+        moved++;
+    }
+    return moved;
+}
+
+// Bring back at most one picture that was used while moved out, once it is
+// idle again. Best-effort: a failed attempt leaves the picture in system
+// memory, where it works exactly like a picture spilled at creation, and
+// the attempt is not retried until a later create or close.
+static void promote_wanted(struct tvk_core *core, struct tvk_client *c, uint32_t client) {
+    if (!core->move_images || !core->ops->relocate) return;
+    for (uint32_t i = 0; i < core->object_count; i++) {
+        struct tvk_object *o = &core->objects[i];
+        if (!o->used || !o->open || !o->moved || o->client != client_index(core, c)) continue;
+        if (!o->wanted || !move_idle(c, o)) continue;
+        uint64_t cookie = 0, va = 0;
+        if (!core->ops->relocate(core->ctx, client, o->cookie, 0, &cookie, &va))
+            core->moves_back++, move_apply(c, o, 0, cookie, va);
+        return; // at most one attempt per call, success or failure
+    }
+}
+
 static int buffer_create(struct tvk_core *core, struct tvk_client *c, uint32_t client,
                          const struct tvk_buffer_create_req *q, struct tvk_buffer_reply *r) {
     const struct tvk_config *k = &core->config;
@@ -262,21 +443,50 @@ static int buffer_create(struct tvk_core *core, struct tvk_client *c, uint32_t c
     int full = size > quota || used > quota - size;
     int spill = core->spill_images && q->kind && size <= core->system_limit &&
                 c->system_used <= core->system_limit - size;
-    if (full && !spill) return TVK_E_QUOTA;
+    // With the move policy on, a quota-full VRAM create is not refused yet:
+    // eviction below can relieve the core's own accounts, because a
+    // victim's bytes leave vram_used for system_used.
+    if (full && !spill && !(vram && core->move_images && core->ops->relocate))
+        return TVK_E_QUOTA;
     if (c->open_buffers >= k->max_buffers) return TVK_E_QUOTA;
 
     uint32_t slot, index;
     if (!room(core, c, &slot, &index)) return TVK_E_QUOTA;
 
+    // One best-effort promotion per create: a picture that was used while
+    // moved out gets its stolen pages back while this call is already
+    // paying for back-end work. It never delays the create it rides on.
+    promote_wanted(core, c, client);
+
     uint64_t cookie = 0, va = 0;
     uint32_t flags = q->flags;
     int rc = full ? TVK_ALLOC_FULL :
         core->ops->alloc(core->ctx, client, size, q->align, q->domain, q->kind, flags, &cookie, &va);
+    if (rc == TVK_ALLOC_FULL && vram && core->move_images && core->ops->relocate &&
+        size <= quota) {
+        // Before spilling the new picture, evict cold ones — one at a
+        // time, retrying the allocation after each: the back end, not the
+        // core's accounts, knows when the request fits, and evicting to
+        // an accounting target would move pictures that are hot. At most
+        // four victims per create; then today's spill path runs.
+        for (int attempt = 0; attempt < 4; attempt++) {
+            if (!evict_cold(core, c, client, 1)) break;
+            full = size > quota || c->vram_used > quota - size;
+            if (full) continue; // the quota is still short; evict another
+            rc = core->ops->alloc(core->ctx, client, size, q->align, q->domain, q->kind,
+                                   flags, &cookie, &va);
+            if (rc != TVK_ALLOC_FULL) break;
+        }
+        // The victims took system room the pre-eviction spill check had
+        // not spent; state it again before relying on it.
+        spill = core->spill_images && q->kind && size <= core->system_limit &&
+                c->system_used <= core->system_limit - size;
+    }
     if (rc == TVK_ALLOC_FULL && spill) {
         flags |= TVK_BUF_SYSTEM;
         rc = core->ops->alloc(core->ctx, client, size, q->align, q->domain, q->kind, flags, &cookie, &va);
     }
-    if (rc) return TVK_E_NOMEM;
+    if (rc) return full && !spill ? TVK_E_QUOTA : TVK_E_NOMEM;
     return publish(core, c, slot, index, size, q->align, q->domain, q->kind, flags, cookie, va, r);
 }
 
@@ -312,6 +522,17 @@ static int wait_buffer(struct tvk_core *core, struct tvk_client *c, const struct
         if ((q->flags & TVK_WAIT_WRITE) ? o->failed_use[i] : o->failed_write[i])
             return TVK_E_BATCH;
     return TVK_OK;
+}
+
+// Same connection namespace and retirement checks as WAIT, including failed batches.
+const struct tvk_object *tvk_resolve_idle(struct tvk_core *core, uint32_t client, uint32_t handle) {
+    struct tvk_client *c = live_client(core, client);
+    struct tvk_object *o = c ? find_buffer(core, c, handle) : 0;
+    if (!o || !o->used || !o->open || o->client != client_index(core, c)) return 0;
+    for (uint32_t i = 0; i < TVK_CLIENT_CHANNELS; ++i)
+        if (o->last_use[i] > c->channels[i].completed || o->failed_use[i] || o->failed_write[i])
+            return 0;
+    return o;
 }
 
 static int channel_create(struct tvk_core *core, struct tvk_client *c, uint32_t client,
@@ -401,6 +622,7 @@ static int submit(struct tvk_core *core, struct tvk_client *c,
         struct tvk_object *o = find_buffer(core, c, q->buffers[i].handle);
         o->last_use[slot] = sequence;
         o->failed_use[slot] = 0;
+        if (o->moved) o->wanted = 1; // used while out: promote at a later safe point
         if (q->buffers[i].access & TVK_ACCESS_WRITE) {
             o->last_write[slot] = sequence;
             o->failed_write[slot] = 0;
@@ -458,6 +680,7 @@ int tvk_request(struct tvk_core *core, uint32_t client, const void *in, size_t i
         if (!o) return TVK_E_NOENT;
         close_buffer(core, c, o, (q->handle & ((1u << kHandleShift) - 1)) - 1);
         reap(core, c);
+        promote_wanted(core, c, client); // a close is the other safe point
         return TVK_OK;
     }
     case TVK_OP_BUFFER_MAP:

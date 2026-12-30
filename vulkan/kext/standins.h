@@ -24,7 +24,7 @@ extern "C" void *memcpy(void *p,const void *q,size_t n){
     return p;
 }
 enum {
-    kIOReturnSuccess, kIOReturnNotPrivileged, kIOReturnNoMemory, kIOReturnNoResources,
+    kIOReturnSuccess, kIOReturnBusy, kIOReturnUnsupported, kIOReturnError, kIOReturnNotPrivileged, kIOReturnNoMemory, kIOReturnNoResources,
     kIOReturnBadArgument, kIOReturnNotOpen,kIOClientPrivilegeAdministrator,kIOClientPrivilegeLocalUser,
     kIOPCIConfigVendorID,kIOPCIConfigBaseAddress0,kIOPCIConfigCommand,gIOServicePlane,
     kIOMessageSystemHasPoweredOn,kIOMessageSystemWillNotSleep,
@@ -34,7 +34,7 @@ enum {
     THREAD_ABORTSAFE,THREAD_AWAKENED,kIODirectionOut,kIODirectionInOut,
     kIOMapUnique=1,kIOMapInhibitCache=2,kIOMapAnywhere=4,kIOMapReadOnly=8,kIOMemoryKernelUserShared=32
 };
-static int recoveryArg;
+static int recoveryArg,showArg;
 static int directArg,consoleArg,consoleOK,directFlags,desktopArg;
 static int mbArg,mutateTail,wideReads,wideWrites;
 static int scatterArg=-1;
@@ -42,7 +42,7 @@ static int sysArg,importArg,pciCommand=6;
 static int boot,off,denyOpen,uid,unmaps,failMapping,opens,tasks,allocated;
 static task_t kernel_task=&boot,task=&uid;
 static unsigned pos;
-alignas(16) static char pool[12000000] /* bump-only fixture includes extra devices and larger page arrays */;
+alignas(16) static char pool[16000000] /* bump-only fixture includes extra devices and larger page arrays; round 9: the move window slot table grows struct gpu by ~152 KiB per device (128 KiB of window slot records, ~24 KiB of per-object move fields) */;
 static uint64_t snapshot[184u<<17];
 static bool failSnapshot;
 static void *IOMalloc(size_t n){
@@ -61,6 +61,7 @@ void *operator new(size_t n){return IOMalloc(n);}
 void operator delete(void *p) noexcept {IOFree(p,0);}
 // "tvkdirect" and "tvkdesktop" share k[3]=='d'; k[4] separates them.
 static bool PE_parse_boot_argn(const char *k,int *v,unsigned){
+    if(k[3]=='f') { *v=showArg; return true; }
     if(k[3]=='s' && k[4]=='c') {
         if(scatterArg<0) return false;
         *v=scatterArg;
@@ -150,7 +151,7 @@ struct IODeviceMemory:OSObject {
     }
     static IODeviceMemory *withRange(uint32_t a,size_t n){
         auto r=new IODeviceMemory;
-        r->p=a==0xaf000000?frontWords:arenaWords+(a-0xb3000000)/4;
+        r->p=a==0xaf010000?frontWords+0x4000:a==0xaf000000?frontWords:arenaWords+(a-0xb3000000)/4;
         r->n=n;
         return r;
     }
@@ -168,6 +169,7 @@ static uint64_t nextAddress=0x105000000ull;
 static uint64_t userBase=0x700000000000ull,userSize=64ull<<20,userPhys=0x140000000ull;
 static int userReadOnly,pinned,userWrapped;
 static void (*beforeComplete)();
+static uint32_t displayHost[8192*800/4];
 struct IOMemoryDescriptor:OSObject {
     size_t size=0;
     uint64_t base=0;
@@ -203,11 +205,14 @@ struct IOMemoryDescriptor:OSObject {
         return base+offset*2;
     }
     uint64_t getPhysicalSegment(IOByteCount off,IOByteCount *length,unsigned flags){
-        if(off>=size||off%4096||flags!=kIOMemoryMapperNone)__builtin_trap();
+        if(off>=size||off%4096||flags!=kIOMemoryMapperNone||(!prepared&&!attached))__builtin_trap();
         *length=off==dmaBadOffset && dmaMode==8 ? 2048:4096;
         return address(off);
     }
-    virtual IOMemoryMap *createMappingInTask(task_t,int,int){__builtin_trap();}
+    virtual IOMemoryMap *createMappingInTask(task_t t,int,int){
+        if (t!=kernel_task || !prepared || size>sizeof(displayHost)) __builtin_trap();
+        return new IOMemoryMap(displayHost,size);
+    }
 };
 IOMemoryDescriptor *IOMemoryDescriptor::withAddressRange(uint64_t a,uint64_t n,unsigned options,task_t t) {
     if(options!=kIODirectionInOut||t!=task||!n||n%4096||a%4096)__builtin_trap();
@@ -285,7 +290,16 @@ struct IOUserClient;
 struct IONotifier:OSObject {void remove(){release();}};
 struct IOService;
 static auto panelAction=(IOReturn(*)(void*,void*,UInt32,IOService*,void*,vm_size_t))nullptr;
+struct OSSymbol {
+    const char *key;
+    bool isEqualTo(const char *p) const {
+        auto s=key;
+        while(*s && *s==*p) { ++s; ++p; }
+        return *s==*p;
+    }
+};
 struct IOService:OSObject {
+    virtual IOReturn callPlatformFunction(const OSSymbol*,bool,void*,void*,void*,void*){return kIOReturnUnsupported;}
     static int serviceMatching(const char*){return 1;}
     IONotifier *addMatchingNotification(int,int,bool(*found)(void*,void*,IOService*,IONotifier*),void *d,void *r){
         found(d,r,this,nullptr);

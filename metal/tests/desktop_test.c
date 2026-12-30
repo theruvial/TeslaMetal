@@ -6,6 +6,7 @@
 #include <vulkan/vulkan_core.h>
 #include "../CacheIdentity.h"
 #include "../DescriptorReuse.h"
+#include "../InlineBytes.h"
 #include <math.h>
 
 static void test_surface_stride_cannot_escape_allocation(void){
@@ -143,7 +144,23 @@ static void test_a_pixel_sampler_or_missing_slot_keeps_the_general_program(void)
     assert(!tvNormalizedDraw(0,0,0));
     assert(tvNormalizedDraw(both,both,2));
 }
+static void test_inline_bytes_share_a_chunk_on_aligned_offsets_and_never_run_past_it(void){
+    assert(tvInlineAt(0,4096,TV_INLINE_CHUNK)==0);
+    assert(tvInlineAt(1,16,TV_INLINE_CHUNK)==256);
+    assert(tvInlineAt(256,16,TV_INLINE_CHUNK)==256);
+    assert(tvInlineAt(TV_INLINE_CHUNK-256,256,TV_INLINE_CHUNK)==TV_INLINE_CHUNK-256);
+    assert(tvInlineAt(TV_INLINE_CHUNK-256,257,TV_INLINE_CHUNK)==(size_t)-1);
+    assert(tvInlineAt(TV_INLINE_CHUNK-1,1,TV_INLINE_CHUNK)==(size_t)-1);
+}
+static void test_a_chunk_is_reused_only_after_success_and_only_so_many_are_kept(void){
+    assert(tvChunkReusable(0,TV_INLINE_CHUNK,0));
+    assert(!tvChunkReusable(1,TV_INLINE_CHUNK,0));
+    assert(!tvChunkReusable(0,TV_INLINE_CHUNK+1,0));
+    assert(!tvChunkReusable(0,TV_INLINE_CHUNK,TV_INLINE_SPARE));
+}
 int main(void){
+    test_a_chunk_is_reused_only_after_success_and_only_so_many_are_kept();
+    test_inline_bytes_share_a_chunk_on_aligned_offsets_and_never_run_past_it();
     test_a_pixel_sampler_or_missing_slot_keeps_the_general_program();
     test_descriptor_reuse_requires_identical_layout_and_all_slots();
     test_ragged_dispatch_covers_every_thread_once();

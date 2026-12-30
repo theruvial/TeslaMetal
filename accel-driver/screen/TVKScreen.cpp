@@ -1,0 +1,488 @@
+// Our own screen driver, first version: adopt the running picture and change nothing.
+// Why (2026-12-30): the panel belongs to macOS's boot framebuffer, which holds one picture and blocks system sleep.
+// v1 answers as that driver does. It sets no clock, mode or output and writes no display register.
+// Gamma tables are accepted and ignored, as the boot framebuffer's IOBootNDRV does.
+// Off unless tvkscreen=1. tvkoff=1 always wins. Every refusal is in probe, so the boot framebuffer keeps the screen.
+// Power handling follows Apple's published IONDRVFramebuffer; the timer vertical blank follows NullMoth's
+// NMGopFB (kexts/NMGopFB/gopfb.cpp). SPDX-License-Identifier: GPL-3.0-only
+#ifdef TVK_HOST
+#include "standins.h"
+#else
+#include <IOKit/IOLib.h>
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/graphics/IOFramebuffer.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IODeviceMemory.h>
+#include <pexpert/pexpert.h>
+#include <kern/thread_call.h>
+#include <mach/kmod.h>
+extern "C" {
+extern kern_return_t _start(kmod_info_t *, void *);
+extern kern_return_t _stop(kmod_info_t *, void *);
+KMOD_EXPLICIT_DECL(org.thea.TVKScreen, "0.1.0", _start, _stop);
+__private_extern__ kmod_start_func_t *_realmain = nullptr;
+__private_extern__ kmod_stop_func_t *_antimain = nullptr;
+}
+#endif
+#include "tvk_hw.h"
+#include "kext/display.h"
+#include "check.h"
+#include "../kext/Pointer.h"
+
+#define SAY(fmt, ...) IOLog("TVKScreen: " fmt "\n", ##__VA_ARGS__)
+
+static int argument(const char *name) {
+    int value = 0;
+    return PE_parse_boot_argn(name, &value, sizeof value) ? value : 0;
+}
+
+// ---- display.h's read-only checks, on mappings held only during probe ----
+struct TVKLook { volatile uint32_t *registers, *instance; };
+static uint32_t lookRegister(void *c, uint32_t a) {
+    return (a & 3) || a >= 0x1000000 ? ~0u : static_cast<TVKLook *>(c)->registers[a / 4];
+}
+static uint32_t lookInstance(void *c, uint32_t a) {
+    return (a & 3) || a >= 0x10000 ? ~0u : static_cast<TVKLook *>(c)->instance[a / 4];
+}
+static bool displayStateOK(IOPCIDevice *card) {
+    IODeviceMemory *registers = card->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
+    IODeviceMemory *instance = IODeviceMemory::withRange(GPU_PHYS, 0x10000);
+    IOMemoryMap *r = registers ? registers->map(kIOMapInhibitCache | kIOMapReadOnly) : nullptr;
+    IOMemoryMap *i = instance ? instance->map(kIOMapInhibitCache | kIOMapReadOnly) : nullptr;
+    gpu *d = static_cast<gpu *>(IOMalloc(sizeof(gpu)));
+    bool ok = false;
+    if (r && i && d && r->getLength() >= 0x1000000 && (card->configRead16(kIOPCIConfigCommand) & 2)) {
+        TVKLook look = { reinterpret_cast<volatile uint32_t *>(r->getVirtualAddress()),
+                         reinterpret_cast<volatile uint32_t *>(i->getVirtualAddress()) };
+        bzero(d, sizeof *d);
+        d->io.ctx = &look;
+        d->io.rd = lookRegister;
+        d->io.load = lookInstance;
+        d->limit = GPU_END;
+        if (rd(d, 0) == 0x0af000a2 && scanout::boundsOK(d)) {
+            // UnknownBase is what TVKGPU also lets pass: the address is checked against the console instead.
+            const unsigned cause = scanout::display(d, false);
+            SAY("display check %u", cause);
+            ok = cause == scanout::OK || cause == scanout::UnknownBase;
+        }
+    }
+    if (d) IOFree(d, sizeof(gpu));
+    if (i) i->release();
+    if (r) r->release();
+    if (instance) instance->release();
+    return ok;
+}
+
+// The class name matters: CoreDisplay reads it to tell the vendor (its log line GetSystemGPUVendors, 2026-12-30), and
+// NullMoth found it looks for the class NVDA (kexts/NVRMFB/fb/nvrm-fb.cpp:1025).
+class NVDA : public IOFramebuffer {
+    OSDeclareDefaultStructors(NVDA)
+    uint64_t base = 0; // v2 adds a second scanout picture here and flips between the two
+    TVKTiming timing = {};
+    bool timed = false, powered = false;
+    unsigned power = 2;
+    uint8_t edid[128] = {};
+    IOFBInterruptProc vblProc = nullptr;
+    OSObject *vblTarget = nullptr;
+    void *vblRef = nullptr;
+    int vblEnabled = 0;
+    thread_call_t vblTimer = nullptr;
+    uint64_t vblNext = 0;
+
+    // 1.0 in 16.16 until WindowServer sets another. Without an answer CoreDisplay skips the display's profile
+    // (NullMoth, kexts/NVRMFB/fb/nvrm-fb.cpp:5537), and on the test Mac it made a colour table of length 0 (2026-12-30).
+    uintptr_t gammaScale[3] = { 0x10000, 0x10000, 0x10000 };
+    static int gammaChannel(IOSelect a) {
+        return a == kIOFBRedGammaScaleAttribute ? 0 : a == kIOFBGreenGammaScaleAttribute ? 1 :
+               a == kIOFBBlueGammaScaleAttribute ? 2 : -1;
+    }
+    int connectProc = 0; // only its address is used
+    unsigned gammaSeen = 0;
+    IOReturn sawGamma(UInt32 channels, UInt32 count, UInt32 width) {
+        if (gammaSeen++ < 4) SAY("gamma table: %u channels, %u entries of %u bits, accepted and not applied",
+                                 unsigned(channels), unsigned(count), unsigned(width));
+        return kIOReturnSuccess;
+    }
+
+    // While the accelerator takes the pointer, macOS is told there is a hardware one (Pointer.h).
+    TVKPointerSink *sink = nullptr;
+    uint32_t *pointer = nullptr; // the converted image, kept until a restart
+    unsigned pointerImages = 0;
+
+    uint32_t refresh() const { return timed ? timing.refresh : 60u << 16; }
+    void armVbl() {
+        uint64_t period, now = mach_absolute_time();
+        nanoseconds_to_absolutetime(timed ? (1000000000ull << 16) / timing.refresh : 16666667ull, &period);
+        vblNext = vblNext && vblNext + period > now ? vblNext + period : now + period;
+        thread_call_enter_delayed(vblTimer, vblNext);
+    }
+    static void vblFire(thread_call_param_t me, thread_call_param_t) {
+        NVDA *s = static_cast<NVDA *>(me);
+        IOFBInterruptProc proc = __atomic_load_n(&s->vblProc, __ATOMIC_ACQUIRE);
+        if (!proc) return;
+        if (__atomic_load_n(&s->vblEnabled, __ATOMIC_ACQUIRE)) proc(s->vblTarget, s->vblRef);
+        s->armVbl();
+    }
+
+public:
+    IOService *probe(IOService *provider, SInt32 *score) override {
+        if (argument("tvkoff") == 1 || argument("tvkscreen") != 1) return nullptr;
+        IOPCIDevice *card = OSDynamicCast(IOPCIDevice, provider->getParentEntry(gIOServicePlane));
+        if (!card) { SAY("refused: no card above the nub"); return nullptr; }
+        TVKScreenFacts f = {};
+        f.card = card->configRead16(kIOPCIConfigVendorID) | uint32_t(card->configRead16(kIOPCIConfigDeviceID)) << 16;
+        f.bootDisplay = provider->getProperty("AAPL,boot-display") != nullptr;
+        OSNumber *id = OSDynamicCast(OSNumber, provider->getProperty("IOFBDependentID"));
+        OSNumber *index = OSDynamicCast(OSNumber, provider->getProperty("IOFBDependentIndex"));
+        f.hasDependent = id && index;
+        if (index) f.dependentIndex = index->unsigned32BitValue();
+        PE_Video v = {};
+        if (IOService::getPlatform()->getConsoleInfo(&v) != kIOReturnSuccess) { SAY("refused: no console"); return nullptr; }
+        f.base = uint64_t(v.v_baseAddr) & ~3ull;
+        f.width = v.v_width; f.height = v.v_height; f.rowBytes = v.v_rowBytes; f.depth = v.v_depth;
+        const uint8_t registers[TVKS_BARS] = { kIOPCIConfigBaseAddress1, kIOPCIConfigBaseAddress3 };
+        for (unsigned i = 0; i < TVKS_BARS; ++i)
+            if (IODeviceMemory *m = card->getDeviceMemoryWithRegister(registers[i])) {
+                f.bar[i] = m->getPhysicalAddress();
+                f.barLength[i] = m->getLength();
+            }
+        SAY("probe: card %08x console %llx %llux%llu pitch %llu depth %llu bars %llx %llx", f.card,
+            (unsigned long long)f.base, (unsigned long long)f.width, (unsigned long long)f.height,
+            (unsigned long long)f.rowBytes, (unsigned long long)f.depth,
+            (unsigned long long)f.bar[0], (unsigned long long)f.bar[1]);
+        const char *why = tvkScreenRefusal(f);
+        const OSMetaClass *parent = OSTypeID(IOFramebuffer);
+        if (!why && (!parent || parent->getClassSize() != sizeof(IOFramebuffer))) why = "IOFramebuffer is another size";
+        if (!why && !displayStateOK(card)) why = "display state";
+        if (why) { SAY("refused: %s; the boot framebuffer keeps the screen", why); return nullptr; }
+        base = f.base;
+        OSData *panel = OSDynamicCast(OSData, provider->getProperty("EDID"));
+        if (panel && panel->getLength() >= sizeof edid) {
+            bcopy(panel->getBytesNoCopy(), edid, sizeof edid);
+            timed = tvkPanelTiming(edid, sizeof edid, &timing);
+        }
+        SAY("panel timing %s, refresh %u/65536", timed ? "from EDID" : "unknown", refresh());
+        return IOFramebuffer::probe(provider, score);
+    }
+
+    bool start(IOService *provider) override {
+        // Set before IOFramebuffer::start, which makes the shared controller only if the ID is there.
+        OSObject *id = provider->getProperty("IOFBDependentID");
+        OSObject *index = provider->getProperty("IOFBDependentIndex");
+        if (!base || !id || !index) return false;
+        setProperty("IOFBDependentID", id);
+        setProperty("IOFBDependentIndex", index);
+        setProperty("IOFBGammaWidth", 8, 32);
+        setProperty("IOFBGammaCount", 256, 32);
+        if (!IOFramebuffer::start(provider)) { SAY("IOFramebuffer::start failed"); return false; }
+        SAY("adopted the screen");
+        return true;
+    }
+
+    void stop(IOService *provider) override {
+        unregisterInterrupt(&vblProc);
+        IOFramebuffer::stop(provider);
+    }
+
+    IOReturn enableController() override {
+        if (!powered) {
+            // As the boot framebuffer: three states, all blocking system sleep. v1 cannot restore a display.
+            static IOPMPowerState states[3] = {
+                { 1, kIOPMPreventSystemSleep, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+                { 1, kIOPMPreventSystemSleep, 0, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+                { 1, kIOPMPreventSystemSleep | kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+            };
+            registerPowerDriver(this, states, 3);
+            temporaryPowerClampOn();
+            changePowerStateTo(1);
+            powered = true;
+        }
+        return kIOReturnSuccess;
+    }
+
+    IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override {
+        const int c = gammaChannel(attribute);
+        if (value && c >= 0) { *value = gammaScale[c]; return kIOReturnSuccess; }
+        if (value && attribute == kIOHardwareCursorAttribute) {
+            // Always yes: macOS asks before the accelerator is there and keeps the answer (2026-12-30 10:19). While
+            // there is no sink each image is refused, and IOFramebuffer then draws that pointer itself.
+            static unsigned asked;
+            if (asked++ < 4) SAY("asked for a hardware pointer, accelerator there: %d", sink != nullptr);
+            *value = 1;
+            return kIOReturnSuccess;
+        }
+        if (value && attribute == kIOWindowServerActiveAttribute) { *value = 1; return kIOReturnSuccess; }
+        return IOFramebuffer::getAttribute(attribute, value);
+    }
+    IOReturn setAttribute(IOSelect attribute, uintptr_t value) override {
+        const int c = gammaChannel(attribute);
+        if (c >= 0) { gammaScale[c] = value; return kIOReturnSuccess; }
+        if (attribute == kIOWindowServerActiveAttribute) return kIOReturnSuccess;
+        if (attribute != kIOPowerStateAttribute) return IOFramebuffer::setAttribute(attribute, value);
+        const unsigned to = value > 2 ? 2 : unsigned(value);
+        TVKPowerEvent events[4];
+        tvkPowerEvents(power, to, events);
+        power = to;
+        for (TVKPowerEvent e : events) {
+            if (e == TVKP_WILL_OFF) handleEvent(kIOFBNotifyWillPowerOff);
+            if (e == TVKP_DID_OFF) handleEvent(kIOFBNotifyDidPowerOff);
+            if (e == TVKP_WILL_ON) handleEvent(kIOFBNotifyWillPowerOn);
+            if (e == TVKP_DID_ON) handleEvent(kIOFBNotifyDidPowerOn);
+            if (e == TVKP_WILL_SLEEP) handleEvent(kIOFBNotifyWillSleep, reinterpret_cast<void *>(1));
+            if (e == TVKP_DID_WAKE) handleEvent(kIOFBNotifyDidWake, reinterpret_cast<void *>(1));
+        }
+        return kIOReturnSuccess;
+    }
+
+    using IOFramebuffer::callPlatformFunction;
+    IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *a, void *b, void *c, void *d) override {
+        if (!name || !name->isEqualTo("TVKPointerSink")) return IOFramebuffer::callPlatformFunction(name, wait, a, b, c, d);
+        if (a && !pointer) pointer = static_cast<uint32_t *>(IOMalloc(TVK_POINTER * TVK_POINTER * 4));
+        if (a && !pointer) return kIOReturnNoMemory;
+        __atomic_store_n(&sink, static_cast<TVKPointerSink *>(a), __ATOMIC_RELEASE);
+        SAY("pointer: %s", a ? "drawn by the accelerator" : "left to macOS");
+        return kIOReturnSuccess;
+    }
+    IOReturn setCursorImage(void *image) override {
+        TVKPointerSink *to = __atomic_load_n(&sink, __ATOMIC_ACQUIRE);
+        static unsigned refused;
+        if (!to && refused++ < 4) SAY("pointer image before the accelerator");
+        if (!to) return kIOReturnUnsupported;
+        IOHardwareCursorDescriptor want;
+        IOHardwareCursorInfo got;
+        bzero(&want, sizeof want);
+        bzero(&got, sizeof got);
+        bzero(pointer, TVK_POINTER * TVK_POINTER * 4);
+        want.majorVersion = kHardwareCursorDescriptorMajorVersion;
+        want.minorVersion = kHardwareCursorDescriptorMinorVersion;
+        want.width = want.height = TVK_POINTER;
+        want.bitDepth = 32;
+        want.supportedSpecialEncodings = kTransparentEncodedPixel;
+        got.majorVersion = kHardwareCursorInfoMajorVersion;
+        got.minorVersion = kHardwareCursorInfoMinorVersion;
+        got.hardwareCursorData = reinterpret_cast<UInt8 *>(pointer);
+        const bool ok = convertCursorImage(image, &want, &got);
+        if (pointerImages++ < 4) SAY("pointer image: %d, %ux%u", ok, unsigned(got.cursorWidth), unsigned(got.cursorHeight));
+        to->image(ok ? pointer : nullptr, ok ? got.cursorWidth : 0, ok ? got.cursorHeight : 0);
+        return ok ? kIOReturnSuccess : kIOReturnUnsupported;
+    }
+    IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) override {
+        TVKPointerSink *to = __atomic_load_n(&sink, __ATOMIC_ACQUIRE);
+        if (!to) return kIOReturnUnsupported;
+        to->move(x, y, visible);
+        return kIOReturnSuccess;
+    }
+
+    bool isConsoleDevice() override { return true; }
+    IODeviceMemory *getApertureRange(IOPixelAperture aperture) override {
+        return aperture == kIOFBSystemAperture ? IODeviceMemory::withRange(base, TVKS_APERTURE) : nullptr;
+    }
+    // Only the picture's own memory: userspace can map this range.
+    IODeviceMemory *getVRAMRange() override { return IODeviceMemory::withRange(base, TVKS_VRAM); }
+    const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
+    IOItemCount getDisplayModeCount() override { return 1; }
+    IOReturn getDisplayModes(IODisplayModeID *modes) override {
+        if (!modes) return kIOReturnBadArgument;
+        modes[0] = TVKS_MODE;
+        return kIOReturnSuccess;
+    }
+    IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) override {
+        if (mode != TVKS_MODE || !info) return kIOReturnUnsupportedMode;
+        bzero(info, sizeof *info);
+        info->nominalWidth = TVKS_W;
+        info->nominalHeight = TVKS_H;
+        info->refreshRate = refresh();
+        info->maxDepthIndex = 0;
+        info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeAlwaysShowFlag; // 0xb, as recorded
+        return kIOReturnSuccess;
+    }
+    UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) override { return 0; }
+    IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture,
+                                 IOPixelInformation *p) override {
+        if (mode != TVKS_MODE || depth != 0 || aperture != kIOFBSystemAperture || !p) return kIOReturnUnsupportedMode;
+        bzero(p, sizeof *p);
+        p->bytesPerRow = TVKS_ROW;
+        p->bitsPerPixel = 32;
+        p->pixelType = kIORGBDirectPixels;
+        p->componentCount = 3;
+        p->bitsPerComponent = 8;
+        p->componentMasks[0] = 0x00ff0000;
+        p->componentMasks[1] = 0x0000ff00;
+        p->componentMasks[2] = 0x000000ff;
+        const char format[] = IO32BitDirectPixels;
+        bcopy(format, p->pixelFormat, sizeof format);
+        p->activeWidth = TVKS_W;
+        p->activeHeight = TVKS_H;
+        return kIOReturnSuccess;
+    }
+    IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override {
+        if (mode) *mode = TVKS_MODE;
+        if (depth) *depth = 0;
+        return kIOReturnSuccess;
+    }
+    IOReturn getStartupDisplayMode(IODisplayModeID *mode, IOIndex *depth) override {
+        return getCurrentDisplayMode(mode, depth);
+    }
+    IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override {
+        return mode == TVKS_MODE && depth == 0 ? kIOReturnSuccess : kIOReturnUnsupported;
+    }
+    IOReturn setStartupDisplayMode(IODisplayModeID, IOIndex) override { return kIOReturnSuccess; }
+    IOReturn setApertureEnable(IOPixelAperture, IOOptionBits) override { return kIOReturnSuccess; }
+    IOReturn getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info) override {
+        if (mode != TVKS_MODE || !info) return kIOReturnUnsupportedMode;
+        bzero(info, sizeof *info);
+        info->appleTimingID = kIOTimingIDInvalid;
+        if (!timed) return kIOReturnSuccess;
+        info->flags = kIODetailedTimingValid;
+        auto &d = info->detailedInfo.v2;
+        d.pixelClock = d.minPixelClock = d.maxPixelClock = timing.clock;
+        d.horizontalActive = d.horizontalScaled = timing.hActive;
+        d.verticalActive = d.verticalScaled = timing.vActive;
+        d.horizontalBlanking = timing.hBlank;
+        d.horizontalSyncOffset = timing.hFront;
+        d.horizontalSyncPulseWidth = timing.hSync;
+        d.verticalBlanking = timing.vBlank;
+        d.verticalSyncOffset = timing.vFront;
+        d.verticalSyncPulseWidth = timing.vSync;
+        d.horizontalSyncConfig = timing.hPositive;
+        d.verticalSyncConfig = timing.vPositive;
+        d.numLinks = 1;
+        return kIOReturnSuccess;
+    }
+    IOReturn connectFlags(IOIndex, IODisplayModeID mode, IOOptionBits *flags) override {
+        if (mode != TVKS_MODE || !flags) return kIOReturnUnsupported;
+        *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+        return kIOReturnSuccess;
+    }
+    IOItemCount getConnectionCount() override { return 1; }
+    IOReturn getAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t *value) override {
+        if (index == 0 && value) {
+            if (attribute == kConnectionEnable || attribute == kConnectionCheckEnable) {
+                *value = 1;
+                return kIOReturnSuccess;
+            }
+            if (attribute == kConnectionFlags) {
+                *value = kIOConnectionBuiltIn;
+                return kIOReturnSuccess;
+            }
+            // 8 bits of RGB, as NullMoth's boot screen driver answers (kexts/NMGopFB/gopfb.cpp:324).
+            if (attribute == kConnectionColorModesSupported || attribute == kConnectionColorMode) {
+                *value = 1;
+                return kIOReturnSuccess;
+            }
+            if (attribute == kConnectionColorDepthsSupported || attribute == kConnectionControllerColorDepth ||
+                attribute == kConnectionControllerDepthsSupported) {
+                *value = 2;
+                return kIOReturnSuccess;
+            }
+        }
+        return IOFramebuffer::getAttributeForConnection(index, attribute, value);
+    }
+    IOReturn setAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t value) override {
+        if (index == 0 && (attribute == kConnectionPower || attribute == kConnectionColorMode ||
+                           attribute == kConnectionControllerColorDepth)) return kIOReturnSuccess;
+        return IOFramebuffer::setAttributeForConnection(index, attribute, value);
+    }
+    // No EDID is offered to macOS (no getDDCBlock): the boot framebuffer offers none, and it would rename the display.
+    IOReturn setGammaTable(UInt32 c, UInt32 n, UInt32 w, void *) override { return sawGamma(c, n, w); }
+    IOReturn setGammaTable(UInt32 c, UInt32 n, UInt32 w, void *, bool) override { return sawGamma(c, n, w); }
+    IOReturn setCLUTWithEntries(IOColorEntry *, UInt32, UInt32, IOOptionBits) override { return kIOReturnSuccess; }
+
+    IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref,
+                                      void **interruptRef) override {
+        if (type == kIOFBConnectInterruptType && interruptRef) { // a built-in panel never changes: accepted, never fired
+            *interruptRef = &connectProc;
+            return kIOReturnSuccess;
+        }
+        if (type != kIOFBVBLInterruptType || !proc || !interruptRef || vblProc) return kIOReturnUnsupported;
+        if (!vblTimer) vblTimer = thread_call_allocate(vblFire, this);
+        if (!vblTimer) return kIOReturnNoMemory;
+        vblTarget = target;
+        vblRef = ref;
+        __atomic_store_n(&vblEnabled, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&vblProc, proc, __ATOMIC_RELEASE);
+        *interruptRef = &vblProc;
+        armVbl();
+        return kIOReturnSuccess;
+    }
+    IOReturn unregisterInterrupt(void *ref) override {
+        if (ref == &connectProc) return kIOReturnSuccess;
+        if (ref != &vblProc) return kIOReturnBadArgument;
+        __atomic_store_n(&vblProc, static_cast<IOFBInterruptProc>(nullptr), __ATOMIC_RELEASE);
+        if (vblTimer) thread_call_cancel(vblTimer); // kept allocated: a running call may still hold it
+        return kIOReturnSuccess;
+    }
+    IOReturn setInterruptState(void *ref, UInt32 state) override {
+        if (ref == &connectProc) return kIOReturnSuccess;
+        if (ref != &vblProc) return kIOReturnBadArgument;
+        __atomic_store_n(&vblEnabled, state != 0, __ATOMIC_RELEASE);
+        return kIOReturnSuccess;
+    }
+};
+OSDefineMetaClassAndStructors(NVDA, IOFramebuffer)
+
+// ---- Ask: records what a running framebuffer answers, getters only. Off unless tvkscreenask=SECONDS ----
+// It waits that long after loading, so WindowServer has opened the framebuffer.
+class TVKScreenAsk : public IOService {
+    OSDeclareDefaultStructors(TVKScreenAsk)
+    thread_call_t later = nullptr;
+    static void ask(thread_call_param_t p, thread_call_param_t) {
+        TVKScreenAsk *s = static_cast<TVKScreenAsk *>(p);
+        IOFramebuffer *fb = OSDynamicCast(IOFramebuffer, s->getProvider());
+        if (!fb) return;
+        const char *n = fb->getName();
+        IODisplayModeID mode = 0, modes[16] = {};
+        IOIndex depth = 0;
+        const unsigned count = fb->getDisplayModeCount();
+        IOReturn r = fb->getCurrentDisplayMode(&mode, &depth);
+        SAY("ask %s: modes %u current %d depth %d (0x%x) console %d formats %s", n, count, int(mode), int(depth), r,
+            int(fb->isConsoleDevice()), fb->getPixelFormats());
+        if (count && count <= 16 && fb->getDisplayModes(modes) == kIOReturnSuccess)
+            for (unsigned i = 0; i < count; ++i) SAY("ask %s: mode id %d", n, int(modes[i]));
+        IODisplayModeInformation info;
+        bzero(&info, sizeof info);
+        r = fb->getInformationForDisplayMode(mode, &info);
+        SAY("ask %s: info 0x%x %ux%u refresh %u maxdepth %d flags 0x%x", n, r, unsigned(info.nominalWidth),
+            unsigned(info.nominalHeight), unsigned(info.refreshRate), int(info.maxDepthIndex), unsigned(info.flags));
+        IOPixelInformation p2;
+        bzero(&p2, sizeof p2);
+        r = fb->getPixelInformation(mode, depth, kIOFBSystemAperture, &p2);
+        SAY("ask %s: pixels 0x%x %ux%u row %u plane %u bpp %u type %u flags 0x%x masks %x %x %x format %.64s", n, r,
+            unsigned(p2.activeWidth), unsigned(p2.activeHeight), unsigned(p2.bytesPerRow), unsigned(p2.bytesPerPlane),
+            unsigned(p2.bitsPerPixel), unsigned(p2.pixelType), unsigned(p2.flags), unsigned(p2.componentMasks[0]),
+            unsigned(p2.componentMasks[1]), unsigned(p2.componentMasks[2]), p2.pixelFormat);
+        IOTimingInformation t;
+        bzero(&t, sizeof t);
+        r = fb->getTimingInfoForDisplayMode(mode, &t);
+        SAY("ask %s: timing 0x%x id 0x%x flags 0x%x clock %llu", n, r, unsigned(t.appleTimingID), unsigned(t.flags),
+            (unsigned long long)t.detailedInfo.v2.pixelClock);
+        for (int which = 0; which < 2; ++which) {
+            IODeviceMemory *m = which ? fb->getVRAMRange() : fb->getApertureRange(kIOFBSystemAperture);
+            SAY("ask %s: %s %llx length %llu", n, which ? "vram" : "aperture",
+                m ? (unsigned long long)m->getPhysicalAddress() : 0, m ? (unsigned long long)m->getLength() : 0);
+            if (m) m->release();
+        }
+        SAY("ask %s: connections %u", n, unsigned(fb->getConnectionCount()));
+        const IOSelect wanted[2] = { kConnectionEnable, kConnectionFlags };
+        for (IOSelect a : wanted) {
+            uintptr_t value = 0;
+            r = fb->getAttributeForConnection(0, a, &value);
+            SAY("ask %s: connection attribute 0x%x -> 0x%x value 0x%lx", n, unsigned(a), r, (unsigned long)value);
+        }
+    }
+
+public:
+    bool start(IOService *provider) override {
+        const int seconds = argument("tvkscreenask");
+        if (argument("tvkoff") == 1 || seconds < 1 || seconds > 3600 || !IOService::start(provider)) return false;
+        later = thread_call_allocate(ask, this);
+        if (!later) return false;
+        SAY("ask %s: in %d s", provider->getName(), seconds);
+        uint64_t when;
+        clock_interval_to_deadline(uint32_t(seconds), kSecondScale, &when);
+        thread_call_enter_delayed(later, when);
+        return true;
+    }
+};
+OSDefineMetaClassAndStructors(TVKScreenAsk, IOService)

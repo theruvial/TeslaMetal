@@ -1,23 +1,25 @@
 // Parts copyright (c) 2026 NullMoth Systems. Changed for TeslaMetal, December 2026.
 // SPDX-License-Identifier: GPL-3.0-only
 // Copies WindowServer's finished frames onto the picture the firmware set up.
-// The copy is done by the CPU. That is slow, but it touches no display register,
-// no screen mode and no clock.
+// The CPU path is the default. Present.inc coordinates optional TVKGPU copies.
 // Adapted from NullMoth Systems' NVDisplayPipe::performTransaction
 // (nvrm-accel.cpp:1491 at 9b26f256, 2026-12-18). SPDX-License-Identifier: GPL-3.0-only
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <kern/thread_call.h>
+#include <kern/clock.h>
 #include <kern/task.h>
 #include <sys/systm.h>
 #include <IOKit/graphics/IOFramebuffer.h>
 #include "Display.h"
+#include "Pointer.h"
 #include "Frame.h"
 #include "Rows.h"
 #include "Pick.h"
 #include "Strokes.h"
 #include "Beam.h"
+#include "Fallback.h"
 
 int tvkPipeLevel = 0;
 int tvkConnected = 0;
@@ -55,6 +57,7 @@ public:
 class IOAccelDisplayPipeTransaction2 {
 public:
     IOSurface *getPlaneIOSurface(unsigned int, unsigned int) const;
+    OSObject *getPlaneResource(unsigned int, unsigned int) const;
 };
 
 // Transactions arrive with every frame, so each place logs only its first few.
@@ -140,11 +143,127 @@ static struct {
     IOPixelInformation info;
 } frames;
 
+// tvkscan=1: answer the framebuffer question. Cleared for the rest of the boot by scanOff.
+int tvkScan;
+IOService *tvkScanService; // carries the property the plug-in reads
+static TVKFallback scanState; // under frames.lock
+static thread_call_t scanTimer;
+static inline bool scanning() { return __atomic_load_n(&tvkScan, __ATOMIC_ACQUIRE) != 0; }
+static uint64_t nanoseconds() {
+    uint64_t now, ns;
+    clock_get_uptime(&now);
+    absolutetime_to_nanoseconds(now, &ns);
+    return ns;
+}
+
+// ---- the mouse pointer (Pointer.h) ----
+// panelLock: whoever writes the panel, and the copy of what lies there without the pointer. imageLock: the pointer's
+// image. spot: its place, set from macOS's pointer code, which must not wait. Taken in that order.
+static IOLock *panelLock, *imageLock;
+static IOSimpleLock *spot;
+static thread_call_t pointerCall;
+static uint8_t *shown;
+static bool shownValid;
+static TVKPart pointerDrawn;
+static uint32_t *pointerPixels, pointerSeen, pointerImages; // images counted under imageLock, seen under panelLock
+static TVKPointerView pointerNow;
+
+static TVKPointerView pointerView() { // imageLock held
+    const auto was = IOSimpleLockLockDisableInterrupt(spot);
+    TVKPointerView v = pointerNow;
+    IOSimpleLockUnlockEnableInterrupt(spot, was);
+    return v;
+}
+static bool pointerReady; // all or nothing, kept until a restart
+#include "Present.inc"
+static void paintPart(const TVKPart &r, const TVKPointerView &v) { // panelLock and imageLock held
+    static uint32_t line[TVK_W];
+    const auto dst = reinterpret_cast<uint8_t *>(picture->getVirtualAddress());
+    if (r.empty()) return;
+    const size_t bytes = size_t(r.r - r.l) * 4;
+    for (int y = r.t; y < r.b; ++y) {
+        __builtin_memcpy(line, shown + y * TVK_ROW + r.l * 4, bytes);
+        tvkPointerRow(line, y, r.l, r.r, v);
+        __builtin_memcpy(dst + y * frames.info.bytesPerRow + r.l * 4, line, bytes);
+    }
+}
+static void pointerPaint(thread_call_param_t, thread_call_param_t) {
+    IOLockLock(panelLock);
+    if (away) placePointer(false);
+    else if (shownValid) {
+        IOLockLock(imageLock);
+        const TVKPointerView v = pointerView();
+        const TVKPart now = tvkPointerRect(v, TVK_W, TVK_H), old = pointerDrawn;
+        if (!now.same(old) || pointerSeen != pointerImages) {
+            if (now.meets(old)) paintPart(tvkUnion(now, old), v);
+            else { paintPart(now, v); paintPart(old, v); } // the new one first, so it is never missing
+            pointerDrawn = now;
+            pointerSeen = pointerImages;
+        }
+        IOLockUnlock(imageLock);
+    }
+    IOLockUnlock(panelLock);
+}
+static void pointerImage(const uint32_t *pixels, unsigned w, unsigned h) {
+    const bool ok = pixels && w && h && w <= TVK_POINTER && h <= TVK_POINTER;
+    IOLockLock(imageLock);
+    if (ok) __builtin_memcpy(pointerPixels, pixels, size_t(w) * h * 4);
+    const auto was = IOSimpleLockLockDisableInterrupt(spot);
+    pointerNow.pixels = ok ? pointerPixels : nullptr;
+    pointerNow.w = ok ? int(w) : 0;
+    pointerNow.h = ok ? int(h) : 0;
+    IOSimpleLockUnlockEnableInterrupt(spot, was);
+    ++pointerImages;
+    IOLockUnlock(imageLock);
+    thread_call_enter(pointerCall);
+}
+static void pointerMove(int x, int y, bool visible) {
+    const auto was = IOSimpleLockLockDisableInterrupt(spot);
+    pointerNow.x = x;
+    pointerNow.y = y;
+    pointerNow.visible = visible;
+    IOSimpleLockUnlockEnableInterrupt(spot, was);
+    thread_call_enter(pointerCall);
+}
+static void pointerStart() {
+    if (pointerReady) return;
+    panelLock = IOLockAlloc();
+    imageLock = IOLockAlloc();
+    spot = IOSimpleLockAlloc();
+    pointerCall = thread_call_allocate(pointerPaint, nullptr);
+    pointerPixels = static_cast<uint32_t *>(IOMalloc(TVK_POINTER * TVK_POINTER * 4));
+    shown = static_cast<uint8_t *>(IOMalloc(TVK_SIZE + TVK_ROW));
+    pointerReady = panelLock && imageLock && spot && pointerCall && pointerPixels && shown;
+    IOLog("TVKAccel pointer: %s\n", pointerReady ? "ready" : "no memory for it");
+}
+// With the desktop on the processor again, macOS draws the pointer itself.
+void tvkPointerConnect(bool on) {
+    static TVKPointerSink sink = { pointerImage, pointerMove };
+    if (!tvkScreen) return;
+    const OSSymbol *name = OSSymbol::withCString("TVKPointerSink");
+    if (!name) return;
+    const IOReturn r = tvkScreen->callPlatformFunction(name, false, on && pointerReady ? &sink : nullptr, nullptr, nullptr, nullptr);
+    name->release();
+    IOLog("TVKAccel pointer: ours %d (0x%x)\n", on && pointerReady, r);
+}
+// The processor's own picture is going to the panel: there is no clean copy to repaint the pointer from.
+static void panelTaken() {
+    if (!pointerReady) return;
+    IOLockLock(panelLock);
+    shownValid = false;
+    IOLockUnlock(panelLock);
+}
+
 static void showWorker(thread_call_param_t, thread_call_param_t);
+static void scanTimeout(thread_call_param_t, thread_call_param_t);
 bool tvkFramesStart() {
     if (tvkPipeLevel != 2) return true;
+    pointerStart();
+    tvkStartReady();
     if (!frames.lock) frames.lock = IOLockAlloc();
     if (!frames.worker) frames.worker = thread_call_allocate(showWorker, nullptr);
+    if (scanning() && !scanTimer) scanTimer = thread_call_allocate(scanTimeout, nullptr);
+    if (scanning() && !scanTimer) __atomic_store_n(&tvkScan, 0, __ATOMIC_RELEASE); // no fallback, no experiment
     return frames.lock && frames.worker;
 }
 
@@ -177,6 +296,7 @@ IOReturn tvkPanelTrial(uint64_t which) {
 
 bool tvkPanelAnswer(unsigned which, unsigned index, bool base) {
     if (index || !frames.lock || tvkPipeLevel != 2 || !tvkLive()) return base;
+    if (__atomic_load_n(&tvkScan, __ATOMIC_ACQUIRE) == 2) return true; // tvkscan=2: the screen's resource is given, so its mode is ours
     IOLockLock(frames.lock);
     bool probe = frames.trial == which && !frames.answered;
     if (probe) {
@@ -187,6 +307,55 @@ bool tvkPanelAnswer(unsigned which, unsigned index, bool base) {
     IOLockUnlock(frames.lock);
     if (probe) IOLog("TVKAccel panel query %u base %d used %d\n", which, base, use);
     return base || use;
+}
+
+static void scanArm() {
+    uint64_t deadline;
+    clock_interval_to_deadline(20, kSecondScale, &deadline);
+    thread_call_enter_delayed(scanTimer, deadline);
+}
+// Back to today's behaviour, once, for the rest of the boot. The answer already given can't be taken back:
+// the next WindowServer asks again and gets none. The newest locked picture is painted again now.
+static void scanOff(const char *why) {
+    if (!__atomic_exchange_n(&tvkScan, 0, __ATOMIC_ACQ_REL)) return;
+    tvkPresentOff();
+    IOLog("TVKAccel scan: OFF, %s. The old way until the next restart\n", why);
+    if (tvkScanService) tvkScanService->removeProperty("TVKPanelStore");
+    IOLockLock(frames.lock);
+    ++frames.history;
+    if (frames.latest >= 0 && !tvkPresentMode) frames.again = true;
+    IOLockUnlock(frames.lock);
+    thread_call_enter(frames.worker);
+}
+// A picture is on its way to the panel, or one failed to get there.
+static void scanOwes() {
+    if (!scanning()) return;
+    IOLockLock(frames.lock);
+    const bool first = !scanState.owed;
+    if (first) scanState.owed = nanoseconds();
+    IOLockUnlock(frames.lock);
+    if (first) scanArm();
+}
+static void scanPaid() {
+    IOLockLock(frames.lock);
+    scanState.owed = 0;
+    IOLockUnlock(frames.lock);
+}
+static void scanTimeout(thread_call_param_t, thread_call_param_t) {
+    IOLockLock(frames.lock);
+    const bool late = tvkOverdue(scanState, nanoseconds()), owed = scanState.owed != 0;
+    IOLockUnlock(frames.lock);
+    if (late) scanOff("no picture copied in 20 s");
+    else if (owed) scanArm(); // paid and owed again since this call was set
+}
+void tvkScanServer(int pid) {
+    if (!scanning() || !frames.lock) return;
+    IOLockLock(frames.lock);
+    const bool fresh = pid != scanState.pid[0];
+    const bool twice = tvkServerStarted(scanState, pid, nanoseconds());
+    IOLockUnlock(frames.lock);
+    if (fresh) IOLog("TVKAccel scan: WindowServer %d is here\n", pid);
+    if (twice) scanOff("WindowServer restarted twice within a minute");
 }
 
 // The aperture still belongs to the fixed boot mode. A mode notification
@@ -636,6 +805,7 @@ static void countScan(const TVKScan &scan, unsigned from, uint64_t start, uint64
 static void copyFrame(int from, int previous, const TVKDamage &dirty, bool compare) {
     const auto src = frames.slots[from].pixels;
     const auto old = previous < 0 ? nullptr : frames.slots[previous].pixels;
+    panelTaken();
     const auto dst = reinterpret_cast<uint8_t *>(picture->getVirtualAddress());
     uint64_t start, end, elapsed;
     clock_get_uptime(&start);
@@ -674,6 +844,9 @@ static void copyFrame(int from, int previous, const TVKDamage &dirty, bool compa
     }
 }
 
+static struct {
+    unsigned seen, copied, failed, resource, own, empty;
+} transactions; // counts for the log only
 static IOReturn stagePicture(IOSurface *, uint64_t, bool, unsigned active = 0);
 extern "C" void *_ZN13IOSurfaceRoot13lookupSurfaceEjP4task(void *root, unsigned int id, task_t task);
 static IOService *surfaceRoot() {
@@ -715,6 +888,7 @@ static unsigned long long samplePicture(IOSurface *s) {
 // Startup fallback only. The single display writer owns the picker.
 // A lookup is a hint. Revalidate and stage all rows before touching the aperture.
 static void fallbackPicture(task_t owner, uint64_t epoch) {
+    if (drainPresent() != kIOReturnSuccess) return;
     static TVKPick pick;
     static uint64_t previous;
     if (epoch != previous) {
@@ -737,6 +911,7 @@ static void fallbackPicture(task_t owner, uint64_t epoch) {
     if (s) {
         IOReturn result = stagePicture(s, epoch, true);
         SCREENLOG("shared fallback 0x%x -> 0x%x", choice, result);
+        if (result == kIOReturnSuccess && scanning()) scanPaid();
         reinterpret_cast<OSObject *>(s)->release();
     }
 }
@@ -809,8 +984,8 @@ static void showWorker(thread_call_param_t, thread_call_param_t) {
     IOLockLock(frames.lock);
     const int from = frames.mapped && frames.again ? frames.latest : -1;
     const auto epoch = frames.epoch;
-    task_t fallback = frames.mapped && frames.again && !frames.locked ? frames.owner : nullptr;
-    if (fallback) task_reference(fallback);
+    task_t search = frames.mapped && frames.again && !frames.locked ? frames.owner : nullptr;
+    if (search) task_reference(search);
     frames.reading = from;
     const auto history = frames.history;
     const int previous = frames.displayedHistory == history ? frames.displayed : -1;
@@ -822,6 +997,16 @@ static void showWorker(thread_call_param_t, thread_call_param_t) {
     frames.again = false;
     IOLockUnlock(frames.lock);
     if (from >= 0) {
+        if (drainPresent() != kIOReturnSuccess) {
+            IOLockLock(frames.lock);
+            frames.reading = -1;
+            frames.displayed = -1;
+            frames.outgoing.all();
+            IOLockUnlock(frames.lock);
+            dropped("display retirement");
+            finishDisplay();
+            return;
+        }
         SCREENLOG("locked frame selected");
         copyFrame(from, previous, dirty, compare);
         IOLockLock(frames.lock);
@@ -830,18 +1015,61 @@ static void showWorker(thread_call_param_t, thread_call_param_t) {
         frames.displayedHistory = history;
         frames.reading = -1;
         IOLockUnlock(frames.lock);
-    } else if (fallback) {
-        fallbackPicture(fallback, epoch);
-        task_deallocate(fallback);
+        if (scanning()) {
+            scanPaid();
+            if (transactions.copied) {
+                static TVKBurst burst;
+                if (tvkBurst(&burst, 2)) IOLog("TVKAccel scan: a locked picture was copied after transactions\n");
+            }
+        }
+    } else if (search) {
+        fallbackPicture(search, epoch);
+        task_deallocate(search);
     } else if (!frames.mapped) dropped("screen unavailable");
     finishDisplay();
 }
 
 // The transaction supplies a live IOSurface, unlike the locked snapshot.
 // Verify bottom-up before the first write. This catches changes, not a fence.
+// While tvkTrace is on: one line a second about the pictures the chip put together, for speed tests.
+static void pictureSpeed(uint64_t began, uint64_t staged, bool ok, unsigned rows) {
+    static uint64_t since, read, write, worst, last;
+    static unsigned count, bad, wrote, late;
+    if (__atomic_load_n(&tvkTrace, __ATOMIC_ACQUIRE) <= 0) { since = 0; return; }
+    const uint64_t end = nanoseconds();
+    if (!since) { since = end; count = bad = wrote = late = 0; read = write = worst = 0; last = end; return; }
+    ok ? ++count : ++bad;
+    if (ok) { read += staged - began; write += end - staged; wrote += rows; }
+    if (ok && end - last > worst) worst = end - last;
+    if (ok && end - last > 25000000ull) ++late; // a refresh missed
+    if (ok) last = end;
+    if (end - since < 1000000000ull) return;
+    const unsigned n = count ? count : 1;
+    IOLog("TVKAccel speed: %u pictures %u refused in %llu ms, read %llu us write %llu us rows %u, longest gap %llu ms, late %u\n",
+          count, bad, (end - since) / 1000000, read / n / 1000, write / n / 1000, wrote / n, worst / 1000000, late);
+    switchCount();
+    since = end; count = bad = wrote = late = 0; read = write = worst = 0;
+}
+// Recent IOSurface IDs guide Lazy.inc. TVKGPU checks descriptor identity independently.
+// Published when a new one appears. Transactions come one at a time from the pipe's own thread.
+IOService *tvkNode;
+static void rememberShown(uint32_t number) {
+    static uint32_t shown[8];
+    static unsigned next;
+    for (uint32_t one : shown) if (one == number) return;
+    shown[next++ % 8] = number;
+    if (tvkNode) tvkNode->setProperty("TVKShown", shown, sizeof(shown));
+}
 static IOReturn copyPicture(IOSurface *s) {
     if (!frames.lock) return kIOReturnNotReady;
+    rememberShown(s->getSurfaceID());
     IOLockLock(frames.lock);
+    // A composed frame is not thrown away because the other path is writing: that takes a few ms.
+    for (unsigned waited = 0; (scanning() || tvkPresentMode) && frames.busy && waited < 40; ++waited) {
+        IOLockUnlock(frames.lock);
+        IOSleep(1);
+        IOLockLock(frames.lock);
+    }
     if (frames.busy) {
         frames.trial = 0;
         IOLockUnlock(frames.lock);
@@ -852,11 +1080,17 @@ static IOReturn copyPicture(IOSurface *s) {
     if (frames.trial && trialExpired()) frames.trial = 0;
     const unsigned active = frames.answered ? frames.trial : 0;
     const auto epoch = frames.epoch;
+    // A locked picture still waiting is older than this one and must not land on top of it. One that is
+    // swapped during this copy is newer, and sets the flag again.
+    const bool older = (scanning() || tvkPresentMode) && frames.again;
+    if (older) frames.again = false;
     IOLockUnlock(frames.lock);
     struct Guard { ~Guard() { finishDisplay(); } } guard;
     const auto result = stagePicture(s, epoch, false, active);
     IOLockLock(frames.lock);
     frames.trial = 0;
+    if (older && result != kIOReturnSuccess && !tvkPresentMode) frames.again = true;
+    if ((scanning() || tvkPresentMode) && result == kIOReturnSuccess) frames.locked = true; // the startup search must not guess over it
     IOLockUnlock(frames.lock);
     static TVKBurst burst;
     if (active || (__atomic_load_n(&tvkTrace, __ATOMIC_ACQUIRE) > 0 && tvkBurst(&burst, 3)))
@@ -866,27 +1100,54 @@ static IOReturn copyPicture(IOSurface *s) {
 }
 
 static IOReturn stagePicture(IOSurface *s, uint64_t epoch, bool fallback, unsigned active) {
-    if (!frames.mapped) return kIOReturnNotReady;
+    if (!frames.mapped) {
+        auto rc = drainPresent();
+        return rc == kIOReturnSuccess ? kIOReturnNotReady : rc;
+    }
     const auto &i = frames.info;
     auto frame = s->getMemoryDescriptor();
     const auto pitch = s->getBytesPerRow();
     if (!frame || tvkFrameProblem(s->getPixelFormat(), s->getWidth(), s->getHeight(), pitch, frame->getLength(),
-        i.activeWidth, i.activeHeight, i.bytesPerRow, i.bitsPerPixel, picture->getLength())) return kIOReturnUnsupported;
+        i.activeWidth, i.activeHeight, i.bytesPerRow, i.bitsPerPixel, picture->getLength())) {
+        auto rc = drainPresent();
+        return rc == kIOReturnSuccess ? kIOReturnUnsupported : rc;
+    }
     static uint8_t *snapshot;
+    const uint64_t began = nanoseconds();
+    if (tvkPresentMode) {
+        IOLockLock(frames.lock);
+        bool current = frames.epoch == epoch;
+        IOLockUnlock(frames.lock);
+        if (!current) return kIOReturnBusy;
+        auto rc = tryPresent(s, !fallback && !active && i.bytesPerRow == 8192);
+        if (rc == kIOReturnSuccess) {
+            IOLockLock(frames.lock);
+            frames.displayed = -1; // next locked swap must redraw every row
+            IOLockUnlock(frames.lock);
+            pictureSpeed(began, nanoseconds(), true, TVK_H);
+            return rc;
+        }
+        if (rc != kIOReturnUnsupported) return rc;
+    }
     if (!snapshot) snapshot = static_cast<uint8_t *>(IOMalloc(TVK_SIZE + TVK_ROW));
     if (!snapshot) return kIOReturnNoMemory;
     if (frame->prepare() != kIOReturnSuccess) return kIOReturnVMError;
     IOReturn result = kIOReturnSuccess;
-    for (unsigned y = 0; y < TVK_H; ++y)
+    if (pitch == TVK_ROW) {
+        if (frame->readBytes(0, snapshot, TVK_SIZE) != TVK_SIZE) result = kIOReturnIOError;
+    } else for (unsigned y = 0; y < TVK_H; ++y)
         if (frame->readBytes(y * pitch, snapshot + y * TVK_ROW, TVK_ROW) != TVK_ROW) {
             result = kIOReturnIOError;
             break;
         }
     // TVKMetal linearizes the image before publishing the store. The
     // reverse pass catches reuse during staging, not an unfinished fence.
+    // Not for a picture the chip composed: its store is finished before the transaction, and reading twice cost
+    // 2.6 ms of every frame (2026-12-30).
+    const bool twice = fallback || active || scanning();
     bool hasColor = false;
     auto check = snapshot + TVK_SIZE;
-    for (unsigned y = TVK_H; result == kIOReturnSuccess && y--;) {
+    for (unsigned y = TVK_H; twice && result == kIOReturnSuccess && y--;) {
         if (frame->readBytes(y * pitch, check, TVK_ROW) != TVK_ROW) result = kIOReturnIOError;
         else if (!tvkSameRow(check, snapshot + y * TVK_ROW, TVK_ROW)) result = kIOReturnBusy;
         if (active && !hasColor) {
@@ -905,11 +1166,92 @@ static IOReturn stagePicture(IOSurface *s, uint64_t epoch, bool fallback, unsign
         result = kIOReturnNotReady;
     if (result == kIOReturnSuccess) frames.displayed = -1;
     IOLockUnlock(frames.lock);
-    if (result != kIOReturnSuccess) { dropped("transaction"); return result; }
-    auto dst = reinterpret_cast<uint8_t *>(picture->getVirtualAddress());
-    for (unsigned y = 0; y < TVK_H; ++y)
-        __builtin_memcpy(dst + y * i.bytesPerRow, snapshot + y * TVK_ROW, TVK_ROW);
+    const uint64_t staged = nanoseconds();
+    if (result != kIOReturnSuccess) { pictureSpeed(began, staged, false, 0); dropped("transaction"); return result; }
+    if (!fallback && scanning()) {
+        TVKDamage all = {};
+        all.all();
+        waitForBeam(all);
+    }
+    if (!pointerReady) {
+        auto dst = reinterpret_cast<uint8_t *>(picture->getVirtualAddress());
+        for (unsigned y = 0; y < TVK_H; ++y)
+            __builtin_memcpy(dst + y * i.bytesPerRow, snapshot + y * TVK_ROW, TVK_ROW);
+        return result;
+    }
+    IOLockLock(panelLock);
+    auto old = shown;
+    shown = snapshot;
+    snapshot = old;
+    IOLockLock(imageLock);
+    const TVKPointerView v = pointerView();
+    // Only what differs from what lies there: writing to the panel's memory is the slowest step. snapshot now holds the
+    // picture before this one. Rows under the old and the new pointer are written again below.
+    const TVKPart now = tvkPointerRect(v, TVK_W, TVK_H), before = pointerDrawn;
+    unsigned rows = 0;
+    for (int y = 0; y < TVK_H;) {
+        const auto changed = [&](int at) {
+            return !shownValid || !tvkSameRow(shown + at * TVK_ROW, snapshot + at * TVK_ROW, TVK_ROW);
+        };
+        if (!changed(y)) { ++y; continue; }
+        const int from = y;
+        while (y < TVK_H && changed(y)) ++y;
+        paintPart({ 0, from, TVK_W, y }, v);
+        rows += y - from;
+    }
+    if (!now.same(before) || pointerSeen != pointerImages) { paintPart(now, v); paintPart(before, v); }
+    pointerDrawn = now;
+    pointerSeen = pointerImages;
+    shownValid = true;
+    IOLockUnlock(imageLock);
+    screenHome();
+    IOLockUnlock(panelLock);
+    pictureSpeed(began, staged, true, rows);
     return result;
+}
+
+// A composed frame under tvkscan=1. A surface still changing is read again. Whatever fails is owed.
+static IOReturn copyScanned(IOSurface *s) {
+    if (!transactions.seen++)
+        IOLog("TVKAccel scan: first transaction, surface %u %llux%llu row %llu format %08x\n", s->getSurfaceID(),
+              (unsigned long long)s->getWidth(), (unsigned long long)s->getHeight(),
+              (unsigned long long)s->getBytesPerRow(), s->getPixelFormat());
+    IOReturn result = copyPicture(s);
+    for (unsigned again = 0; result == kIOReturnBusy && again < 3; ++again) {
+        IOSleep(2);
+        result = copyPicture(s);
+    }
+    if (result == kIOReturnSuccess) {
+        ++transactions.copied;
+        scanPaid();
+    } else {
+        ++transactions.failed;
+        scanOwes();
+    }
+    return result;
+}
+// A transaction without an IOSurface. A plane resource is a picture, not an empty update.
+static IOReturn planeWithout(OSObject *resource) {
+    if (!resource) {
+        ++transactions.empty; // a gamma or options change
+        return kIOReturnSuccess;
+    }
+    auto rc = drainPresent();
+    if (rc != kIOReturnSuccess) return rc;
+    if (tvkIsScanout(resource)) {
+        ++transactions.own; // the screen's own picture: it is there already
+        return kIOReturnSuccess;
+    }
+    ++transactions.resource;
+    scanOwes();
+    return kIOReturnUnsupported;
+}
+static void countTransactions() {
+    static TVKBurst burst;
+    if (tvkBurst(&burst, 1))
+        IOLog("TVKAccel scan: transactions with a surface %u, copied %u, failed %u; plane resource %u, screen's own %u, empty %u\n",
+              transactions.seen, transactions.copied, transactions.failed, transactions.resource,
+              transactions.own, transactions.empty);
 }
 
 // Runs on the asking program's thread. Reading the panel's memory is slow and takes no lock, so a frame may change halfway.
@@ -925,17 +1267,24 @@ IOReturn tvkPhoto(uint64_t address) {
     const auto from = reinterpret_cast<const uint8_t *>(picture->getVirtualAddress());
     int bad = 0;
     for (unsigned y = 0; y < TVK_H && !bad; ++y) {
-        __builtin_memcpy(row, from + y * frames.info.bytesPerRow, TVK_ROW);
+        const int place = __atomic_load_n(&away, __ATOMIC_ACQUIRE) ? newest : -1;
+        if (place < 0) __builtin_memcpy(row, from + y * frames.info.bytesPerRow, TVK_ROW);
+        else for (unsigned x = 0; x < TVK_W; ++x)
+            reinterpret_cast<uint32_t *>(row)[x] = *reinterpret_cast<volatile uint32_t *>(placeBase(place) + tvkPlaceAt(x, y));
         bad = copyout(row, user_addr_t(address + y * TVK_ROW), TVK_ROW);
     }
     IOFree(row, TVK_ROW);
     return bad ? kIOReturnVMError : kIOReturnSuccess;
 }
 
+TVKDisplayPipe *tvkFirstPipe; // lives until a restart: the screen is never disconnected
 bool TVKDisplayPipe::init(IOGraphicsAccelerator2 *accel, IOAccelDisplayMachine *machine,
                           IOFramebuffer *fb, unsigned int at) {
+    if (at || (tvkFirstPipe && tvkFirstPipe != this)) tvkPresentOff();
     index = at;
     screen = fb;
+    owner = accel;
+    if (!at) { tvkScanService = accel; tvkFirstPipe = this; }
     TVKSTEP("pipe init: calling IOAccelLegacyDisplayPipe::init");
     bool ok = IOAccelLegacyDisplayPipe::init(accel, machine, fb, at);
     if (ok && !at) {
@@ -943,18 +1292,53 @@ bool TVKDisplayPipe::init(IOGraphicsAccelerator2 *accel, IOAccelDisplayMachine *
         if (tvkPipeLevel == 2 && frames.worker) thread_call_enter(frames.worker);
     }
     PIPELOG("init framebuffer %s -> %d", fb ? fb->getName() : "(none)", ok);
+    tvkStartSee();
     return ok;
 }
 
-IOAccelMemory *TVKDisplayPipe::initFramebufferResource(unsigned int at, IOAccelResource2 *) {
+// Hand out the screen's memory. Without it the pipe never goes active and macOS answers kIOReturnNotReady to every
+// picture the chip put together (2026-12-30 10:08). poke 7 turns it off.
+int tvkGive = 1;
+IOAccelMemory *TVKDisplayPipe::initFramebufferResource(unsigned int at, IOAccelResource2 *resource) {
     // nullptr is the family's own default: it gets no memory object for the
     // screen. The swap worker copies the locked picture.
-    PIPELOG("framebuffer resource %u asked for, none given", at);
-    return nullptr;
+    tvkStartSee();
+    if ((!scanning() && !__atomic_load_n(&tvkGive, __ATOMIC_ACQUIRE)) || at || index || !resource) {
+        PIPELOG("framebuffer resource %u asked for, none given", at);
+        return nullptr;
+    }
+    IOLockLock(frames.lock);
+    const bool mapped = frames.mapped;
+    const unsigned row = mapped ? frames.info.bytesPerRow : 0;
+    IOLockUnlock(frames.lock);
+    // The window the copy writes through, as the framebuffer driver describes it. Stolen memory behind it is
+    // block-linear (display storage 0x8003 or 0x8000), so its own address is not a picture in rows.
+    IOByteCount length = 0;
+    const unsigned long long base = mapped ? picture->getPhysicalSegment(0, &length) : 0;
+    const unsigned long long bytes = (unsigned long long)row * TVK_H;
+    if (!base || !bytes || length < bytes || picture->getLength() < bytes) {
+        IOLog("TVKAccel scan: framebuffer resource NOT given, mapped %d base 0x%llx contiguous %llu of %llu\n",
+              mapped, base, (unsigned long long)length, bytes);
+        return nullptr;
+    }
+    IOAccelMemory *memory = tvkScanoutMemory(owner, resource, base, bytes, row);
+    IOLog("TVKAccel scan: framebuffer resource %s, window 0x%llx row %u bytes %llu\n",
+          memory ? "GIVEN" : "could not be made", base, row, bytes);
+    if (memory) scanOwes();
+    return memory;
+}
+
+// Log only. The two flags NullMoth prints when a pipe takes no pictures (nvrm-accel.cpp:632), at the offsets it uses.
+// They come from newer macOS versions, so the values are a hint here, not proof.
+void TVKDisplayPipe::report(const char *when) {
+    if (OSTypeID(IOAccelLegacyDisplayPipe)->getClassSize() <= 0x298) return;
+    auto p = reinterpret_cast<const volatile uint8_t *>(this);
+    IOLog("TVKAccel gates %s: pipe %u active %u, defer %u\n", when, index, p[0x298], p[0x282]);
 }
 
 IOReturn TVKDisplayPipe::validateTransaction(IOAccelDisplayPipeTransaction2 *txn) {
     PIPELOG("validate");
+    STARTLOG(6, "pipe %u validate, transaction given %d", index, txn != nullptr);
     if (tvkPipeLevel < 2) return IOAccelLegacyDisplayPipe::validateTransaction(txn);
     return kIOReturnSuccess;
 }
@@ -966,17 +1350,26 @@ bool TVKDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *txn) 
 
 IOReturn TVKDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn) {
     PIPELOG("perform");
+    STARTLOG(6, "pipe %u perform, transaction given %d", index, txn != nullptr);
     if (tvkPipeLevel < 2) return IOAccelLegacyDisplayPipe::performTransaction(txn);
     return copyFrame(txn);
 }
 
 IOReturn TVKDisplayPipe::copyFrame(IOAccelDisplayPipeTransaction2 *txn) {
     if (!txn || !screen) return kIOReturnBadArgument;
+    if (index && tvkPresentMode) {
+        auto rc = tvkPresentOff();
+        if (rc != kIOReturnSuccess) return rc;
+    }
     IOSurface *s = txn->getPlaneIOSurface(0, 0);
-    return s ? copyPicture(s) : kIOReturnSuccess; // a gamma or options change carries no picture
+    if (!scanning()) return s ? copyPicture(s) : kIOReturnSuccess; // a gamma or options change carries no picture
+    const IOReturn result = s ? copyScanned(s) : planeWithout(txn->getPlaneResource(0, 0));
+    countTransactions();
+    return result;
 }
 
 void TVKDisplayPipe::free() {
+    tvkPresentOff();
     IOAccelLegacyDisplayPipe::free();
 }
 OSDefineMetaClassAndStructors(TVKDisplayPipe, IOAccelLegacyDisplayPipe)
@@ -1005,24 +1398,152 @@ void tvkOfferFramebuffers(IOService *card, IOAccelDisplayMachine *machine) {
 
 // Logged first and called last, because the kit calls some of these void that
 // return a result; a tail call leaves it alone.
-void TVKDisplayPipe::enableVBLInterrupt() { PIPELOG("wants the vertical blank"); IOAccelLegacyDisplayPipe::enableVBLInterrupt(); }
-void TVKDisplayPipe::enableTransactionInterrupt() { PIPELOG("wants the transaction interrupt"); IOAccelLegacyDisplayPipe::enableTransactionInterrupt(); }
-OSObject *TVKDisplayPipe::newDisplayPipeTransaction() { PIPELOG("new transaction"); return IOAccelLegacyDisplayPipe::newDisplayPipeTransaction(); }
-void TVKDisplayPipe::submitTransaction(IOAccelDisplayPipeTransaction2 *txn) { PIPELOG("submit"); IOAccelLegacyDisplayPipe::submitTransaction(txn); }
-void TVKDisplayPipe::beginTransaction(IOAccelEvent *event) { PIPELOG("begin"); IOAccelLegacyDisplayPipe::beginTransaction(event); }
-void TVKDisplayPipe::signalTransactionComplete(IOAccelEvent *event) { PIPELOG("complete"); IOAccelLegacyDisplayPipe::signalTransactionComplete(event); }
+void TVKDisplayPipe::enableVBLInterrupt() { PIPELOG("wants the vertical blank"); STARTLOG(4, "pipe %u enable vertical blank", index); IOAccelLegacyDisplayPipe::enableVBLInterrupt(); }
+void TVKDisplayPipe::enableTransactionInterrupt() { PIPELOG("wants the transaction interrupt"); STARTLOG(4, "pipe %u enable transaction interrupt", index); IOAccelLegacyDisplayPipe::enableTransactionInterrupt(); }
+OSObject *TVKDisplayPipe::newDisplayPipeTransaction() {
+    PIPELOG("new transaction");
+    OSObject *made = IOAccelLegacyDisplayPipe::newDisplayPipeTransaction();
+    STARTLOG(4, "pipe %u new transaction, given %d", index, made != nullptr);
+    return made;
+}
+void TVKDisplayPipe::submitTransaction(IOAccelDisplayPipeTransaction2 *txn) { PIPELOG("submit"); STARTLOG(4, "pipe %u submit, given %d", index, txn != nullptr); IOAccelLegacyDisplayPipe::submitTransaction(txn); }
+void TVKDisplayPipe::beginTransaction(IOAccelEvent *event) { PIPELOG("begin"); STARTLOG(4, "pipe %u begin transaction", index); IOAccelLegacyDisplayPipe::beginTransaction(event); }
+void TVKDisplayPipe::signalTransactionComplete(IOAccelEvent *event) { PIPELOG("complete"); STARTLOG(4, "pipe %u signal transaction complete", index); IOAccelLegacyDisplayPipe::signalTransactionComplete(event); }
 void TVKDisplayPipe::submitScanoutFlipBuffer(IOAccelEvent *event, unsigned int at, IOAccelResource2 *a, IOAccelResource2 *b) {
     PIPELOG("scanout flip %u, %d %d", at, a != nullptr, b != nullptr);
+    STARTLOG(4, "pipe %u scanout flip %u, given %d %d", index, at, a != nullptr, b != nullptr);
     IOAccelLegacyDisplayPipe::submitScanoutFlipBuffer(event, at, a, b);
 }
 void TVKDisplayPipe::submitFlipBuffer(IOAccelEvent *event, unsigned int at, IOAccelResource2 *a, IOAccelResource2 *b) {
     PIPELOG("flip %u, %d %d", at, a != nullptr, b != nullptr);
+    STARTLOG(4, "pipe %u flip %u, given %d %d", index, at, a != nullptr, b != nullptr);
     IOAccelLegacyDisplayPipe::submitFlipBuffer(event, at, a, b);
 }
-void TVKDisplayPipe::setupFullScreen(IOAccelResource2 *a, IOAccelResource2 *b) { PIPELOG("set up full screen"); IOAccelLegacyDisplayPipe::setupFullScreen(a, b); }
-void TVKDisplayPipe::setupScanout(IOAccelResource2 *a, IOAccelResource2 *b) { PIPELOG("set up scanout"); IOAccelLegacyDisplayPipe::setupScanout(a, b); }
+void TVKDisplayPipe::setupFullScreen(IOAccelResource2 *a, IOAccelResource2 *b) { PIPELOG("set up full screen"); STARTLOG(4, "pipe %u set up full screen, given %d %d", index, a != nullptr, b != nullptr); IOAccelLegacyDisplayPipe::setupFullScreen(a, b); }
+void TVKDisplayPipe::setupScanout(IOAccelResource2 *a, IOAccelResource2 *b) { PIPELOG("set up scanout"); STARTLOG(4, "pipe %u set up scanout, given %d %d", index, a != nullptr, b != nullptr); IOAccelLegacyDisplayPipe::setupScanout(a, b); }
 bool TVKDisplayPipe::isCurrentModeAcceleratorBacked() {
     const bool backed = IOAccelLegacyDisplayPipe::isCurrentModeAcceleratorBacked();
     PIPELOG("mode backed by the accelerator: %d", backed);
-    return tvkPanelAnswer(1, index, backed);
+    const bool answer = tvkPanelAnswer(1, index, backed);
+    tvkStartSee();
+    STARTLOG(8, "pipe %u mode backed: %d -> %d", index, backed, answer);
+    return answer;
+}
+void TVKDisplayPipe::destroyFramebufferResource(unsigned int at, IOAccelResource2 *res) {
+    STARTLOG(4, "pipe %u destroy framebuffer resource %u, given %d", index, at, res != nullptr);
+    IOAccelLegacyDisplayPipe::destroyFramebufferResource(at, res);
+}
+void TVKDisplayPipe::displayModeWillChange() {
+    tvkPresentOff();
+    tvkStartSee();
+    STARTLOG(4, "pipe %u displayModeWillChange", index);
+    IOAccelLegacyDisplayPipe::displayModeWillChange();
+}
+void TVKDisplayPipe::displayModeDidChange() {
+    tvkStartSee();
+    STARTLOG(4, "pipe %u displayModeDidChange", index);
+    IOAccelLegacyDisplayPipe::displayModeDidChange();
+}
+void TVKDisplayPipe::disableVBLInterrupt() {
+    STARTLOG(4, "pipe %u disableVBLInterrupt", index);
+    IOAccelLegacyDisplayPipe::disableVBLInterrupt();
+}
+void TVKDisplayPipe::disableTransactionInterrupt() {
+    STARTLOG(4, "pipe %u disableTransactionInterrupt", index);
+    IOAccelLegacyDisplayPipe::disableTransactionInterrupt();
+}
+void TVKDisplayPipe::framebufferTerminated() {
+    tvkPresentOff();
+    STARTLOG(4, "pipe %u framebufferTerminated", index);
+    IOAccelLegacyDisplayPipe::framebufferTerminated();
+}
+void TVKDisplayPipe::willPowerOff() {
+    tvkPresentOff();
+    STARTLOG(4, "pipe %u willPowerOff", index);
+    IOAccelLegacyDisplayPipe::willPowerOff();
+}
+void TVKDisplayPipe::didPowerOn() {
+    STARTLOG(4, "pipe %u didPowerOn", index);
+    IOAccelLegacyDisplayPipe::didPowerOn();
+}
+void TVKDisplayPipe::framebuffer_will_power_off() {
+    tvkPresentOff();
+    STARTLOG(4, "pipe %u framebuffer_will_power_off", index);
+    IOAccelLegacyDisplayPipe::framebuffer_will_power_off();
+}
+void TVKDisplayPipe::framebuffer_did_power_on() {
+    STARTLOG(4, "pipe %u framebuffer_did_power_on", index);
+    IOAccelLegacyDisplayPipe::framebuffer_did_power_on();
+}
+void TVKDisplayPipe::framebuffer_terminated() {
+    tvkPresentOff();
+    STARTLOG(4, "pipe %u framebuffer_terminated", index);
+    IOAccelLegacyDisplayPipe::framebuffer_terminated();
+}
+void TVKDisplayPipe::copyCapabilities() {
+    STARTLOG(4, "pipe %u copyCapabilities", index);
+    IOAccelLegacyDisplayPipe::copyCapabilities();
+}
+void TVKDisplayPipe::wsaaEnterDefer(int v) {
+    STARTLOG(4, "pipe %u wsaaEnterDefer %d", index, v);
+    IOAccelLegacyDisplayPipe::wsaaEnterDefer(v);
+}
+void TVKDisplayPipe::wsaaWillExitDefer(int v) {
+    STARTLOG(4, "pipe %u wsaaWillExitDefer %d", index, v);
+    IOAccelLegacyDisplayPipe::wsaaWillExitDefer(v);
+}
+void TVKDisplayPipe::wsaaDidExitDefer(int v) {
+    STARTLOG(4, "pipe %u wsaaDidExitDefer %d", index, v);
+    IOAccelLegacyDisplayPipe::wsaaDidExitDefer(v);
+}
+void TVKDisplayPipe::wsaaWillEnterDefer(int v) {
+    STARTLOG(4, "pipe %u wsaaWillEnterDefer %d", index, v);
+    IOAccelLegacyDisplayPipe::wsaaWillEnterDefer(v);
+}
+void TVKDisplayPipe::wsaaDidEnterDefer(int v) {
+    STARTLOG(4, "pipe %u wsaaDidEnterDefer %d", index, v);
+    IOAccelLegacyDisplayPipe::wsaaDidEnterDefer(v);
+}
+void TVKDisplayPipe::getDisplayModePipeScalerSetup(IOAccelDisplayPipeScaler *s) {
+    STARTLOG(4, "pipe %u scaler setup, given %d", index, s != nullptr);
+    IOAccelLegacyDisplayPipe::getDisplayModePipeScalerSetup(s);
+}
+void TVKDisplayPipe::getStampIndex() const {
+    STARTLOG(4, "pipe %u stamp index", index);
+    IOAccelLegacyDisplayPipe::getStampIndex();
+}
+OSObject *TVKDisplayPipe::createWorkLoop() {
+    OSObject *loop = IOAccelLegacyDisplayPipe::createWorkLoop();
+    STARTLOG(4, "pipe %u work loop, given %d", index, loop != nullptr);
+    return loop;
+}
+bool TVKDisplayPipe::initScanoutResource(unsigned int at, IOAccelResource2 *res) {
+    const auto r = IOAccelLegacyDisplayPipe::initScanoutResource(at, res);
+    STARTLOG(4, "pipe %u scanout resource %u, given %d -> %d", index, at, res != nullptr, r);
+    return r;
+}
+void TVKDisplayPipe::destroyScanoutResource(unsigned int at, IOAccelResource2 *res) {
+    STARTLOG(4, "pipe %u destroy scanout resource %u, given %d", index, at, res != nullptr);
+    IOAccelLegacyDisplayPipe::destroyScanoutResource(at, res);
+}
+void TVKDisplayPipe::setStereo(IOAccelStereoMode mode) {
+    STARTLOG(4, "pipe %u stereo mode", index);
+    IOAccelLegacyDisplayPipe::setStereo(mode);
+}
+void TVKDisplayPipe::needsSecondaryFramebufferResources() {
+    STARTLOG(4, "pipe %u asks for secondary framebuffer resources", index);
+    IOAccelLegacyDisplayPipe::needsSecondaryFramebufferResources();
+}
+bool TVKDisplayPipe::isHardwareMirrorOfPipe(IOAccelLegacyDisplayPipe *other) {
+    const auto r = IOAccelLegacyDisplayPipe::isHardwareMirrorOfPipe(other);
+    STARTLOG(4, "pipe %u hardware mirror, other given %d -> %d", index, other != nullptr, r);
+    return r;
+}
+void TVKDisplayPipe::resetFullScreen(IOAccelEvent *e, IOAccelResource2 *a, IOAccelResource2 *b) {
+    STARTLOG(4, "pipe %u resetFullScreen, given %d %d", index, a != nullptr, b != nullptr);
+    IOAccelLegacyDisplayPipe::resetFullScreen(e, a, b);
+}
+void TVKDisplayPipe::resetScanout(IOAccelEvent *e, IOAccelResource2 *a, IOAccelResource2 *b) {
+    STARTLOG(4, "pipe %u resetScanout, given %d %d", index, a != nullptr, b != nullptr);
+    IOAccelLegacyDisplayPipe::resetScanout(e, a, b);
 }

@@ -67,17 +67,20 @@ static BOOL allowed(io_service_t port) {
 // calls itself, so every method the layer implements is overridden here and sent
 // on. Identity (port, registryID) stays with Apple's class.
 static id<MTLDevice> inner;
+static void (*panelStore)(void);
 static void (*setFace)(id<MTLDevice>);
 extern void tvkInstallConstants(Class);
 static void openLayer(Class cls) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         id<MTLDevice> (*create)(void) = dlsym(RTLD_DEFAULT, "TVKMetalCreateDevice");
+        panelStore = dlsym(RTLD_DEFAULT, "TVKMetalDelayPanelSchedule");
         setFace = dlsym(RTLD_DEFAULT, "TVKMetalSetPublicDevice");
         if (!create) {
             void *lib = dlopen("/Library/GPUBundles/tvk/libTVKMetal.dylib", RTLD_NOW | RTLD_LOCAL);
             if (!lib) os_log(OS_LOG_DEFAULT, "TVKAccelMetal layer: %{public}s", dlerror());
             create = lib ? dlsym(lib, "TVKMetalCreateDevice") : NULL;
+            panelStore = lib ? dlsym(lib, "TVKMetalDelayPanelSchedule") : NULL;
             setFace = lib ? dlsym(lib, "TVKMetalSetPublicDevice") : NULL;
         }
         inner = create ? create() : nil;
@@ -111,12 +114,19 @@ static void openLayer(Class cls) {
 // (the name comes from github.com/x86sim/x86sim/pull/886). Set before any device exists. A value already there wins.
 + (void)load {
     trace(_cmd);
-    if (tvkEqual(getprogname(), "WindowServer")) setenv("CA_DISABLE_GENERIC_SHADERS", "1", 0);
+    if (!tvkEqual(getprogname(), "WindowServer")) return;
+    setenv("CA_DISABLE_GENERIC_SHADERS", "1", 0);
+    setenv("TVK_LAZY_STORE", "1", 0); // metal/Lazy.inc: pictures that are never shown stay on the chip
 }
 - (instancetype)init { trace(_cmd); return refuse(self); }
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port {
     trace(_cmd);
     if (!allowed(port)) return refuse(self);
+    if (tvkEqual(getprogname(), "WindowServer")) {
+        id late = CFBridgingRelease(IORegistryEntryCreateCFProperty(
+            port, CFSTR("TVKShowLate"), kCFAllocatorDefault, 0));
+        if ([late isEqual:@YES]) setenv("TVK_SHOW_LATE", "1", 0);
+    }
     openLayer([TVKAccelDevice class]);
     // The probe may look at a device that cannot draw. Nothing else may.
     if (!inner && !tvkEqual(getprogname(), "tvkaccelprobe")) return refuse(self);
@@ -124,12 +134,27 @@ static void openLayer(Class cls) {
     self = [super initWithAcceleratorPort:port];
     os_log(OS_LOG_DEFAULT, "TVKAccelMetal super succeeded=%d", self != nil);
     if (self && setFace) setFace(self);
+    if (self && tvkEqual(getprogname(), "WindowServer")) {
+        id delay = CFBridgingRelease(IORegistryEntryCreateCFProperty(
+            port, CFSTR("TVKPanelStore"), kCFAllocatorDefault, 0));
+        if ([delay isEqual:@YES]) {
+            if (panelStore) panelStore();
+            os_log(OS_LOG_DEFAULT, "TVKAccelMetal staged panel delay=%d", panelStore != NULL);
+        }
+    }
     return self;
 }
 - (NSString *)name { trace(_cmd); return inner ? inner.name : @"TVKAccel discovery probe"; }
 - (uint64_t)registryID { trace(_cmd); return [super registryID]; }
 - (BOOL)isLowPower { trace(_cmd); return [super isLowPower]; }
-- (BOOL)isHeadless { trace(_cmd); return [super isHeadless]; }
+- (BOOL)isHeadless {
+    trace(_cmd);
+    BOOL headless = [super isHeadless];
+    static unsigned said; // the value decides whether WindowServer uses us for a screen
+    if (__atomic_fetch_add(&said, 1u, __ATOMIC_RELAXED) < 4)
+        os_log(OS_LOG_DEFAULT, "TVKAccelMetal process=%{public}s isHeadless=%d", getprogname() ?: "?", headless);
+    return headless;
+}
 - (BOOL)isRemovable { trace(_cmd); return [super isRemovable]; }
 // Metal reads these while filling its limits table. 10000 is the lowest macOS
 // feature set; the 320M must not promise more until each limit is checked.
