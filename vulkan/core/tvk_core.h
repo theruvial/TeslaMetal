@@ -60,6 +60,7 @@ struct tvk_config {
 struct tvk_object {
     uint64_t size, gpu_va, cookie;
     uint64_t last_use[TVK_CLIENT_CHANNELS], last_write[TVK_CLIENT_CHANNELS];
+    uint8_t failed_use[TVK_CLIENT_CHANNELS], failed_write[TVK_CLIENT_CHANNELS];
     uint64_t release_after[TVK_CLIENT_CHANNELS]; // fences taken when closed
     uint32_t client;    // index
     uint32_t generation;
@@ -80,6 +81,8 @@ struct tvk_client {
     struct tvk_channel channels[TVK_CLIENT_CHANNELS];
     struct tvk_handle_slot handles[TVK_CLIENT_BUFFERS];
 };
+// Distinguish a full arena from device, activation and invalidation errors.
+#define TVK_ALLOC_FULL (-2)
 struct tvk_core {
     struct tvk_config config;
     uint64_t system_limit;
@@ -88,6 +91,7 @@ struct tvk_core {
     struct tvk_client *clients;
     struct tvk_object *objects;
     uint32_t client_count, object_count, submit_mark;
+    uint32_t spill_images; // private policy, never set by a request
     // Scratch for one submission, so nothing large lands on the stack.
     struct tvk_resolved_buffer resolved_buffers[TVK_MAX_SUBMIT_BUFFERS];
     struct tvk_resolved_push resolved_pushes[TVK_MAX_PUSHES];
@@ -108,6 +112,7 @@ int tvk_request(struct tvk_core *core, uint32_t client, const void *in, size_t i
                 void *out, size_t out_size);
 
 // From the back end. Every submission up to `sequence` has finished touching memory.
+int tvk_failed(struct tvk_core *, uint64_t, uint64_t);
 int tvk_completed(struct tvk_core *core, uint64_t ref, uint64_t sequence);
 int tvk_channel_stopped(struct tvk_core *core, uint64_t ref);
 

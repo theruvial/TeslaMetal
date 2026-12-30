@@ -50,6 +50,7 @@ int gpu_up(gpu *g) {
     };
     return 0;
 }
+int gpu_restart(gpu *,uint64_t) {return -1;}
 int gpu_down(gpu*) {return 0;}
 int gpu_channel_create(void *ctx,uint32_t,uint64_t ref,const tvk_engine_object*,uint32_t,uint64_t *cookie) {
     *cookie=static_cast<gpu*>(ctx)->ref=ref;

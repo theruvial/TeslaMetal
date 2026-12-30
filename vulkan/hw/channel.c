@@ -127,7 +127,7 @@ static void write_instance(struct gpu *g, const struct tvk_engine_object *o, uin
     st(g, GPU_INST + PUSH_DMA, 0x7fc00002);
     st(g, GPU_INST + PUSH_DMA + 4, g->limit - 1);
     st(g, GPU_INST + VM_DMA, 0x7fc0003d);
-    st(g, GPU_INST + VM_DMA + 4, (g->core.system_limit ? GPU_SYS + (uint32_t)g->core.system_limit : g->limit) - 1);
+    st(g, GPU_INST + VM_DMA + 4, (g->limit > GPU_96_END ? GPU_VA_END : g->core.system_limit ? GPU_SYS + (uint32_t)g->core.system_limit : g->limit) - 1);
     st(g, GPU_INST + NOTIFY, 0x19003d);
     st(g, GPU_INST + NOTIFY + 4, GPU_NOTE + 31);
     st(g, GPU_INST + NOTIFY + 8, GPU_NOTE);
@@ -191,6 +191,9 @@ int gpu_channel_create(void *ctx, uint32_t client, uint64_t ref,
     g->first = 1;
     g->fence = 0;
     g->deadline = 0;
+    g->rebind = 0;
+    g->binding_count = count;
+    for (uint32_t i = 0; i < count; ++i) g->bindings[i] = objects[i];
     g->ref = *cookie = ref;
     return 0;
 }
@@ -215,7 +218,7 @@ int gpu_channel_stop(void *ctx, uint64_t cookie)
     if ((mask & 0x3f) != 0x3f) goto retain;
     wr(g, MASK, (mask & ~0x3fu) | 1u); /* GR only for eviction */
     wr(g, EVICT, GPU_INST >> 12);
-    /* As on Misty, bit 31 clear implies nouveau's != 0xffffffff. */
+    /* As on the test Mac, bit 31 clear implies nouveau's != 0xffffffff. */
     if (gpu_wait(g, EVICT, 0x80000000u, 0) || unhealthy(g)) goto retain;
     wr(g, MASK, mask);
 

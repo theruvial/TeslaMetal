@@ -594,6 +594,9 @@ TEST(test_wait_tracks_readers_writers_and_a_single_deadline_across_wakes)
    OK(tvk_bo_wait(d, &b, true, false));
    assert(last_flags == TVK_WAIT_WRITE);
    OK(tvk_bo_wait(d, &dest, false, true));
+   forced_status = TVK_E_BATCH;
+   assert(tvk_bo_wait(d, &b, false, true) == TVK_BATCH_FAILED);
+   forced_status = 0;
    tvk_platform_close(d);
 }
 
@@ -608,7 +611,9 @@ TEST(test_protocol_errors_do_not_replay_submissions_or_leak_mappings_after_death
    struct tvk_bo b = buffer(d);
    struct tvk_push_entry p = { &b, 4, 4 };
    malformed = 10;
-   assert(tvk_channel_submit(&ch, &p, 1, NULL, 0) == -EPROTO && submitted == 1);
+   bool published = false;
+   assert(tvk_channel_submit_checked(&ch, &p, 1, NULL, 0, &published) == -EPROTO);
+   assert(published && submitted == 1);
    OK(tvk_completed(&core, last_ref, last_sequence));
    malformed = 6;
    unmap_error = kIOReturnNotPermitted;
@@ -633,7 +638,9 @@ TEST(test_bad_pushes_and_device_failure_queue_nothing)
    assert(tvk_channel_submit(&ch, &p, 1, NULL, 1) == -EINVAL);
    assert(tvk_channel_submit(&ch, &p, 513, NULL, 0) == -E2BIG);
    fail_scratch = true;
-   assert(tvk_channel_submit(&ch, &p, 1, NULL, 0) == -ENOMEM);
+   bool published = false;
+   assert(tvk_channel_submit_checked(&ch, &p, 1, NULL, 0, &published) == -ENOMEM);
+   assert(!published);
    fail_scratch = false;
    struct tvk_push_entry bad[] = {
       { &b, 0, 0 }, { &b, 3, 4 }, { &b, 4, 3 }, { &b, 0, TVK_MAX_PUSH_BYTES + 4 },
@@ -649,7 +656,8 @@ TEST(test_bad_pushes_and_device_failure_queue_nothing)
    OK(tvk_channel_submit(&ch, &p, 1, NULL, 0));
    assert(last_sequence == 1);
    OK(tvk_channel_submit(&ch, &p, 1, NULL, 0));
-   assert(tvk_channel_submit(&ch, &p, 1, NULL, 0) == -ENOSPC && submitted == 2);
+   assert(tvk_channel_submit_checked(&ch, &p, 1, NULL, 0, &published) == -ENOSPC);
+   assert(!published && submitted == 2);
    OK(tvk_completed(&core, last_ref, 2));
    tvk_platform_close(d);
 }

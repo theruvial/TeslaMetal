@@ -5,12 +5,15 @@ extern "C" {
 #endif
 #include "tvk_core.h"
 #include "tvk_control.h"
-/* Only the upper edge varies. Only the largest arena needs the full table. */
+/* Only the upper edge varies. Arenas above 64 MiB need the full table. */
 #define GPU_BASE 0x4000000u
 #define GPU_END 0x5000000u
 #define GPU_DIRECT_END 0x6000000u
 #define GPU_SHORT_END 0x8000000u
-#define GPU_MAX_END 0xa000000u
+#define GPU_96_END 0xa000000u
+#define GPU_128_END 0xc000000u
+/* The top 8 MiB stay untouched: the firmware slot decodes to 0x0fda4200. */
+#define GPU_MAX_END 0xf800000u
 #define GPU_PT (GPU_BASE+0x21000u)
 #define GPU_USER (GPU_BASE+0x100000u)
 #define GPU_INST (GPU_BASE+0x10000u)
@@ -23,10 +26,13 @@ extern "C" {
 #define GPU_PHYS 0xaf000000u
 #define GPU_SYS 0x10000000u
 #define GPU_FULL_PT 0x100000u
-/* Between the largest identity range and wired/imported VA. */
+/* Legacy scatter below wired VA. Above 96 MiB use the last 128 MiB of VA. */
 #define GPU_SCATTER 0x0a000000u
 #define GPU_CHUNK 0x10000u
-#define GPU_SLOTS ((GPU_SYS - GPU_SCATTER) / GPU_CHUNK)
+#define GPU_LEGACY_SLOTS ((GPU_SYS - GPU_SCATTER) / GPU_CHUNK)
+#define GPU_VA_END 0x20000000u
+#define GPU_HIGH_SCATTER 0x18000000u
+#define GPU_SLOTS ((GPU_VA_END - GPU_HIGH_SCATTER) / GPU_CHUNK)
 struct gpu_chunk {
  uint16_t first; /* physical page index, zero means free (full PT occupies index 0) */
  uint16_t count; /* mapped pages in the entire buffer, only on its first slot */
@@ -75,7 +81,16 @@ struct gpu {
  void (*prepare_submit)(void *,const struct tvk_resolved_buffer *,uint32_t);
  uint64_t ref,pending,deadline;
  uint32_t fence,first,shutdown;
+ uint32_t recover, resets, binding_count, rebind, reset_failed;
+ uint64_t reset_time[3];
+ struct tvk_engine_object bindings[TVK_MAX_CHANNEL_OBJECTS];
 };
+static inline uint32_t gpu_scatter_base(const struct gpu *g) {
+ return g->limit > GPU_96_END ? GPU_HIGH_SCATTER : GPU_SCATTER;
+}
+static inline int gpu_is_scatter(const struct gpu *g, uint64_t addr) {
+ return addr >= gpu_scatter_base(g) && addr < (g->limit > GPU_96_END ? GPU_VA_END : GPU_SYS);
+}
 static inline void gpu_expose(struct gpu *g, uint32_t index) {
  g->exposed[index / 64] |= 1ull << (index % 64);
 }
@@ -99,6 +114,7 @@ int gpu_wait(struct gpu*,uint32_t reg,uint32_t mask,uint32_t expected); /* 100ms
 int gpu_flush(struct gpu*);
 int gpu_preflight(struct gpu*);
 int gpu_sync(struct gpu*);
+int gpu_restart(struct gpu *, uint64_t);
 int gpu_up(struct gpu*);
 int gpu_down(struct gpu*);
 int gpu_context(struct gpu*);

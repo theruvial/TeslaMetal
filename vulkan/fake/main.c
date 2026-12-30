@@ -24,6 +24,8 @@ static int unwire(struct gpu_system *s) {
 }
 int main(int argc,char **argv) {
  setbuf(stdout,NULL);
+ extern void test_large_draws_preserve_fifo_order(void);
+ test_large_draws_preserve_fifo_order();
  int alloc[8],calls[8]; boot(3);
  if (argc==2) { hw.trace=fopen(argv[1],"wb"); assert(hw.trace); }
  for (int i=1;i<=7;i++) {

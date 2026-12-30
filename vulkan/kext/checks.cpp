@@ -7,6 +7,12 @@ static gpu *device;
 int gpu_preflight(gpu*){return 0;}
 int gpu_vm(gpu*){return 0;}
 int gpu_up(gpu*g){device=g;up++;return 0;}
+static unsigned resumed;
+int gpu_restart(gpu *g,uint64_t ref){
+    ++resumed;
+    g->s.up=1; g->ref=ref; g->s.bound=ref!=0;
+    return 0;
+}
 int gpu_down(gpu*){down++;return 0;}
 int gpu_alloc(void*,uint32_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint64_t*c,uint64_t*v){
     *c=*v=GPU_USER;return 0;
@@ -31,6 +37,17 @@ int gpu_fault(gpu*g,uint32_t){g->s.lost=1;return -1;}
 #define HEADER(op,T) {TVK_MAGIC,TVK_ABI_VERSION,TVK_OP_##op,sizeof(T),0}
 static tvk_submit_req submit={HEADER(SUBMIT,tvk_submit_req)};
 extern "C" __declspec(dllexport) int check(){
+    // Clean halves must not overwrite a newer device value. Dirty pairs
+    // count both words, and a second scan sees only subsequent edits.
+    alignas(8) uint32_t hostWords[6]={7,2,3,8,9,10};
+    alignas(8) uint32_t baseline[6]={1,2,3,4,5,6};
+    uint32_t target[6]={1,22,33,4,5,6};
+    CHECK(uploadPairs(hostWords,baseline,target,24)==16);
+    CHECK(target[0]==7 && target[1]==22 && target[2]==33 && target[3]==8);
+    CHECK(target[4]==9 && target[5]==10);
+    CHECK(!uploadPairs(hostWords,baseline,target,24));
+    hostWords[5]=0;
+    CHECK(uploadPairs(hostWords,baseline,target,24)==4 && !target[5]);
     uint64_t source[2]={0,0},copy[2]={};
     uint32_t first=0;
     auto original=scanout::wideSample(source,16,copy,nullptr);
@@ -152,11 +169,34 @@ extern "C" __declspec(dllexport) int check(){
     CHECK(s->newUserClient(task,nullptr,0,&c));
     s->stop(&pci);s->release();
     CHECK(!opens && !tasks && !allocated);
+    recoveryArg=1;
+    s=new TVKGPU;
+    CHECK(s->start(&pci) && panelAction && !s->newUserClient(task,nullptr,0,&c));
+    a={}; a.structureInput=&create; a.structureInputSize=sizeof(create);
+    a.structureOutput=&bo; a.structureOutputSize=sizeof(bo);
+    a.scalarOutputCount=1; a.scalarOutput=out;
+    CHECK(!call() && !out[0] && device->recover);
+    auto client=device->s.active;
+    panelAction(s,nullptr,kIOMessageDeviceWillPowerOff,s,nullptr,0);
+    CHECK(!device->s.up && client);
+    sleepAction(s,nullptr,kIOMessageSystemWillSleep,s,nullptr,0);
+    panelAction(s,nullptr,kIOMessageDeviceHasPoweredOn,s,nullptr,0);
+    CHECK(!device->s.up && !resumed);
+    sleepAction(s,nullptr,kIOMessageSystemHasPoweredOn,s,nullptr,0);
+    CHECK(device->s.up && resumed==1 && device->s.active==client);
+    panelAction(s,nullptr,kIOMessageDeviceWillPowerOff,s,nullptr,0);
+    panelAction(s,nullptr,kIOMessageDeviceHasPoweredOn,s,nullptr,0);
+    CHECK(device->s.up && resumed==2 && !device->s.lost);
+    CHECK(!c->clientClose());
+    c->release();
+    s->stop(&pci);s->release();
+    CHECK(!opens && !tasks && !allocated);
+    recoveryArg=0;
     // Unsupported widths must keep the old upper bound. A changing
     // last word in the extension must abort before *any* arena writes.
     struct Case { int mb,sys,width; };
     const Case cases[]={{33,0,16},{-1,0,16},{16,0,16},{32,0,32},{64,0,64},
-                        {96,0,32},{96,257,32},{96,1,96},{64,1,64},{128,0,16}};
+                        {128,0,32},{128,256,128},{184,0,32},{184,256,184},{96,0,32},{96,257,32},{96,1,96},{64,1,64},{160,0,16}};
     for (auto test : cases) {
         wideReads=wideWrites=0;
         scatterArg=test.width>16?2:0;
@@ -171,7 +211,7 @@ extern "C" __declspec(dllexport) int check(){
         a.structureOutput=&info; a.structureOutputSize=sizeof(info);
         a.scalarOutputCount=1; a.scalarOutput=out;
         CHECK(!call() && !out[0]);
-        CHECK(info.vram_size==(test.width-1-(sysArg==1))*1048576u && info.gart_size==info.vram_size);
+        CHECK(info.vram_size==(test.width-1-(sysArg==1 || sysArg==256))*1048576u && info.gart_size==info.vram_size);
         query=tvk_hdr HEADER(CYCLE,tvk_hdr);
         a.structureOutput=nullptr; a.structureOutputSize=0;
         arenaWords[0]=0x12345678;
@@ -192,6 +232,7 @@ extern "C" __declspec(dllexport) int check(){
         }
         CHECK(!call() && !out[0] && !arenaWords[0]);
         CHECK(device->limit==GPU_BASE+count*4u);
+        if (test.width>96) CHECK(device->core.system_limit==(128u<<20));
         CHECK(arenaWords[count-1]==(test.width>16?43u:0u));
         CHECK(device->scatter_mode==(unsigned)scatterArg);
         auto aperture=static_cast<Apertures *>(s);
@@ -295,5 +336,17 @@ extern "C" __declspec(dllexport) int check(){
     CHECK(s->probe(&pci,nullptr) && s->start(&pci));
     s->stop(&pci);s->release();
     CHECK(!opens && !tasks && !allocated);
+    // Last case deliberately pins the fake arena after a changed PTE.
+    recoveryArg=1;
+    s=new TVKGPU;
+    CHECK(s->start(&pci) && !s->newUserClient(task,nullptr,0,&c));
+    a={}; a.structureInput=&create; a.structureInputSize=sizeof(create);
+    a.structureOutput=&bo; a.structureOutputSize=sizeof(bo);
+    a.scalarOutputCount=1; a.scalarOutput=out;
+    CHECK(!call() && !out[0]);
+    sleepAction(s,nullptr,kIOMessageSystemWillSleep,s,nullptr,0);
+    arenaWords[(GPU_PT-GPU_BASE)/4]^=1;
+    sleepAction(s,nullptr,kIOMessageSystemHasPoweredOn,s,nullptr,0);
+    CHECK(device->s.lost && !device->s.up && resumed==2);
     return 0;
 }

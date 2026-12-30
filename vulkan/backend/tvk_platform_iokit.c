@@ -8,12 +8,16 @@
 #define HEADER(op, type) { TVK_MAGIC, TVK_ABI_VERSION, TVK_OP_##op, sizeof(struct type), 0 }
 
 static int
-request(tvk_dev_t dev, const struct tvk_hdr *hdr, void *reply, size_t size)
+request_checked(tvk_dev_t dev, const struct tvk_hdr *hdr, void *reply, size_t size, bool *published)
 {
    if (dev <= 0 || dev >= UINT32_MAX)
       return -EBADF;
    uint64_t status = UINT64_MAX;
    int ret = tvk_io_call(dev, hdr, reply, size, &status);
+   /* Only a well-formed rejection proves that no PUT happened.
+    * Transport errors and backend faults leave publication uncertain. */
+   if (published && (ret || status == TVK_OK || status == TVK_E_DEVICE || status > TVK_E_REBIND))
+      *published = true;
    if (ret)
       return ret;
    switch (status) {
@@ -26,9 +30,17 @@ request(tvk_dev_t dev, const struct tvk_hdr *hdr, void *reply, size_t size)
    case TVK_E_NOMEM: return -ENOMEM;
    /* Only a core WAIT can be retried. A busy transport didn't run the wait. */
    case TVK_E_BUSY: return hdr->op == TVK_OP_WAIT ? -EAGAIN : -EBUSY;
+   case TVK_E_REBIND: return hdr->op == TVK_OP_SUBMIT ? TVK_NEEDS_SETUP : -EPROTO;
+   case TVK_E_BATCH: return hdr->op == TVK_OP_WAIT ? TVK_BATCH_FAILED : -EPROTO;
    case TVK_E_DEVICE: return -EIO;
    default: return -EPROTO;
    }
+}
+
+static int
+request(tvk_dev_t dev, const struct tvk_hdr *hdr, void *reply, size_t size)
+{
+   return request_checked(dev, hdr, reply, size, NULL);
 }
 
 static int
@@ -261,8 +273,10 @@ tvk_bo_import_memory(tvk_dev_t dev, const void *address, uint64_t size, struct t
    };
    struct tvk_buffer_reply r;
    int ret = request(dev, &q.hdr, &r, sizeof(r));
-   if (!ret)
+   if (!ret) {
       describe(dev, bo, &r);
+      bo->host = address;
+   }
    return ret;
 }
 
@@ -407,6 +421,13 @@ int
 tvk_channel_submit(struct tvk_channel *chan, const struct tvk_push_entry *push, uint32_t push_count,
                    const struct tvk_submit_bo *bos, uint32_t bo_count)
 {
+   return tvk_channel_submit_checked(chan, push, push_count, bos, bo_count, NULL);
+}
+
+int
+tvk_channel_submit_checked(struct tvk_channel *chan, const struct tvk_push_entry *push, uint32_t push_count,
+                   const struct tvk_submit_bo *bos, uint32_t bo_count, bool *published)
+{
    if (!chan->id)
       return -ENOENT;
    if (push_count > TVK_MAX_PUSHES)
@@ -434,7 +455,7 @@ tvk_channel_submit(struct tvk_channel *chan, const struct tvk_push_entry *push, 
          goto out;
    }
    struct tvk_submit_reply r;
-   ret = request(chan->fd, &q->hdr, &r, sizeof(r));
+   ret = request_checked(chan->fd, &q->hdr, &r, sizeof(r), published);
    if (!ret && !r.sequence)
       ret = -EPROTO;
 out:

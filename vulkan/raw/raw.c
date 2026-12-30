@@ -120,6 +120,12 @@ int raw_metrics(void)
     print_transfer(&s.last);
     printf(",\"total\":");
     print_transfer(&s.total);
+    if (s.base.lost) { /* first fault only, kept by gpu_fault until a restart */
+        printf(",\"registers\":{");
+        for (unsigned i=0;i<32;i++)
+            printf("%s\"0x%x\":\"0x%08x\"",i?",":"",s.base.reg[i],s.base.value[i]);
+        printf("}");
+    }
     printf("}\n");
     return s.base.lost != 0;
 }

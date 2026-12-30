@@ -69,6 +69,9 @@ int gpu_drain(struct gpu *g)
 int gpu_wait(struct gpu *g, uint32_t a, uint32_t mask, uint32_t val)
 {
     (void)g;
+    // System unmap repeats the idle check after restoring CTRL.
+    if (dev.system && ctrl == 0x10001 && !val && mask == ~0u &&
+        (a == 0x400380 || a == 0x400384 || a == 0x400388 || a == 0x400700)) return a == stall;
     if (val || ctrl != 0x10000 || mask != (a == 0x100c80 ? 1u : ~0u))
         __builtin_trap();
     return a == stall;
@@ -168,6 +171,20 @@ static int submit(void *p, uint64_t c, uint64_t seq, const struct tvk_resolved_b
 
 #define EXPECT(expr) do { if (!(expr)) return __LINE__; } while (0)
 #define HEADER(op,T) {TVK_MAGIC,TVK_ABI_VERSION,TVK_OP_##op,sizeof(T),0}
+static uint64_t dma_page = 0x123456000ull;
+static struct gpu_system wired;
+static unsigned pins;
+static struct gpu_system *wire_one(void *ctx, uint32_t size) {
+    if (pins || size != 4096) return 0;
+    ++pins;
+    wired.dma = &dma_page;
+    return &wired;
+}
+static int unwire_one(struct gpu_system *s) {
+    if (s != &wired || pins != 1) __builtin_trap();
+    --pins;
+    return 0;
+}
 API int client_lifetime(void)
 {
     static const struct tvk_ops ops = {gpu_alloc, gpu_release, channel, stop, submit, 0};
@@ -189,7 +206,26 @@ API int client_lifetime(void)
     q.size = 4096;
     EXPECT(tvk_request(core, c, &q, sizeof(q), &r, sizeof(r)) == TVK_E_QUOTA);
     EXPECT(used() == 32 && slots() == 2);
+    core->spill_images = 1;
+    // Also exercise physical exhaustion below the per-domain quota.
+    // A linear GART allocation owns every remaining physical chunk.
+    uint64_t linear, linear_va;
+    core->config.vram_quota += 4096;
+    EXPECT(!gpu_alloc(&dev,c,(14u<<20)-131072,4096,TVK_DOMAIN_GART,0,0,&linear,&linear_va));
+    dev.wire = wire_one;
+    dev.unwire = unwire_one;
+    EXPECT(!tvk_request(core, c, &q, sizeof(q), &r, sizeof(r)));
+    EXPECT(r.gpu_va == GPU_SYS && r.kind == 0x70 && (r.flags & TVK_BUF_SYSTEM));
+    uint32_t *pte = ptr(GPU_USER + GPU_SYS/4096*8, 8);
+    EXPECT(pte[0] == 0x23456021 && pte[1] == 0x7001 && pins == 1);
+    EXPECT(dev.clients[0].system_used == 4096 && dev.clients[0].vram_used == 69632);
+    m.handle = r.handle;
+    EXPECT(tvk_request(core, c, &m, sizeof(m), &grant, sizeof(grant)) == TVK_E_PERM);
+    q.flags = TVK_BUF_SYSTEM;
+    EXPECT(tvk_request(core, c, &q, sizeof(q), &r, sizeof(r)) == TVK_E_INVALID);
     EXPECT(!tvk_client_death(core, c));
+    gpu_release(&dev, linear);
+    EXPECT(!pins && !dev.system && !dev.clients[0].system_used && !pte[0] && !pte[1]);
     EXPECT(!used() && !slots() && !dev.clients[0].vram_used && !dev.s.lost);
     return 0;
 }

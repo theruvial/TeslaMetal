@@ -69,6 +69,8 @@ for old in [candidate, *legacy_roots]:
         assert "TVK_BUF_GPU_READONLY = 1," in abi
         legacy = re.sub(r"// Optional 1.2 extension.*?define TVK_IMPORT_MAX_TOTAL[^\n]*", "enum { TVK_BUF_GPU_READONLY = 1 };                  // buffer create flags", abi, flags=re.S)
         legacy = re.sub(r"\n\n// Both page aligned\..*?TVK_AT\(tvk_import_req, size, 24\);", "", legacy, flags=re.S)
+        # Recovery statuses. New values at the end, old clients never see them with tvkrecover off.
+        legacy = re.sub(r"\n    TVK_E_(REBIND|BATCH),[^\n]*", "", legacy)
         # Published headers can have different comments.
         def declarations(text):
             return re.sub(r"//[^\n]*", "", text)
