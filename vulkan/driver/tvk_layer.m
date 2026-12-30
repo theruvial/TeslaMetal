@@ -197,7 +197,7 @@ VkResult tvk_layer_publish(void *handle, VkExtent2D size, const unsigned char *m
         /* A delayed CA commit may not be counted by IOSurfaceIsInUse yet, so
          * only the two published longest ago are ever considered. CA owns any
          * longer lifetime. */
-        unsigned i = p->cursor++ % RING;
+        unsigned i = p->cursor % RING;
         static int timing = -1;
         if (timing < 0) {
             timing = getenv("TVK_COPY_TIMING") != NULL;
@@ -205,7 +205,7 @@ VkResult tvk_layer_publish(void *handle, VkExtent2D size, const unsigned char *m
         }
         int again = 0;
         if ((p->published & (1u << i)) && reuse_surfaces()) {
-            unsigned next = p->cursor % RING;
+            unsigned next = (i + 1) % RING;
             if (!IOSurfaceIsInUse(p->ring[i])) again = 1;
             else if ((p->published & (1u << next)) && !IOSurfaceIsInUse(p->ring[next])) {
                 /* Swap places so that the order of age stays the order of the ring. */
@@ -253,6 +253,9 @@ VkResult tvk_layer_publish(void *handle, VkExtent2D size, const unsigned char *m
         double endTime;
         VkResult r = show(p,surface,immediate,b,&endTime,ns);
         if (r) return r;
+        /* Failed attempts do not age a surface. Otherwise three failures
+         * can select the still-visible picture while CA delays its use count. */
+        ++p->cursor;
         ns[0] = (b-a)*1e9;
         ns[1] = ((endTime-b)+(a-start))*1e9;
         ns[2] = (a-start)*1e9;

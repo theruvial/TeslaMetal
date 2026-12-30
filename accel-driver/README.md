@@ -7,9 +7,13 @@ Two parts, on top of the kernel extension and Metal layer in the rest of this re
 
 > **This is the most experimental part of TeslaMetal.** It has frozen and panicked the test Mac. It uses Apple's private kernel classes and only accepts macOS 12.7.6 (21H1320) on a MacBook7,1. Use a spare Mac that holds nothing you'd miss.
 
-## Where it stands (2026-12-29)
+## Where it stands (2026-12-30)
 
-In the private tree, on the test Mac, macOS's login screen was drawn by the chip through this add-on, at about 112 ms of chip time per frame. We checked it in screenshots, not by looking at the display. A logged-in desktop, sleep, mode changes and a second screen are untested.
+In the private tree, on the test Mac, a logged-in desktop was drawn through this add-on and seen on the MacBook's own display. Windows, menus, scrolling and typing were tried by hand.
+
+- WindowServer still composes the panel's picture with the processor. The add-on copies the finished picture to the screen. Having the chip do that part is not done.
+- See-through areas can be plain gray on the display, and some title bars turn gray where the pointer moved.
+- Sleep, mode changes and a second screen don't work or are untested.
 
 This published copy has passed its PC tests only. **It hasn't been built or run on a Mac.**
 
@@ -67,11 +71,25 @@ sudo build/tvkacceldesktop pipe
 sudo build/tvkacceldesktop on
 ```
 
+Other commands. All need root.
+
+| Command | What it does |
+|---|---|
+| `tvkacceldesktop beam` / `nobeam` | Wait for the right moment in the screen refresh before each copy. Stops tearing. **Off by default** |
+| `tvkacceldesktop fill` / `nofill` | Put the newest frame into each picture WindowServer locks. On by default |
+| `tvkacceldesktop trace N` | Describe the next N frames in the kernel log |
+| `tvkacceldesktop pipeonce` / `machineonce` / `cancel` | Experiments that answer one mode question differently. Neither query arrived in testing |
+| `tvkphoto OUT.bgra` | Save what the screen memory holds, 1280x800 BGRA. Screenshots can differ from it |
+
+`tvkaccelrows=1` is an experimental boot argument that compares rows and only copies changed ones. It hasn't been timed on a Mac.
+
+The plug-in also sets `CA_DISABLE_GENERIC_SHADERS` in WindowServer, because shapes went missing while Core Animation's stand-in shader was in use (the cause is inferred).
+
 WindowServer then has to be restarted, which **logs you out**. TVKGPU also needs `tvkdesktop=1`. Getting WindowServer to load the plug-in took more on our test Mac: library signature checks turned off (`amfi_get_out_of_my_way=1`) and a changed sandbox profile. Turning those checks off lets untrusted code load into system programs. The sandbox steps aren't in this repo.
 
 ## Tests on a PC
 
-Needs Python, clang and lld (`CLANG_BIN` or `PATH`), and Git Bash on Windows.
+Needs Python, clang and lld, with `CLANG_BIN` set to their folder, and Git Bash on Windows. `tests/frames/run.py` runs the frame code against stand-ins.
 
 ```bash
 python -B -m unittest discover -s tests

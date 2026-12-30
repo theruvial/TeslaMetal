@@ -276,6 +276,10 @@ public:
       }
    }
 
+   /* Forget the joins of a failed try: the next one coalesces again, and a list kept from before would give
+    * a value that is no longer joined the register of its old representative (2026-12-29). */
+   void clear() { defs.clear(); }
+
    void merge() {
       for (auto &p : defs)
          p.first->defs = p.second;
@@ -792,6 +796,25 @@ isShortRegVal(LValue *lval)
    return false;
 }
 
+// A 16-bit half used with an immediate in the six-bit form. Shifts keep the wide form.
+static bool
+isHalfImmOp(Instruction *insn)
+{
+   return isShortRegOp(insn) && insn->op != OP_SHL && insn->op != OP_SHR;
+}
+
+static bool
+isHalfImmVal(LValue *lval)
+{
+   for (Value::DefCIterator def = lval->defs.begin(); def != lval->defs.end(); ++def)
+      if ((*def)->getInsn() && isHalfImmOp((*def)->getInsn()))
+         return true;
+   for (Value::UseCIterator use = lval->uses.begin(); use != lval->uses.end(); ++use)
+      if (isHalfImmOp((*use)->getInsn()))
+         return true;
+   return false;
+}
+
 void
 GCRA::RIG_Node::init(const RegisterSet& regs, LValue *lval)
 {
@@ -811,6 +834,11 @@ GCRA::RIG_Node::init(const RegisterSet& regs, LValue *lval)
    // On nv50, we lose a bit of gpr encoding when there's an embedded
    // immediate.
    if (regs.restrictedGPR16Range && f == FILE_GPR && (lval->reg.size == 2 || isShortRegVal(lval)))
+      maxReg /= 2;
+   // Halves count double, so an immediate leaves them only the first 32 whole registers.
+   // TVK_SKIP_PASSES bit 17 turns this off for a comparison (see insnCanLoad).
+   static const bool old = getenv("TVK_SKIP_PASSES") && (atoi(getenv("TVK_SKIP_PASSES")) & 1 << 17);
+   if (!old && regs.restrictedGPR16Range && f == FILE_GPR && lval->reg.size == 2 && isHalfImmVal(lval))
       maxReg /= 2;
    degreeLimit = maxReg;
    degreeLimit -= relDegree[1][colors] - 1;
@@ -1298,7 +1326,8 @@ GCRA::simplify()
          // lowest requirement will be allocated first, since it's a stack.
          for (RIG_Node *it = best->next; it != &hi; it = it->next) {
             float score = it->weight / (float)it->degree;
-            if (score < bestScore || it->maxReg > bestMaxReg) {
+            /* A value that cannot be spilled must not push out one that can (2026-12-29). */
+            if (score < bestScore || (it->maxReg > bestMaxReg && !isinf(score))) {
                best = it;
                bestScore = score;
                bestMaxReg = it->maxReg;
@@ -1520,6 +1549,8 @@ GCRA::allocateRegisters(ArrayList& insns)
    }
 
 out:
+   if (!ret)
+      mergedDefs.clear();
    cleanup(ret);
    return ret;
 }
@@ -1577,6 +1608,18 @@ SpillCodeInserter::offsetSlot(Value *base, const LValue *lval)
    return slot;
 }
 
+/* On nv50 the 16-bit loads and stores of l[] name a whole register (envytools g80.c, tabldsto). A half's number there
+ * meant another register: its store saved the wrong value, its load overwrote one in use. Apple's tent filter then
+ * wrote outside the picture (320M, 2026-12-29). Halves go through a whole register.
+ * TVK_SKIP_PASSES bit 19 brings the old behaviour back for a comparison. */
+static bool
+isHalfSpill(const Function *func, const LValue *lval)
+{
+   static const bool old = getenv("TVK_SKIP_PASSES") && (atoi(getenv("TVK_SKIP_PASSES")) & 1 << 19);
+   return !old && lval->reg.file == FILE_GPR && lval->reg.size == 2 &&
+      func->getProgram()->getTarget()->getChipset() < 0xc0;
+}
+
 void
 SpillCodeInserter::spill(Instruction *defi, Value *slot, LValue *lval)
 {
@@ -1587,6 +1630,24 @@ SpillCodeInserter::spill(Instruction *defi, Value *slot, LValue *lval)
    Instruction *st;
    if (slot->reg.file == FILE_MEMORY_LOCAL) {
       lval->noSpill = 1;
+      if (isHalfSpill(func, lval)) {
+         LValue *whole = new_LValue(func, FILE_GPR);
+         whole->noSpill = 1;
+         Instruction *cvt = new_Instruction(func, OP_CVT, TYPE_U32);
+         cvt->sType = TYPE_U16;
+         cvt->setDef(0, whole);
+         cvt->setSrc(0, lval);
+         st = new_Instruction(func, OP_STORE, TYPE_U16);
+         st->setSrc(0, slot);
+         st->setSrc(1, whole);
+         if (defi->getPredicate()) {
+            cvt->setPredicate(defi->cc, defi->getPredicate());
+            st->setPredicate(defi->cc, defi->getPredicate());
+         }
+         defi->bb->insertAfter(defi, st);
+         defi->bb->insertAfter(defi, cvt);
+         return;
+      }
       if (ty != TYPE_B96) {
          st = new_Instruction(func, OP_STORE, ty);
          st->setSrc(0, slot);
@@ -1605,6 +1666,8 @@ SpillCodeInserter::spill(Instruction *defi, Value *slot, LValue *lval)
             Instruction *s = new_Instruction(func, OP_STORE, TYPE_U32);
             s->setSrc(0, tmp);
             s->setSrc(1, st->getDef(d));
+            if (defi->getPredicate())
+               s->setPredicate(defi->cc, defi->getPredicate());
             defi->bb->insertAfter(defi, s);
          }
       }
@@ -1615,6 +1678,10 @@ SpillCodeInserter::spill(Instruction *defi, Value *slot, LValue *lval)
       if (lval->reg.file == FILE_FLAGS)
          st->flagsSrc = 0;
    }
+   /* The two sides of a select are predicated definitions of one value and share its slot: an unconditional
+    * store wrote whatever the register held on the side that did not run (2026-12-29). */
+   if (defi->getPredicate() && st->op != OP_SPLIT)
+      st->setPredicate(defi->cc, defi->getPredicate());
    defi->bb->insertAfter(defi, st);
 }
 
@@ -1629,6 +1696,20 @@ SpillCodeInserter::unspill(Instruction *usei, LValue *lval, Value *slot)
    Instruction *ld;
    if (slot->reg.file == FILE_MEMORY_LOCAL) {
       lval->noSpill = 1;
+      if (isHalfSpill(func, lval)) {
+         LValue *whole = new_LValue(func, FILE_GPR);
+         whole->noSpill = 1;
+         ld = new_Instruction(func, OP_LOAD, TYPE_U16);
+         ld->setDef(0, whole);
+         ld->setSrc(0, slot);
+         usei->bb->insertBefore(usei, ld);
+         ld = new_Instruction(func, OP_CVT, TYPE_U16);
+         ld->sType = TYPE_U32;
+         ld->setDef(0, lval);
+         ld->setSrc(0, whole);
+         usei->bb->insertBefore(usei, ld);
+         return lval;
+      }
       if (ty != TYPE_B96) {
          ld = new_Instruction(func, OP_LOAD, ty);
       } else {

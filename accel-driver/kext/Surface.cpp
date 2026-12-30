@@ -9,18 +9,27 @@
 #include <IOKit/IOUserClient.h>
 #include "Display.h"
 #include "Size.h"
+#include "Strokes.h"
 #include "iofam/IOAccelResource2.h"
 #include "iofam/IOAccelLegacySurface.h"
 #include "iofam/IOAccel2DContext2.h"
 
-#define SAYSOME(fmt, ...) do { static unsigned said; \
-    if (__atomic_fetch_add(&said, 1u, __ATOMIC_RELAXED) < 6) \
+#define SAYSOME(fmt, ...) do { static TVKBurst burst; if (tvkBurst(&burst, 3)) \
         IOLog("TVKAccel surface: " fmt "\n", ##__VA_ARGS__); } while (0)
 
 // The kit declares the family's set_* calls void, but they return a result that
 // the user client hands on. Read it from eax for the log, then put it back.
 #define TAKE_RESULT(r) IOReturn r; __asm__ volatile("" : "=a"(r))
 #define PASS_RESULT(r) __asm__ volatile("" : : "a"(r))
+
+// Apple's IOAccelSurfaceInformation, from the public IOKit/graphics/IOAccelTypes.h. The kit already uses the name.
+struct TVKLocked {
+    uint64_t address[4];
+    uint32_t rowBytes, width, height, pixelFormat, flags;
+    int32_t colorTemperature[4];
+    uint32_t typeDependent[4];
+};
+static_assert(sizeof(TVKLocked) == 88, "layout of the public header");
 
 class TVKSurface : public IOAccelLegacySurface {
     OSDeclareDefaultStructors(TVKSurface)
@@ -50,8 +59,14 @@ public:
     }
     void set_shape(eIOAccelSurfaceShapeBits bits, unsigned int at, IOAccelDeviceRegion *region,
                        unsigned long long bytes) override {
+        // Which parts of the screen the next swap paints.
+        // The longer form below comes through here too (seen in the log, 2026-12-29).
+        TVKRegion next = {};
+        if (!tvkReadRegion(region, bytes, &next)) SAYSOME("set shape: %llu bytes are not a region we can use", bytes);
+        else SAYSOME("set shape: %u parts in %d,%d %dx%d", next.count, next.box.x, next.box.y, next.box.w, next.box.h);
         IOAccelLegacySurface::set_shape(bits, at, region, bytes);
         TAKE_RESULT(r);
+        if (r == kIOReturnSuccess) where = next;
         SAYSOME("set shape 0x%x, %llu bytes -> 0x%x", unsigned(bits), bytes, r);
         PASS_RESULT(r);
     }
@@ -63,11 +78,91 @@ public:
         SAYSOME("set shape 0x%x, backing %d row %u length %llu -> 0x%x", unsigned(bits), backing != 0, row, length, r);
         PASS_RESULT(r);
     }
-    // Passed on unchanged and only logged (the call last, see Display.cpp).
+    // Only a matching swap can publish the captured pixels.
     void didSubmitSwap(unsigned int a, unsigned int b) override {
-        SAYSOME("did submit swap %u %u", a, b);
-        tvkShow();
+        static unsigned swaps;
+        const unsigned n = __atomic_add_fetch(&swaps, 1u, __ATOMIC_RELAXED);
+        SAYSOME("did submit swap %u %u, number %u", a, b, n);
         IOAccelLegacySurface::didSubmitSwap(a, b);
+        tvkPaintStroke(capture);
+        tvkShow(capture);
+    }
+    // WindowServer stacks its windows with the processor: it locks the screen surface, writes the pixels and
+    // unlocks (run 28, 2026-12-29, about half a second a frame). Moving them on is the driver's job. The lock's
+    // answer says where they are in the caller's own memory. At the unlock we still run on that caller's thread.
+    void surface_lock_options(eLockType type, unsigned int options, IOAccelSurfaceInformation *info,
+                              unsigned long long opaque) override {
+        IOAccelLegacySurface::surface_lock_options(type, options, info, opaque);
+        TAKE_RESULT(r);
+        // A failed second lock doesn't cancel the first. Nested successes
+        // make pairing ambiguous, so skip them all until the depth drains.
+        if (r == kIOReturnSuccess) {
+            tvkBeginFrame(capture);
+            capture.address = 0;
+            if (capture.depth != ~0u) ++capture.depth;
+            if (capture.depth == 1 && type == 2 && options == 1 && info &&
+                opaque >= __builtin_offsetof(TVKLocked, colorTemperature) && tvkPipeLevel == 2 && tvkLive()) {
+                // Reject even a possible short count. A large trailing word
+                // proves nothing. Depend on the successful typed reply for
+                // the first 52 bytes and never follow the opaque word.
+                TVKLocked reply = {};
+                __builtin_memcpy(&reply, info, __builtin_offsetof(TVKLocked, colorTemperature));
+                capture.pitch = reply.rowBytes;
+                capture.address = reply.address[0];
+                capture.w = reply.width;
+                capture.h = reply.height;
+                capture.region = where; // keep the drawing coordinates through the swap
+                capture.whole = tvkWhole(where, capture.w, capture.h, 1280, 800);
+                // The update starts at the buffer's first pixel. What lies beyond its box is left over from older ones.
+                if (!capture.whole && where.count) {
+                    if (capture.w > unsigned(where.box.w)) capture.w = unsigned(where.box.w);
+                    if (capture.h > unsigned(where.box.h)) capture.h = unsigned(where.box.h);
+                }
+                // The lock returns a depth enum, unlike the IOSurface FourCC.
+                if (reply.pixelFormat != 4 || reply.flags != 0 ||
+                    reply.address[1] || reply.address[2] || reply.address[3] || !tvkGiveFrame(capture)) {
+                    capture.address = 0;
+                    SAYSOME("refused %ux%u pitch %u format 0x%08x", reply.width, reply.height,
+                            reply.rowBytes, reply.pixelFormat);
+                }
+                clock_get_uptime(&capture.since);
+            }
+        }
+        SAYSOME("lock type %u options 0x%x -> 0x%x depth %u capture %u", unsigned(type), options, r,
+                capture.depth, unsigned(capture.address != 0));
+        PASS_RESULT(r);
+    }
+    void surface_unlock_options(eLockType type, unsigned int options) override {
+        capture.staging = -1;
+        capture.ready = false;
+        if (capture.depth == 1 && type == 2 && capture.address) {
+            uint64_t now, spent;
+            clock_get_uptime(&now);
+            absolutetime_to_nanoseconds(now - capture.since, &spent);
+            if (capture.whole) tvkTakeFrame(capture, spent);
+            else tvkTakeStroke(capture);
+        }
+        capture.address = 0;
+        IOAccelLegacySurface::surface_unlock_options(type, options);
+        TAKE_RESULT(r);
+        // The kit declares this void. Reject an apparent IOKit error, but
+        // arbitrary register residue cannot establish failure. Only the
+        // matching didSubmitSwap can promote this tentative snapshot.
+        const bool ioError = (unsigned(r) >> 26) == 0x38u; // Mach system sys_iokit
+        if (capture.depth && capture.depth != ~0u && !ioError) --capture.depth;
+        tvkFinishFrame(capture, !ioError);
+        SAYSOME("unlock type %u options 0x%x nonzero %u ioError %u depth %u",
+                unsigned(type), options, unsigned(r != 0), unsigned(ioError), capture.depth);
+        PASS_RESULT(r);
+    }
+    void free() override {
+        tvkForgetFrame(capture);
+        IOAccelLegacySurface::free();
+    }
+    void surfaceStop() override {
+        tvkForgetFrame(capture);
+        where = {};
+        IOAccelLegacySurface::surfaceStop();
     }
     bool isBackBufferReady(unsigned int at) override {
         const bool ready = IOAccelLegacySurface::isBackBufferReady(at);
@@ -107,7 +202,11 @@ public:
             auto resource = OSDynamicCast(IOAccelResource2, table[i]);
             if (!resource) continue;
             ++present;
+            tvkSetRow(resource, 0);
+            if (!pitch || !h || pitch > ~0u / h) continue;
+            tvkSetRow(resource, pitch);
             if (resource->initSurfaceBuffer(this, w, h, pitch * h, pitch, 0)) ++shaped;
+            else tvkSetRow(resource, 0);
         }
         SAYSOME("shape 0x%x %ux%u mode 0x%x pitch %u: %u buffers, %u shaped", buffers, w, h, mode, pitch, present, shaped);
     }
@@ -115,6 +214,9 @@ public:
         SAYSOME("dirty bits for mode 0x%llx", mode);
         return 0;
     }
+private:
+    TVKCapture capture = {};
+    TVKRegion where = {};
 };
 OSDefineMetaClassAndStructors(TVKSurface, IOAccelLegacySurface)
 

@@ -259,16 +259,25 @@ static int buffer_create(struct tvk_core *core, struct tvk_client *c, uint32_t c
     int vram = q->domain == TVK_DOMAIN_VRAM;
     uint64_t used = vram ? c->vram_used : c->gart_used, quota = vram ? k->vram_quota : k->gart_quota;
     if (sys) { used = c->system_used; quota = limit; }
-    if (size > quota || used > quota - size) return TVK_E_QUOTA;
+    int full = size > quota || used > quota - size;
+    int spill = core->spill_images && q->kind && size <= core->system_limit &&
+                c->system_used <= core->system_limit - size;
+    if (full && !spill) return TVK_E_QUOTA;
     if (c->open_buffers >= k->max_buffers) return TVK_E_QUOTA;
 
     uint32_t slot, index;
     if (!room(core, c, &slot, &index)) return TVK_E_QUOTA;
 
     uint64_t cookie = 0, va = 0;
-    if (core->ops->alloc(core->ctx, client, size, q->align, q->domain, q->kind, q->flags, &cookie, &va))
-        return TVK_E_NOMEM;
-    return publish(core, c, slot, index, size, q->align, q->domain, q->kind, q->flags, cookie, va, r);
+    uint32_t flags = q->flags;
+    int rc = full ? TVK_ALLOC_FULL :
+        core->ops->alloc(core->ctx, client, size, q->align, q->domain, q->kind, flags, &cookie, &va);
+    if (rc == TVK_ALLOC_FULL && spill) {
+        flags |= TVK_BUF_SYSTEM;
+        rc = core->ops->alloc(core->ctx, client, size, q->align, q->domain, q->kind, flags, &cookie, &va);
+    }
+    if (rc) return TVK_E_NOMEM;
+    return publish(core, c, slot, index, size, q->align, q->domain, q->kind, flags, cookie, va, r);
 }
 
 static int buffer_map(struct tvk_core *core, struct tvk_client *c,
@@ -299,6 +308,9 @@ static int wait_buffer(struct tvk_core *core, struct tvk_client *c, const struct
     const uint64_t *fence = (q->flags & TVK_WAIT_WRITE) ? o->last_use : o->last_write;
     for (uint32_t i = 0; i < TVK_CLIENT_CHANNELS; i++)
         if (fence[i] > c->channels[i].completed) return TVK_E_BUSY;
+    for (uint32_t i = 0; i < TVK_CLIENT_CHANNELS; i++)
+        if ((q->flags & TVK_WAIT_WRITE) ? o->failed_use[i] : o->failed_write[i])
+            return TVK_E_BATCH;
     return TVK_OK;
 }
 
@@ -388,7 +400,11 @@ static int submit(struct tvk_core *core, struct tvk_client *c,
     for (uint32_t i = 0; i < q->buffer_count; i++) {
         struct tvk_object *o = find_buffer(core, c, q->buffers[i].handle);
         o->last_use[slot] = sequence;
-        if (q->buffers[i].access & TVK_ACCESS_WRITE) o->last_write[slot] = sequence;
+        o->failed_use[slot] = 0;
+        if (q->buffers[i].access & TVK_ACCESS_WRITE) {
+            o->last_write[slot] = sequence;
+            o->failed_write[slot] = 0;
+        }
     }
     r->sequence = sequence;
     return TVK_OK;
@@ -471,6 +487,22 @@ static struct tvk_channel *channel_by_ref(struct tvk_core *core, uint64_t ref, s
     *owner = &core->clients[client];
     struct tvk_channel *ch = &(*owner)->channels[slot];
     return ch->state != kChannelFree && ch->generation == ref >> 32 ? ch : 0;
+}
+
+// One outstanding batch. Record errors before reap, separately for readers
+// and writers. A second waiter must see the same result until superseded.
+int tvk_failed(struct tvk_core *core, uint64_t ref, uint64_t seq) {
+    struct tvk_client *c;
+    struct tvk_channel *ch = channel_by_ref(core, ref, &c);
+    if (!ch || seq != ch->submitted || seq <= ch->completed) return TVK_E_INVALID;
+    uint32_t slot = (uint32_t)(ch - c->channels);
+    for (uint32_t i = 0; i < core->object_count; ++i) {
+        struct tvk_object *o = &core->objects[i];
+        if (!o->used || o->client != client_index(core, c)) continue;
+        if (o->last_use[slot] == seq) o->failed_use[slot] = 1;
+        if (o->last_write[slot] == seq) o->failed_write[slot] = 1;
+    }
+    return tvk_completed(core, ref, seq);
 }
 
 int tvk_completed(struct tvk_core *core, uint64_t ref, uint64_t sequence) {

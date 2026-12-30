@@ -1,10 +1,64 @@
 /* SPDX-License-Identifier: MIT
  * Run probes in increasing order of GPU risk. Stop on the first failure. */
 #include "render.h"
+#include <stdlib.h>
+#include <unistd.h>
 #import <dispatch/dispatch.h>
 #include "reference.h"
 #import <IOSurface/IOSurface.h>
 extern id<MTLDevice> TVKMetalCreateDevice(void);
+
+// Run explicitly with TVK_HOST_BUFFERS=1 on a build with the matching Vulkan driver.
+static int nocopy_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
+{
+    void *p=NULL;
+    if(posix_memalign(&p,4096,8192))return 0;
+    __block int calls=0;
+    __block int valid=1;
+    int ok=0;
+    @autoreleasepool {
+        void (^release)(void *,NSUInteger)=^(void *ptr,NSUInteger n){
+            valid&=ptr==p&&n==8192;
+            if(n==8192&&ptr==p&&calls==0){
+                for(unsigned i=0;i<8192;i++)
+                    valid&=((unsigned char *)ptr)[i]==(i<4096?0x29:0x53);
+            }
+            calls++;
+            if(calls==1)free(p);
+        };
+        if([d newBufferWithBytesNoCopy:(char *)p+1 length:4096 options:0 deallocator:release]||
+           [d newBufferWithBytesNoCopy:p length:4095 options:0 deallocator:release]||
+           [d newBufferWithBytesNoCopy:p length:8192 options:MTLResourceStorageModePrivate deallocator:release]||
+           calls)return 0;
+        id<MTLBuffer> a=[d newBufferWithBytesNoCopy:p length:8192 options:0 deallocator:release];
+        if(!a){if(!calls)free(p);return 0;}
+        if(a.contents!=p||a.length!=8192||calls)return 0;
+        id<MTLBuffer> b=[d newBufferWithLength:8192 options:0];
+        if(!b||!b.contents)return 0;
+        id<MTLTexture> tex=image2d(d,MTLPixelFormatRGBA8Unorm,64,32,MTLTextureUsageShaderRead);
+        if(!tex)return 0;
+        memset(p,0,8192);
+        id<MTLCommandBuffer> cmd=[q commandBuffer];
+        id<MTLBlitCommandEncoder> e=[cmd blitCommandEncoder];
+        if(!e)return 0;
+        [e copyFromBuffer:a sourceOffset:0 toBuffer:b destinationOffset:0 size:8192];
+        [e copyFromBuffer:a sourceOffset:0 sourceBytesPerRow:256 sourceBytesPerImage:8192
+            sourceSize:(MTLSize){64,32,1} toTexture:tex destinationSlice:0 destinationLevel:0
+            destinationOrigin:(MTLOrigin){0,0,0}];
+        [e fillBuffer:a range:NSMakeRange(4096,4096) value:0x53];
+        [e endEncoding];
+        memset(p,0x29,8192);
+        __block int held=0;
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer> c){(void)c;held=calls==0;}];
+        a=nil;
+        if(calls||!submit(cmd)||!held)return 0;
+        unsigned char pixels[8192]={0};
+        [tex getBytes:pixels bytesPerRow:256 fromRegion:MTLRegionMake2D(0,0,64,32) mipmapLevel:0];
+        for(unsigned i=0;i<8192;i++)if(((unsigned char *)b.contents)[i]!=0x29||pixels[i]!=0x29)return 0;
+        ok=1;
+    }
+    return ok&&valid&&calls==1;
+}
 
 static int copy_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
 {
@@ -81,6 +135,62 @@ static int flight_probe(id<MTLDevice> d)
     return order==5 && !fourth.error;
 }
 
+// Dedicated probe only. With tvkmb=16 and full PT, five simultaneous
+// 4 MiB images cannot fit in the 14 MiB pool. Write all before reading
+// any so an accidental alias cannot silently pass.
+static int spill_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
+{
+    id<MTLRenderPipelineState> paint=pipeline(d,MTLPixelFormatRGBA8Unorm,0,0,0);
+    id<MTLRenderPipelineState> sample=pipeline(d,MTLPixelFormatRGBA8Unorm,0,1,0);
+    id<MTLSamplerState> sampler=[d newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
+    id<MTLTexture> out=image2d(d,MTLPixelFormatRGBA8Unorm,2,2,MTLTextureUsageRenderTarget);
+    if (!paint||!sample||!sampler||!out) return 0;
+    struct point v[]={{{-1,-1,0,1},{.5,.5,0,1}},{{3,-1,0,1},{.5,.5,0,1}},{{-1,3,0,1},{.5,.5,0,1}}};
+    id<MTLBuffer> uv=shared(d,v,sizeof v);
+    if (!uv) return 0;
+    for (unsigned cycle=0;cycle<2;cycle++) @autoreleasepool {
+        id<MTLTexture> t[5]={nil};
+        for (unsigned i=0;i<5;i++) {
+            t[i]=image2d(d,MTLPixelFormatRGBA8Unorm,1024,1024,MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead);
+            if (!t[i]) return 0;
+            unsigned bits=cycle?6-i:i+1;
+            for (unsigned j=0;j<3;j++) for (unsigned k=0;k<3;k++) v[j].color[k]=(bits>>k)&1;
+            id<MTLBuffer> vb=shared(d,v,sizeof v);
+            id<MTLCommandBuffer> cmd=[q commandBuffer];
+            MTLRenderPassDescriptor *rp=pass(t[i],nil);
+            rp.colorAttachments[0].clearColor=MTLClearColorMake(0,0,0,0);
+            id<MTLRenderCommandEncoder> e=[cmd renderCommandEncoderWithDescriptor:rp];
+            if (!vb||!e) return 0;
+            [e setRenderPipelineState:paint];[e setVertexBuffer:vb offset:0 atIndex:0];
+            [e setViewport:(MTLViewport){0,0,1024,1024,0,1}];
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [e endEncoding];
+            if (!submit(cmd)) return 0;
+        }
+        for (unsigned i=0;i<5;i++) {
+            unsigned bits=cycle?6-i:i+1;
+            uint8_t want[]={bits&1?255:0,bits&2?255:0,bits&4?255:0,255},got[4]={0};
+            [t[i] getBytes:got bytesPerRow:4 fromRegion:MTLRegionMake2D(1023,1023,1,1) mipmapLevel:0];
+            if (memcmp(got,want,4)) return 0;
+            id<MTLCommandBuffer> cmd=[q commandBuffer];
+            MTLRenderPassDescriptor *rp=pass(out,nil);
+            rp.colorAttachments[0].clearColor=MTLClearColorMake(0,0,0,0);
+            id<MTLRenderCommandEncoder> e=[cmd renderCommandEncoderWithDescriptor:rp];
+            if (!e) return 0;
+            [e setRenderPipelineState:sample];[e setVertexBuffer:uv offset:0 atIndex:0];
+            [e setViewport:(MTLViewport){0,0,2,2,0,1}];
+            [e setFragmentTexture:t[i] atIndex:0];[e setFragmentSamplerState:sampler atIndex:0];
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [e endEncoding];
+            if (!submit(cmd)) return 0;
+            uint8_t observed[4]={0};
+            [out getBytes:observed bytesPerRow:4 fromRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0];
+            if (memcmp(observed,want,4)) return 0;
+        }
+    }
+    return 1;
+}
+
 static int pixels(id<MTLDevice> d,id<MTLCommandQueue> q,enum probe k)
 {
     id<MTLTexture> color=image2d(d,MTLPixelFormatRGBA8Unorm,WIDTH,HEIGHT,MTLTextureUsageRenderTarget);
@@ -141,6 +251,50 @@ static int pixels(id<MTLDevice> d,id<MTLCommandQueue> q,enum probe k)
     uint8_t actual[WIDTH*HEIGHT*4]={0};
     [color getBytes:actual bytesPerRow:WIDTH*4 fromRegion:MTLRegionMake2D(0,0,WIDTH,HEIGHT) mipmapLevel:0];
     return verify(k,actual);
+}
+
+// Separate hardware step after nocopy. Compare with the ordinary cube oracle.
+static int nocopy_draw_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
+{
+    struct scene s;
+    geometry(&s);
+    if(sizeof s.vertices>4096||sizeof s.indices>4096)return 0;
+    void *p=NULL;
+    if(posix_memalign(&p,4096,12288))return 0;
+    id<MTLBuffer> a=[d newBufferWithBytesNoCopy:p length:12288 options:0
+        deallocator:^(void *ptr,NSUInteger length){(void)length;free(ptr);}];
+    if(!a){free(p);return 0;}
+    if(a.contents!=p)return 0;
+    id<MTLTexture> color=image2d(d,MTLPixelFormatRGBA8Unorm,WIDTH,HEIGHT,MTLTextureUsageRenderTarget);
+    id<MTLTexture> depth=image2d(d,MTLPixelFormatDepth32Float,WIDTH,HEIGHT,MTLTextureUsageRenderTarget);
+    id<MTLRenderPipelineState> state=pipeline(d,color.pixelFormat,YES,NO,NO);
+    id<MTLDepthStencilState> z=depth_state(d);
+    if(!color||!depth||!state||!z)return 0;
+    for(int repeat=0;repeat<3;repeat++){
+        memset(p,0,12288);
+        memcpy(p,s.vertices,sizeof s.vertices);
+        memcpy((char *)p+4096,s.indices,sizeof s.indices);
+        float *matrix=(float *)((char *)p+8192);
+        camera(matrix,WIDTH,HEIGHT,0);
+        if(repeat==1)matrix[12]+=100.0f; // clip the cube, then restore the same bytes
+        id<MTLCommandBuffer> cmd=[q commandBuffer];
+        id<MTLRenderCommandEncoder> e=[cmd renderCommandEncoderWithDescriptor:pass(color,depth)];
+        if(!e)return 0;
+        [e setRenderPipelineState:state];
+        [e setViewport:(MTLViewport){0,0,WIDTH,HEIGHT,0,1}];
+        [e setScissorRect:(MTLScissorRect){0,0,WIDTH,HEIGHT}];
+        [e setVertexBuffer:a offset:0 atIndex:0];
+        [e setVertexBuffer:a offset:8192 atIndex:1];
+        [e setDepthStencilState:z];
+        [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:36
+            indexType:MTLIndexTypeUInt16 indexBuffer:a indexBufferOffset:4096];
+        [e endEncoding];
+        if(!submit(cmd))return 0;
+        uint8_t actual[WIDTH*HEIGHT*4]={0};
+        [color getBytes:actual bytesPerRow:WIDTH*4 fromRegion:MTLRegionMake2D(0,0,WIDTH,HEIGHT) mipmapLevel:0];
+        if(!verify(repeat==1?CLEAR:CUBE,actual))return 0;
+    }
+    return 1;
 }
 
 // Video surfaces keep brightness and colour in two planes. Read each one through
@@ -456,7 +610,89 @@ static int reduced_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
     return ok;
 }
 
+// The private questions macOS's drawing program asks. Idle, in the handler and after the wait: complete.
+@protocol TVCompleteness
+- (BOOL)isComplete;
+- (BOOL)isWriteComplete;
+- (void)waitUntilComplete;
+@end
+static int busy_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
+{
+    int ok=1;
+    for (unsigned borrowed=0;borrowed<2;borrowed++) @autoreleasepool {
+        id<MTLTexture> t=image2d(d,MTLPixelFormatRGBA8Unorm,1024,1024,MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead);
+        id<MTLTexture> view=[t newTextureViewWithPixelFormat:t.pixelFormat];
+        id<MTLBuffer> out=[d newBufferWithLength:1024*1024*4 options:MTLResourceStorageModeShared];
+        id<TVCompleteness> a=(id)t,v=(id)view,b=(id)out;
+        if (!t || !view || !out || !a.isComplete || !b.isComplete) return 0;
+        id<MTLCommandBuffer> cmd=borrowed?[q commandBufferWithUnretainedReferences]:[q commandBuffer];
+        for (unsigned i=0;i<20;i++) {
+            [[cmd renderCommandEncoderWithDescriptor:pass(t,nil)] endEncoding];
+            id<MTLBlitCommandEncoder> e=[cmd blitCommandEncoder];
+            [e copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:(MTLOrigin){0,0,0} sourceSize:(MTLSize){1024,1024,1}
+                toBuffer:out destinationOffset:0 destinationBytesPerRow:4096 destinationBytesPerImage:4096*1024];
+            [e endEncoding];
+        }
+        ok&=a.isComplete; // not committed yet
+        __block int inside=0;
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer> c){(void)c;inside=a.isComplete&&b.isWriteComplete;}];
+        [cmd commit];
+        int early=!a.isComplete&&!v.isComplete&&!b.isComplete;
+        [v waitUntilComplete];
+        int after=a.isComplete&&v.isComplete&&b.isComplete;
+        [cmd waitUntilCompleted];
+        if (!early || !after || !inside || cmd.error) {
+            fprintf(stderr,"busy %u: early %d after %d in handler %d\n",borrowed,early,after,inside);ok=0;
+        }
+    }
+    return ok;
+}
+
+// Two textures of one surface in one command buffer: draw into the first, read the second.
+static int twins_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
+{
+    NSDictionary *props=@{(__bridge NSString *)kIOSurfaceWidth:@64,(__bridge NSString *)kIOSurfaceHeight:@64,
+        (__bridge NSString *)kIOSurfaceBytesPerElement:@4,(__bridge NSString *)kIOSurfacePixelFormat:@((uint32_t)'BGRA')};
+    IOSurfaceRef s=IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    if (!s) return 0;
+    int ok=1;
+    for (unsigned round=0;round<2;round++) @autoreleasepool {
+        MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+            width:64 height:64 mipmapped:NO];
+        td.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
+        id<MTLTexture> a=[d newTextureWithDescriptor:td iosurface:s plane:0];
+        td.usage=MTLTextureUsageShaderRead;
+        id<MTLTexture> b=[d newTextureWithDescriptor:td iosurface:s plane:0];
+        id<MTLBuffer> out=[d newBufferWithLength:64*64*4 options:MTLResourceStorageModeShared];
+        if (!a || !b || !out || b.parentTexture || b.usage!=MTLTextureUsageShaderRead || b.iosurface!=s) {ok=0;break;}
+        MTLRenderPassDescriptor *rp=[MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture=a;
+        rp.colorAttachments[0].loadAction=MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction=MTLStoreActionStore;
+        rp.colorAttachments[0].clearColor=round?MTLClearColorMake(0,0,1,1):MTLClearColorMake(1,0,0,1);
+        id<MTLCommandBuffer> cmd=[q commandBuffer];
+        [[cmd renderCommandEncoderWithDescriptor:rp] endEncoding];
+        a=nil;rp=nil; // the second texture must keep the image alive
+        id<MTLBlitCommandEncoder> e=[cmd blitCommandEncoder];
+        [e copyFromTexture:b sourceSlice:0 sourceLevel:0 sourceOrigin:(MTLOrigin){0,0,0} sourceSize:(MTLSize){64,64,1}
+            toBuffer:out destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:256*64];
+        [e endEncoding];
+        if (!submit(cmd)) {ok=0;break;}
+        uint32_t want=round?0xff0000ffu:0xffff0000u, bad=0;
+        const uint32_t *got=out.contents;
+        for (unsigned i=0;i<64*64;i++) bad+=got[i]!=want;
+        IOSurfaceLock(s,kIOSurfaceLockReadOnly,NULL);
+        for (unsigned y=0;y<64;y++) for (unsigned x=0;x<64;x++)
+            bad+=((const uint32_t *)((const char *)IOSurfaceGetBaseAddress(s)+y*IOSurfaceGetBytesPerRow(s)))[x]!=want;
+        IOSurfaceUnlock(s,kIOSurfaceLockReadOnly,NULL);
+        if (bad) {fprintf(stderr,"twins round %u: %u wrong pixels\n",round,bad);ok=0;}
+    }
+    CFRelease(s);
+    return ok;
+}
+
 #include "compositor.inc"
+#include "frame118.inc"
 #include "round2.inc"
 
 // One pass. Change the low address bits, cross a slot boundary, then rebind.
@@ -495,12 +731,50 @@ static int constants_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
     return !memcmp(pixels,want,sizeof want);
 }
 
+#include "compute.inc"
+
+// Keep one client, one queue and both BOs alive while the operator sleeps
+// the display or the machine. Read the old data via a fresh GPU copy.
+static int resume_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
+{
+    id<MTLBuffer> a=[d newBufferWithLength:4096 options:0];
+    id<MTLBuffer> b=[d newBufferWithLength:4096 options:0];
+    if(!a||!b||!b.contents)return 0;
+    __block int calls=0;
+    for(int i=0;i<2;i++){
+        id<MTLCommandBuffer> cmd=[q commandBuffer];
+        id<MTLBlitCommandEncoder> e=[cmd blitCommandEncoder];
+        if(!e)return 0;
+        if(!i)[e fillBuffer:a range:NSMakeRange(0,4096) value:0x5a];
+        else [e copyFromBuffer:a sourceOffset:0 toBuffer:b destinationOffset:0 size:4096];
+        [e endEncoding];
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer> done){
+            if(!done.error&&done.status==MTLCommandBufferStatusCompleted)calls++;
+        }];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if(cmd.error||calls!=i+1)return 0;
+        if(!i){
+            fprintf(stderr,"resume: ready, 30 seconds before the copy\n");
+            for(int tick=0;tick<300;tick++)usleep(100000);
+        }
+    }
+    for(unsigned i=0;i<4096;i++)if(((uint8_t *)b.contents)[i]!=0x5a)return 0;
+    return handoff_probe(d,q);
+}
+
 /* An optional probe name stops the run after it, so each GPU step can be run alone. */
 int main(int argc,char **argv)
 {
     @autoreleasepool {
         const struct {const char *name;int (*run)(id<MTLDevice>,id<MTLCommandQueue>);} extra[]={
-            {"readback",readback_probe},{"reduced",reduced_probe},
+            {"frame118",test_frame_preserves_sampled_pixels},
+            {"resume",resume_probe},
+            {"compute_sample",compute_sample},{"compute_images",compute_images},{"compute_spread",compute_spread},{"compute_tail",compute_tail},
+            {"compute_api",compute_api},{"compute_groups",compute_groups},
+            {"compute_threads",compute_threads},{"compute_indirect",compute_indirect},
+            {"nocopy",nocopy_probe},{"nocopy_draw",nocopy_draw_probe},
+            {"spill",spill_probe},{"busy",busy_probe},{"twins",twins_probe},{"readback",readback_probe},{"reduced",reduced_probe},
             {"constants",constants_probe},{"handoff",handoff_probe},{"heaps",heaps_probe},{"events",events_probe},{"commands",commands_probe},
             {"passes",passes_probe},{"blits",blits_probe},
             {"views",views_probe},{"faces",faces_probe},{"alpha",alpha_probe},
@@ -534,7 +808,7 @@ int main(int argc,char **argv)
         if (argc>1) {
             for (last=DEVICE;last<=BLEND && strcmp(argv[1],names[last]);last++) {}
             if (argc>2 || last>BLEND) {
-                fprintf(stderr,"usage: tvk-metal-tests [constants|planes|device|buffer_copy|clear|triangle|cube|texture|blend|desktop|flight|heaps|events|commands|passes|blits|views|faces|alpha|stencil|samplers|formats]\n");
+                fprintf(stderr,"usage: tvk-metal-tests [compute_images|compute_spread|compute_sample|compute_tail|compute_api|compute_groups|compute_threads|compute_indirect|constants|planes|device|nocopy|nocopy_draw|buffer_copy|clear|triangle|cube|texture|blend|desktop|flight|heaps|events|commands|passes|blits|views|faces|alpha|stencil|samplers|formats]\n");
                 return 2;
             }
         }

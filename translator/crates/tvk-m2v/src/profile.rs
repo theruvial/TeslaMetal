@@ -35,6 +35,8 @@ pub fn device() -> Result<Device, metal2vulkan::error::Error> {
     let mut d = DeviceDescription::new(ApiVersion::V1_2);
     d.features.extend([
         VkFeature::ShaderInt64,
+        VkFeature::ShaderStorageImageWriteWithoutFormat,
+        VkFeature::ShaderStorageImageArrayDynamicIndexing,
         VkFeature::BufferDeviceAddress,
         VkFeature::ShaderSampledImageArrayDynamicIndexing,
     ]);
@@ -110,6 +112,11 @@ pub fn device() -> Result<Device, metal2vulkan::error::Error> {
         // tvk_format.c marks these N (render and sample, no fixed-function blending).
         if matches!(f, F::R16_UNORM | F::R16G16_UNORM | F::R16G16B16A16_UNORM) {
             flags = B::COLOR_ATTACHMENT | B::SAMPLED_IMAGE | B::SAMPLED_IMAGE_FILTER_LINEAR;
+        }
+        if matches!(f, F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM | F::R8_UNORM |
+                       F::R8G8_UNORM | F::R16_SFLOAT | F::R32_SFLOAT | F::R16G16B16A16_SFLOAT |
+                       F::R16G16_SFLOAT | F::R32G32_SFLOAT | F::R32G32B32A32_SFLOAT) {
+            flags |= B::STORAGE_IMAGE;
         }
         let mut p = FormatProperties::from_legacy(
             B::empty(),

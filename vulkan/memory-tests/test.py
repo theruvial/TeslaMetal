@@ -33,23 +33,23 @@ with tempfile.TemporaryDirectory(dir=root/'memory-tests') as tmp:
     assert d.lost() and d.used()==2 and not allocate()
     # Independent byte offsets from the short and full arena contract.
     # A page past each pool has no valid leaf. Exhaustion cannot wrap to page zero.
-    for mb in (16,32,64,96):
+    for mb in (16,32,64,96,128):
         arena=(c_uint32*(mb<<18))()
         d.start(arena)
         d.width(mb)
-        if mb==96:
+        if mb>=96:
             assert d.init() and not d.mmio()
             d.configure(1,1)
         assert not d.init()
-        size=(mb-1-(mb==96))<<20
+        size=(mb-1-(mb>=96))<<20
         assert not allocate(size+4096)
         arena[-1]=0xa5a5a5a5
-        assert allocate(size-4096)==(0x4200000 if mb==96 else 0x4100000)
+        assert allocate(size-4096)==(0x4200000 if mb>=96 else 0x4100000)
         assert arena[-1]==0xa5a5a5a5
         tail=allocate()
         assert tail==((64+mb)<<20)-4096 and arena[-1]==0
         assert not allocate() and d.used()==size//4096
-        last=word((0x4100000 if mb==96 else 0x4021000)+(tail>>12)*8)
+        last=word((0x4100000 if mb>=96 else 0x4021000)+(tail>>12)*8)
         assert arena[last]==0xaf000000+tail+0x31
         assert not arena[last+1] and not arena[last+2]
         d.release(tail+4096)
@@ -57,6 +57,35 @@ with tempfile.TemporaryDirectory(dir=root/'memory-tests') as tmp:
         d.release(tail)
         assert not arena[last] and allocate()==tail
         assert not d.lost()
+    # Reuse every wired-table arena page twice, with identity and shuffled pictures.
+    for mode,base in [(0,66<<20),(2,384<<20)]:
+        d.start(arena)
+        d.width(128)
+        d.configure(1,mode)
+        assert not d.init()
+        for cycle in range(2):
+            images=[d.alloc(65537,2<<20,65536,2,0x70,0) for _ in range(63)]
+            assert images==[base+(i<<21) for i in range(63)]
+            assert not d.alloc(65537,4096,65536,2,0x70,0)
+            assert d.used()==126*256 and not d.lost()
+            for image in reversed(images):
+                d.release(image)
+            assert not d.used() and not d.lost()
+    # 184 MiB: every page up to 8 MiB below the end of stolen memory, filled,
+    # freed and filled again. The last pages are the ones nothing used before.
+    arena=(c_uint32*(184<<18))()
+    d.start(arena)
+    d.width(184)
+    d.configure(1,1)
+    assert not d.init()
+    for cycle in range(2):
+        images=[d.alloc(65537,2<<20,65536,2,0x70,0) for _ in range(91)]
+        assert images==[(66<<20)+(i<<21) for i in range(91)]
+        assert not d.alloc(65537,4096,65536,2,0x70,0)
+        assert d.used()==182*256 and not d.lost()
+        for image in images:
+            d.release(image)
+        assert not d.used() and not d.lost()
     print("sizeof(gpu)",d.gpu_bytes())
     d.start(arena)
     d.width(96)

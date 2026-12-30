@@ -6,6 +6,15 @@ static uint32_t mipExtent(uint32_t n,unsigned level){
 static BOOL span(NSUInteger first,NSUInteger count,NSUInteger total){
     return count&&first<total&&count<=total-first;
 }
+static BOOL writablePixel(MTLPixelFormat pixel){
+    switch(pixel){
+    case MTLPixelFormatBGRA8Unorm:case MTLPixelFormatRGBA8Unorm:
+    case MTLPixelFormatR8Unorm:case MTLPixelFormatRG8Unorm:
+    case MTLPixelFormatRGBA16Float:case MTLPixelFormatR16Float:case MTLPixelFormatR32Float:
+    case MTLPixelFormatRG16Float:case MTLPixelFormatRG32Float:case MTLPixelFormatRGBA32Float:return YES; // MPS box and tent
+    default:return NO;
+    }
+}
 static BOOL imageInfo(MTLTextureDescriptor *d,VkImageCreateInfo *ci){
     VkFormat f=format(d.pixelFormat);
     BOOL cube=d.textureType==MTLTextureTypeCube,array=d.textureType==MTLTextureType2DArray;
@@ -26,6 +35,7 @@ static BOOL imageInfo(MTLTextureDescriptor *d,VkImageCreateInfo *ci){
         .format=f,.extent={d.width,d.height,1},.mipLevels=d.mipmapLevelCount,.arrayLayers=layers,.samples=1,
         .usage=VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|
         (depth?VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT:VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)};
+    if((!d.usage||(d.usage&MTLTextureUsageShaderWrite))&&writablePixel(d.pixelFormat))ci->usage|=VK_IMAGE_USAGE_STORAGE_BIT;
     return YES;
 }
 static BOOL createView(TVTexture *t,BOOL attachment){

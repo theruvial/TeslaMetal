@@ -148,6 +148,27 @@ MergeSplits::visit(BasicBlock *bb)
 
 // =============================================================================
 
+/* TVK_FOLDS=N: LoadPropagation makes only its first N changes, counted over the whole process, and reports change N.
+ * A binary search then names the one change that breaks a shader. Operation numbers only, never code. Test use. */
+static bool
+tvk_fold(const Instruction *i, int s, const Instruction *ld)
+{
+   static const char *const env = getenv("TVK_FOLDS");
+   static const int limit = env ? atoi(env) : 0;
+   static int n;
+   if (!env)
+      return true;
+   ++n;
+   if (n == limit)
+      ERROR("tvk change %d: op %u dtype %d stype %d src %d of %d file %u dtype %d offset %d flags %d %d pred %d sub %u\n", n, i->op,
+            i->dType, i->sType, s, i->srcCount(), ld ? ld->src(0).getFile() : 0, ld ? ld->dType : 0,
+            ld && ld->src(0).getFile() != FILE_IMMEDIATE ? ld->getSrc(0)->reg.data.offset : -1,
+            i->flagsDef, i->flagsSrc, i->predSrc, i->subOp);
+   if (n % 50 == 0)
+      ERROR("tvk changes %d\n", n);
+   return n <= limit;
+}
+
 class LoadPropagation : public Pass
 {
 private:
@@ -222,13 +243,21 @@ LoadPropagation::checkSwapSrc01(Instruction *insn)
       if ((!isImmdLoad(i1) && !isCSpaceLoad(i1)) ||
           !targ->insnCanLoad(insn, 1, i1) ||
           i0refs < i1refs)
+      {
+         if (!tvk_fold(insn, -1, NULL))
+            return;
          insn->swapSources(0, 1);
+      }
       else
          return;
    } else
    if (isAttribOrSharedLoad(i1)) {
       if (!isAttribOrSharedLoad(i0))
+      {
+         if (!tvk_fold(insn, -1, NULL))
+            return;
          insn->swapSources(0, 1);
+      }
       else
          return;
    } else {
@@ -280,6 +309,8 @@ LoadPropagation::visit(BasicBlock *bb)
          if (ld->op == OP_LOAD && ld->subOp == NV50_IR_SUBOP_LOAD_LOCKED)
             continue;
          if (!targ->insnCanLoad(i, s, ld))
+            continue;
+         if (!tvk_fold(i, s, ld))
             continue;
 
          // propagate !
@@ -667,7 +698,24 @@ ConstantFolding::expr(Instruction *i,
       res.data.u64 = a->data.u64 ^ b->data.u64;
       break;
    case OP_SHL:
-      res.data.u32 = a->data.u32 << b->data.u32;
+      switch (i->dType) {
+      case TYPE_U8:
+      case TYPE_S8:
+         res.data.u32 = b->data.u32 < 8 ?
+            (a->data.u32 << b->data.u32) & 0xff : 0;
+         break;
+      case TYPE_U16:
+      case TYPE_S16:
+         res.data.u32 = b->data.u32 < 16 ?
+            (a->data.u32 << b->data.u32) & 0xffff : 0;
+         break;
+      case TYPE_U32:
+      case TYPE_S32:
+         res.data.u32 = a->data.u32 << b->data.u32;
+         break;
+      default:
+         return;
+      }
       break;
    case OP_SHR:
       switch (i->dType) {
@@ -4067,14 +4115,24 @@ DeadCodeElim::checkSplitLoad(Instruction *ld1)
 
 // =============================================================================
 
+/* TVK_SKIP_PASSES: a bit mask, in the order below, to find the step that breaks a shader without reading it. */
+static bool
+tvk_skip(unsigned pass)
+{
+   const char *mask = getenv("TVK_SKIP_PASSES");
+   return mask && pass < 32 && (strtoul(mask, NULL, 0) >> pass & 1);
+}
+
 #define RUN_PASS(l, n, f)                       \
-   if (level >= (l)) {                          \
+   if (!tvk_skip(__COUNTER__ - tvk_first) && level >= (l)) { \
       if (dbgFlags & NV50_IR_DEBUG_VERBOSE)     \
          INFO("PEEPHOLE: %s\n", #n);            \
       n pass;                                   \
       if (!pass.f(this))                        \
          return false;                          \
    }
+
+enum { tvk_first = __COUNTER__ + 1 };
 
 bool
 Program::optimizeSSA(int level)

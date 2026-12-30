@@ -91,7 +91,7 @@ static unsigned compile(bool fast, bool table)
    nir_store_var(&b, out, sum, 15);
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    struct tvk_shader sh = { .ubo_count = 2 };
-   struct tvk_slot_map map = { .sh = &sh, .global = 1 };
+   struct tvk_slot_map map = { .sh = &sh, .global = 1, .global_tex = true };
    tvk_lower_nir(b.shader, &map, false, false, fast);
    unsigned fetches = tvk_measure(b.shader).tex;
    if (fast && (sh.constant_count != 1 || sh.constants[0].end != 260 ||

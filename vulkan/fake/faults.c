@@ -82,7 +82,64 @@ static void test_sizes_and_close(void) {
  expect_no_clients();
 }
 
+static void test_shader_fault(int enabled, int expire) {
+ boot(3);
+ dev.recover=enabled!=0;
+ uint32_t id;
+ assert(!gpu_open(&dev,&id));
+ #define H(op,type) {TVK_MAGIC,TVK_ABI_VERSION,TVK_OP_##op,sizeof(struct type),0}
+ struct tvk_buffer_create_req b={.hdr=H(BUFFER_CREATE,tvk_buffer_create_req),
+   .size=4096,.align=4096,.domain=TVK_DOMAIN_GART};
+ struct tvk_buffer_reply bo;
+ assert(!gpu_request(&dev,id,&b,sizeof b,&bo,sizeof bo));
+ hw.owner[0]=id;
+ struct tvk_channel_create_req c={.hdr=H(CHANNEL_CREATE,tvk_channel_create_req),
+   .object_count=1,.objects={{77,TVK_CLASS_M2MF}}};
+ struct tvk_channel_reply cr;
+ assert(!gpu_request(&dev,id,&c,sizeof c,&cr,sizeof cr));
+ struct tvk_submit_req s={.hdr=H(SUBMIT,tvk_submit_req),.channel=cr.channel,
+   .buffer_count=1,.push_count=1,.buffers={{bo.handle,3}},.pushes={{0,0,0,8}}};
+ struct tvk_submit_reply sr;
+ struct tvk_wait_req w={.hdr=H(WAIT,tvk_wait_req),.handle=bo.handle,.flags=TVK_WAIT_WRITE};
+ #undef H
+ *phys(CLIENT)=1<<18;
+ *phys(CLIENT+4)=77;
+ for (unsigned i=0;i<4;i++) {
+   if (expire && !i) {
+     uint64_t ref=dev.ref;
+     assert(gpu_channel_stop(&dev,ref) && !gpu_down(&dev));
+     dev.s.up=0;
+     assert(!gpu_preflight(&dev) && !gpu_restart(&dev,ref));
+     dev.rebind=1;
+     assert(gpu_request(&dev,id,&s,sizeof s,&sr,sizeof sr)==TVK_E_REBIND);
+     assert(!hw.scheduled && !dev.pending && !sr.sequence);
+     assert(!gpu_request(&dev,id,&s,sizeof s,&sr,sizeof sr));
+     assert(!gpu_sync(&dev) && hw.sub[0]==TVK_CLASS_M2MF);
+   }
+   if (expire && i==3) hw.ns+=60000000000ull;
+   assert(!gpu_request(&dev,id,&s,sizeof s,&sr,sizeof sr));
+   hw.scheduled=0;
+   R(0x400108)=128; R(0x400100)=0x200000; R(0x40831c)=4096;
+   if (enabled==2) R(0x400108)|=1; /* unrelated GR trap mixed in */
+   if (enabled==3) hw.inject=DOWN; /* MC refuses the reset */
+   if (enabled!=1 || (i==3 && !expire)) {
+     assert(gpu_sync(&dev)<0 && dev.s.lost && dev.pending && dev.resets==i);
+     return;
+   }
+   assert(!gpu_sync(&dev) && dev.resets==i+1 && !dev.s.lost && !dev.pending);
+   assert(gpu_request(&dev,id,&w,sizeof w,NULL,0)==TVK_E_BATCH);
+   w.flags=0;
+   assert(gpu_request(&dev,id,&w,sizeof w,NULL,0)==TVK_E_BATCH);
+   assert(!gpu_request(&dev,id,&s,sizeof s,&sr,sizeof sr));
+   assert(!gpu_sync(&dev) && hw.sub[0]==TVK_CLASS_M2MF);
+   assert(!gpu_request(&dev,id,&w,sizeof w,NULL,0));
+ }
+ assert(!gpu_close(&dev,id));
+}
+
 void faults(const int *alloc,const int *calls) {
+ test_shader_fault(2,0); test_shader_fault(3,0); test_shader_fault(0,0); test_shader_fault(1,0); test_shader_fault(1,1);
+ puts("passed shader recovery, both WAIT modes, next PUT, sliding limit and opt-out");
  test_sizes_and_close();
  puts("passed boot levels, unsafe display, bad sizes, double close");
  loss(STALL,GET); loss(MISS,0x4068000); loss(MMU,FAULT);

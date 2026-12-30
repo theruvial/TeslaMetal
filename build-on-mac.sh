@@ -22,6 +22,9 @@ arch=(-arch x86_64 -mmacosx-version-min=12.0 -march=core2)
 common=("${arch[@]}" -O2 -fobjc-arc -fblocks -Wall -Wextra -Wno-unused-function -Wl,-rpath,@loader_path)
 # TVK_WATCH=1 adds a time and memory report every five seconds (metal/Watch.inc).
 [[ -z "${TVK_WATCH:-}" ]] || common+=(-DTVK_WATCH)
+# On by default since 2026-12-30: waits for finished work and tries once more when graphics memory is full
+# (a refused picture made WindowServer stop when a video opened). TVK_PRESSURE=0 leaves it out.
+[[ "${TVK_PRESSURE:-1}" == 0 ]] || common+=(-DTVK_PRESSURE)
 inc=(-Ivulkan/mesa/include -Itranslator/crates/tvk-m2v -Imetal -Ivulkan/driver -Ivulkan/big)
 # The translator keeps its own dynamic library because of its licence (GPL/LGPL).
 clang "${arch[@]}" -dynamiclib -Wl,-force_load,translator/libtvk_m2v.a \

@@ -19,7 +19,7 @@
 #include <string.h>
 
 enum { TVK_W = 64, TVK_H = 48 };
-enum { FAM_BLEND = 1, FAM_MASK, FAM_COMPARE, FAM_SAMPLER, FAM_VFMT, FAM_CULL };
+enum { FAM_BLEND = 1, FAM_MASK, FAM_COMPARE, FAM_SAMPLER, FAM_VFMT, FAM_CULL, FAM_DESKTOP };
 enum { REF_NONE = 0, REF_PIPELINE = 1, REF_SAMPLER = 2, REF_TEXTURE = 3 };
 
 struct tvk_case {
@@ -133,73 +133,152 @@ static void compare_expected(const struct tvk_case *c, uint8_t out[4])
 }
 
 /* ------------------------------------------------------------ sampler */
-/* Texture is the case's 4x4 RGBA8 data blob, row 0 first (v small).
- * Every pixel case in this set uses one address mode for both axes
- * (the generator guarantees s==t); the reference takes the s mode. */
-static const uint8_t *sampler_texel(const struct tvk_case *c, int x, int y)
+/* Texture data is the case's RGBA8 blob, row 0 first (v small): a
+ * single 4x4 level, or - when i[9] marks a mipmapped texture - the
+ * levels 4x4, 2x2, 1x1 concatenated in that order. Level contents are
+ * case input data; the reference samples the same bytes.
+ * Address modes (MTLSamplerAddressMode): 0 ClampToEdge, 1
+ * MirrorClampToEdge, 2 Repeat, 3 MirrorRepeat, 4 ClampToZero,
+ * 5 ClampToBorderColor. MirrorClampToEdge follows the public wrap
+ * definition wrap(u) = min(1-1/(2*size), max(1/(2*size), |u|))
+ * (GL_ARB_texture_mirror_clamp_to_edge, whose definition the Vulkan
+ * mode of the same name shares: mirrored once, in the negative
+ * direction only, then clamped to the edge texel centres). For texel
+ * selection that is exactly "mirror a negative tap index once, clamp
+ * positive indices to the edge", and "clamp |u| to [0,1]" for nearest.
+ * Border colours are the documented MTLSamplerBorderColor values:
+ * TransparentBlack (0,0,0,0), OpaqueBlack (0,0,0,1), OpaqueWhite
+ * (1,1,1,1); ClampToZero is defined as the transparent-black border.
+ * Level of detail follows the public Vulkan texel-filtering rules,
+ * which Metal follows: lambda = log2 of the largest texel footprint,
+ * mipFilter Nearest takes the nearest level, Linear blends the two
+ * bracketing levels with weight frac(lambda); the available levels
+ * clamp the result. Anisotropy (i[6]) is documented to apply only
+ * under minification; the anisotropy case here magnifies, where the
+ * plain magFilter result is the documented one.
+ * Every linear case in this set uses one address mode for both axes
+ * (the generator guarantees s==t); linear taps take the s mode, as
+ * before. Nearest resolves each axis by its own mode. */
+static const uint8_t *sampler_level_base(const struct tvk_case *c, int level, int *size)
 {
-    return c->data + (y * 4 + x) * 4;
+    const uint8_t *p = c->data;
+    int s = 4;
+    for (int l = 0; l < level; l++) { p += s * s * 4; s = s > 1 ? s / 2 : 1; }
+    *size = s;
+    return p;
 }
-/* Resolve one linear-filter tap at integer texel coords (ix,iy) under
- * the address mode; out-of-range taps under ClampToZero are the border
- * colour (0,0,0,0). */
-static void sampler_tap(const struct tvk_case *c, int mode, int ix, int iy, double rgba[4])
+static void sampler_border(const struct tvk_case *c, int mode, double rgba[4])
 {
-    int ax = ix, ay = iy;
-    switch (mode) {
-    case 0: ax = ix < 0 ? 0 : ix > 3 ? 3 : ix; ay = iy < 0 ? 0 : iy > 3 ? 3 : iy; break;
-    case 2: ax = ((ix % 4) + 4) % 4; ay = ((iy % 4) + 4) % 4; break;
-    case 3: { int mx = ((ix % 8) + 8) % 8, my = ((iy % 8) + 8) % 8;
-              ax = mx < 4 ? mx : 7 - mx; ay = my < 4 ? my : 7 - my; } break;
-    case 4: if (ix < 0 || ix > 3 || iy < 0 || iy > 3) {
-                rgba[0] = rgba[1] = rgba[2] = rgba[3] = 0; return; } break;
+    rgba[0] = rgba[1] = rgba[2] = rgba[3] = 0;
+    if (mode == 5) {
+        if (c->i[5] == 1) rgba[3] = 1;                             /* OpaqueBlack */
+        else if (c->i[5] == 2) rgba[0] = rgba[1] = rgba[2] = rgba[3] = 1; /* OpaqueWhite */
     }
-    const uint8_t *t = sampler_texel(c, ax, ay);
-    for (int j = 0; j < 4; j++) rgba[j] = t[j] / 255.0;
 }
-/* Nearest index under the address mode; returns 1 for the border. */
-static int sampler_nearest_idx(int mode, double u, int *idx)
+/* Resolve one texel index under the address mode for a level of the
+ * given size; returns 0 and sets *idx, or 1 for the border. */
+static int sampler_wrap_idx(int mode, int size, long ix, int *idx)
 {
-    double t = floor(u * 4.0);
     switch (mode) {
-    case 0: { double uu = u < 0 ? 0 : u > 1 ? 1 : u;
-              *idx = (int)floor(uu * 4.0); if (*idx > 3) *idx = 3; } return 0;
-    case 2: *idx = (int)(((long)t % 4 + 4) % 4); return 0;
-    case 3: { long m = ((long)t % 8 + 8) % 8; *idx = (int)(m < 4 ? m : 7 - m); } return 0;
-    case 4: if (t < 0 || t > 3) return 1; *idx = (int)t; return 0;
+    case 0: *idx = (int)(ix < 0 ? 0 : ix > size - 1 ? size - 1 : ix); return 0;
+    case 1: { long a = ix < 0 ? -ix - 1 : ix;
+              *idx = (int)(a > size - 1 ? size - 1 : a); } return 0;
+    case 2: *idx = (int)(((ix % size) + size) % size); return 0;
+    case 3: { long m = ((ix % (2L * size)) + 2L * size) % (2L * size);
+              *idx = (int)(m < size ? m : 2L * size - 1 - m); } return 0;
+    case 4: case 5: if (ix < 0 || ix > size - 1) return 1; *idx = (int)ix; return 0;
     }
     return 1;
+}
+/* One tap of a linear filter at integer texel coords (ix,iy) of one
+ * level; border taps take the border colour with their weight. */
+static void sampler_tap(const uint8_t *base, int size, const struct tvk_case *c,
+                        int mode, int ix, int iy, double rgba[4])
+{
+    int ax, ay;
+    if (sampler_wrap_idx(mode, size, ix, &ax) || sampler_wrap_idx(mode, size, iy, &ay)) {
+        sampler_border(c, mode, rgba);
+        return;
+    }
+    const uint8_t *t = base + (ay * size + ax) * 4;
+    for (int j = 0; j < 4; j++) rgba[j] = t[j] / 255.0;
+}
+/* Sample one level at normalized (u,v) with the given filter
+ * (0 Nearest, 1 Linear); result as doubles in [0,1]. */
+static void sampler_sample_level(const struct tvk_case *c, int level,
+                                 double u, double v, int filter, double rgba[4])
+{
+    int size;
+    const uint8_t *base = sampler_level_base(c, level, &size);
+    if (filter == 0) {
+        /* nearest index per axis under that axis's own mode, in
+         * continuous form: clamp/mirror first, then floor */
+        const int modes[2] = { c->i[0], c->i[1] };
+        const double coord[2] = { u, v };
+        int idx[2];
+        for (int a = 0; a < 2; a++) {
+            double uu = coord[a];
+            long t = (long)floor(uu * size);
+            if (modes[a] == 0) {
+                double cc = uu < 0 ? 0 : uu > 1 ? 1 : uu;
+                idx[a] = (int)floor(cc * size); if (idx[a] > size - 1) idx[a] = size - 1;
+            } else if (modes[a] == 1) {
+                double cc = fabs(uu); if (cc > 1) cc = 1;
+                idx[a] = (int)floor(cc * size); if (idx[a] > size - 1) idx[a] = size - 1;
+            } else if (sampler_wrap_idx(modes[a], size, t, &idx[a])) {
+                sampler_border(c, modes[a], rgba);
+                return;
+            }
+        }
+        const uint8_t *t = base + (idx[1] * size + idx[0]) * 4;
+        for (int j = 0; j < 4; j++) rgba[j] = t[j] / 255.0;
+        return;
+    }
+    double x = u * size - 0.5, y = v * size - 0.5;
+    int ix = (int)floor(x), iy = (int)floor(y);
+    double fx = x - ix, fy = y - iy;
+    double t00[4], t10[4], t01[4], t11[4];
+    sampler_tap(base, size, c, c->i[0], ix, iy, t00);
+    sampler_tap(base, size, c, c->i[0], ix + 1, iy, t10);
+    sampler_tap(base, size, c, c->i[0], ix, iy + 1, t01);
+    sampler_tap(base, size, c, c->i[0], ix + 1, iy + 1, t11);
+    for (int j = 0; j < 4; j++) {
+        double top = t00[j] * (1 - fx) + t10[j] * fx;
+        double bot = t01[j] * (1 - fx) + t11[j] * fx;
+        rgba[j] = top * (1 - fy) + bot * fy;
+    }
 }
 static void sampler_expected(const struct tvk_case *c, int px, int py, uint8_t out[4])
 {
     double u = c->f[0] + c->f[2] * (px + 0.5);
     double v = c->f[1] + c->f[3] * (py + 0.5);
-    double foot = fabs(c->f[2]) * 4.0, fv = fabs(c->f[3]) * 4.0;
+    /* footprint in level-0 texels per pixel; unnormalized coordinates
+     * are already texel units, normalized ones scale by the size */
+    double foot = fabs(c->f[2]), fv = fabs(c->f[3]);
+    if (c->i[7]) { foot *= 4.0; fv *= 4.0; }
     if (fv > foot) foot = fv;
-    int filter = (foot <= 1.0) ? c->i[3] : c->i[2];   /* magFilter : minFilter */
-    if (filter == 0) {
-        int ix, iy;
-        if (sampler_nearest_idx(c->i[0], u, &ix) ||
-            sampler_nearest_idx(c->i[1], v, &iy)) {
-            out[0] = out[1] = out[2] = out[3] = 0;
-            return;
-        }
-        const uint8_t *t = sampler_texel(c, ix, iy);
-        for (int j = 0; j < 4; j++) out[j] = t[j];
-        return;
-    }
-    double x = u * 4.0 - 0.5, y = v * 4.0 - 0.5;
-    int ix = (int)floor(x), iy = (int)floor(y);
-    double fx = x - ix, fy = y - iy;
-    double t00[4], t10[4], t01[4], t11[4], rgba[4];
-    sampler_tap(c, c->i[0], ix, iy, t00);
-    sampler_tap(c, c->i[0], ix + 1, iy, t10);
-    sampler_tap(c, c->i[0], ix, iy + 1, t01);
-    sampler_tap(c, c->i[0], ix + 1, iy + 1, t11);
-    for (int j = 0; j < 4; j++) {
-        double top = t00[j] * (1 - fx) + t10[j] * fx;
-        double bot = t01[j] * (1 - fx) + t11[j] * fx;
-        rgba[j] = top * (1 - fy) + bot * fy;
+    if (!c->i[7]) { u /= 4.0; v /= 4.0; }   /* texel units -> normalized */
+    double rgba[4];
+    if (!c->i[9] || foot <= 1.0 || c->i[4] == 0) {
+        /* single level, magnification, or mipFilter NotMipmapped:
+         * level 0 with the mag or min filter as the footprint says */
+        int filter = (foot <= 1.0) ? c->i[3] : c->i[2];
+        sampler_sample_level(c, 0, u, v, filter, rgba);
+    } else if (c->i[4] == 1) {              /* mipFilter Nearest */
+        int level = (int)floor(log2(foot) + 0.5);
+        if (level < 0) level = 0;
+        if (level > 2) level = 2;
+        sampler_sample_level(c, level, u, v, c->i[2], rgba);
+    } else {                                /* mipFilter Linear */
+        double lam = log2(foot);
+        int level = (int)floor(lam);
+        double frac = lam - level;
+        if (level > 1) { level = 1; frac = 1.0; }
+        if (level < 0) { level = 0; frac = 0.0; }
+        double lo[4], hi[4];
+        sampler_sample_level(c, level, u, v, c->i[2], lo);
+        sampler_sample_level(c, level + 1, u, v, c->i[2], hi);
+        for (int j = 0; j < 4; j++) rgba[j] = lo[j] * (1 - frac) + hi[j] * frac;
     }
     bytes_of(rgba, out);
 }
@@ -374,6 +453,68 @@ static void cull_expected(const struct tvk_case *c, int px, int py, uint8_t out[
     bytes_of(inside && drawn ? c->f : c->f + 4, out);
 }
 
+/* ------------------------------------------------------------ desktop */
+/* Round 6, piece 2: cases in the shape of what the desktop does.
+ * For the painter subkinds (i[0] = 0 passes, 2 wrap, 3 screenshot)
+ * the case data is a draw list produced by gen_cases.py: 8-byte
+ * records x0,y0,x1,y1,r,g,b,a - an axis-aligned rectangle in target
+ * pixels (y down) filled with one RGBA8 colour, drawn with blending
+ * off. The documented result of a sequence of such draws is
+ * painter's order: a pixel takes the colour of the last draw whose
+ * rectangle contains it, or the clear colour (f[0..3]) when none
+ * does. Rectangles align to pixel boundaries, so coverage is exact:
+ * the runner draws each as two triangles whose shared diagonal
+ * cannot change the union, and no pixel centre lies on an edge.
+ * Draw colours are stored as the exact bytes; the runner passes
+ * them as byte/255 floats, inside the +-1 verify tolerance.
+ * i[] per subkind: 0: i[1]=passes, i[2]=draws (the pass structure
+ * does not change the picture, only how the runner encodes it).
+ * 2: i[1]=draws, i[2]=passes; the wrappers share one storage, so
+ * which wrapper a pass rendered through is likewise invisible.
+ * 3: i[1]=stage-1 draws, i[2]=total draws; ref3_verify_upto checks
+ * the picture after a prefix of the list (the mid-stream
+ * screenshot). Subkind 1 (churn) has no draw list: data is one
+ * RGBA8 colour per texture, and the target is an 8x4 grid of 8x12
+ * cells; cell k shows texture k's colour - each texture is a
+ * constant colour sampled with Nearest, so every tap is that
+ * colour, by the sampler rules above. */
+static void desktop_paint(const struct tvk_case *c, int px, int py,
+                          unsigned upto, uint8_t out[4])
+{
+    bytes_of(c->f, out);
+    unsigned n = c->data_len / 8;
+    if (upto < n) n = upto;
+    for (unsigned k = 0; k < n; k++) {
+        const uint8_t *d = c->data + 8 * k;
+        if (px >= d[0] && px < d[2] && py >= d[1] && py < d[3])
+            memcpy(out, d + 4, 4);
+    }
+}
+static void desktop_expected(const struct tvk_case *c, int px, int py, uint8_t out[4])
+{
+    if (c->i[0] == 1) {
+        int cell = (py / 12) * 8 + (px / 8);
+        memcpy(out, c->data + 4 * (unsigned)cell, 4);
+        return;
+    }
+    desktop_paint(c, px, py, c->data_len / 8, out);
+}
+/* Verify a stage picture: the result of only the first `upto`
+ * draws of a painter case (the screenshot subkind's mid-stream
+ * readback). Same +-1 tolerance as ref3_verify. */
+static int ref3_verify_upto(const struct tvk_case *c, const uint8_t *pixels, unsigned upto)
+{
+    for (int y = 0; y < TVK_H; y++) for (int x = 0; x < TVK_W; x++) {
+        uint8_t target[4];
+        desktop_paint(c, x, y, upto, target);
+        for (int j = 0; j < 4; j++) {
+            int diff = (int)pixels[(y * TVK_W + x) * 4 + j] - target[j];
+            if (diff < -1 || diff > 1) return 0;
+        }
+    }
+    return 1;
+}
+
 /* ------------------------------------------------------------ dispatch */
 static void ref3_expected(const struct tvk_case *c, int px, int py, uint8_t out[4])
 {
@@ -384,6 +525,7 @@ static void ref3_expected(const struct tvk_case *c, int px, int py, uint8_t out[
     case FAM_SAMPLER: sampler_expected(c, px, py, out); break;
     case FAM_VFMT:    vfmt_expected(c, px, py, out); break;
     case FAM_CULL:    cull_expected(c, px, py, out); break;
+    case FAM_DESKTOP: desktop_expected(c, px, py, out); break;
     default: out[0] = out[1] = out[2] = out[3] = 0; break;
     }
 }

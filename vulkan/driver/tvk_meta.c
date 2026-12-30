@@ -81,6 +81,7 @@ struct tvk_meta_save {
 static void
 tvk_meta_begin(struct tvk_cmd_buffer *cmd, struct tvk_meta_save *s)
 {
+   cmd->reuse.end = 0;
    s->gfx = cmd->gfx;
    s->dyn = cmd->vk.dynamic_graphics_state;
    s->vi = cmd->dyn_vi;
@@ -97,6 +98,7 @@ tvk_meta_end(struct tvk_cmd_buffer *cmd, struct tvk_meta_save *s)
    if (cmd->push_set[0])
       tvk_push_set_free(dev, cmd->push_set[0]);
    cmd->push_set[0] = s->push_set;
+   cmd->reuse.end = 0;
    cmd->gfx = s->gfx;
    cmd->vk.dynamic_graphics_state = s->dyn;
    cmd->dyn_vi = s->vi;

@@ -41,6 +41,8 @@ static void write_reg(void *p,uint32_t a,uint32_t v) {
  switch (a) {
  case 0x200:
    if (hw.inject==DOWN && (R(a)&0x201000)==0x201000 && !(v&0x201000)) return;
+   assert(!((R(a)^v)&~0x201100u));
+   if (!(v&0x201000)) R(0x400100)=R(0x400108)=R(0x40831c)=0;
    if (!(v&256)) {
      hw.reset=1; hw.slots=0;
      for (unsigned i=0;i<128;i++) R(0x2600+4*i)=0x345+i;

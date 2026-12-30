@@ -73,6 +73,9 @@ cli = ["serde"]
 # `From` conversions between the plain-data `vk` values and `ash::vk`, and
 # `DeviceDescription::query` (DESIGN §2.2 `ash_interop`).
 ash = ["dep:ash"]
+# The consumer offers no extended-range pixel format (BGR10_XR, BGRA10_XR, RGB10A8_2P_XR10), so
+# no function decodes one. TeslaMetal, 2026-12-30.
+no-extended-formats = []
 
 [dev-dependencies]
 # The tests' fixture assemblers and fixture directories. Path-only, so `cargo

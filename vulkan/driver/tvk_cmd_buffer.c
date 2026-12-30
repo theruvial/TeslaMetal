@@ -36,6 +36,10 @@ tvk_cmd_space(struct tvk_cmd_buffer *cmd, uint32_t words)
 void
 tvk_cmd_ref_bo(struct tvk_cmd_buffer *cmd, struct tvk_bo *bo, bool write)
 {
+   /* Toda escritura GPU pasa por aqui al grabar: el BO queda marcado
+    * para siempre y ninguna variante de indice constante leera de el. */
+   if (write)
+      tvk_const_index_note_write(bo);
    util_dynarray_foreach(&cmd->refs, struct tvk_submit_bo, r) {
       if (r->bo == bo) {
          r->write |= write;
@@ -107,6 +111,8 @@ tvk_cmd_free_owned(struct tvk_cmd_buffer *cmd)
    memset(&cmd->cond, 0, sizeof(cmd->cond));
    memset(&cmd->gen, 0, sizeof(cmd->gen));
    cmd->usa_global = false;
+   cmd->serialized_end = 0;
+   cmd->global_write = false;
    cmd->upload = NULL;
    cmd->upload_used = 0;
    memset(&cmd->cs, 0, sizeof(cmd->cs));
@@ -183,6 +189,8 @@ tvk_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBegin
 {
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
    tvk_cmd_reset(&cmd->vk, 0);
+   const char *reuse = getenv("TVK_STATE_REUSE");
+   cmd->reuse = (struct tvk_draw_cache){ .enabled = reuse && !strcmp(reuse, "1") };
    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
    return VK_SUCCESS;
 }
@@ -212,6 +220,26 @@ tvk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer, const VkDependencyInfo *p
    tvk_cmd_serialize(cmd);
    /* Waiting alone leaves old texels in the texture cache. Same value as Mesa's
     * nv50 texture barrier. WindowServer samples its target mid-pass (2026-12-28). */
+   tvk_cmd_1(cmd, TVK_SUBC_3D, NV50_3D_TEX_CACHE_CTL, 0x20);
+}
+
+/* Only for the synthetic Metal host-read barrier. A write may become
+ * visible through a later map, even when the BO is currently unmapped. */
+PUBLIC void
+tvk_MetalClose1(VkCommandBuffer commandBuffer)
+{
+   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   bool deferred = cmd->indirect.size || cmd->stat_cells.size;
+   bool writes = deferred || cmd->global_write || cmd->usa_global;
+   util_dynarray_foreach(&cmd->refs, struct tvk_submit_bo, r)
+      writes |= r->write;
+   if (!writes && !cmd->cmds.size && !cmd->ibs.size)
+      return;
+
+   /* EndRendering often already serialized. Indirect work can append
+    * commands at submission without advancing the recorded word offset. */
+   if (writes && (deferred || !cmd->serialized_end || cmd->serialized_end != cmd->cmds.size))
+      tvk_cmd_serialize(cmd);
    tvk_cmd_1(cmd, TVK_SUBC_3D, NV50_3D_TEX_CACHE_CTL, 0x20);
 }
 
@@ -458,22 +486,65 @@ tvk_emit_dispatch_base(struct tvk_cmd_buffer *cmd, uint32_t bx, uint32_t by, uin
    p[0] = 0;
 }
 
+/* A block's registers must all fit one processor: 16384 on the GT21x family, given out
+ * for pairs of 32-thread warps. A launch over that raises data error 0x28,
+ * CP_NO_REG_SPACE_STRIPED, and loses the channel (Apple's blur on the 320M, 2026-12-29). */
+#define TVK_BLOCK_REGS 16384
+static uint32_t
+tvk_block_threads(const struct tvk_shader *sh)
+{
+   uint32_t warps = (TVK_BLOCK_REGS / (32 * MAX2(sh->max_gpr, 1))) & ~1u;
+   return MIN2(warps * 32, 512);
+}
+
+/* Private result for Metal's single-use recording. Query only after its
+ * fence signals. Returning an error from driver_submit loses Mesa's queue. */
+PUBLIC uint32_t
+tvk_MetalBatchFailed1(VkCommandBuffer commandBuffer)
+{
+   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   return __atomic_load_n(&cmd->batch_failed, __ATOMIC_ACQUIRE);
+}
+
+/* For our Metal layer, which reports the limit per pipeline. 0: no compute shader bound. */
+PUBLIC uint32_t
+tvk_MetalComputeThreads1(VkCommandBuffer commandBuffer)
+{
+   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   return cmd->cs.shader ? tvk_block_threads(cmd->cs.shader) : 0;
+}
+
 /* Estado del cálculo: buffers, constantes, programa y bloque */
 static bool
 tvk_flush_compute(struct tvk_cmd_buffer *cmd)
 {
    struct tvk_device *dev = tvk_cmd_device(cmd);
-   struct tvk_shader *sh = cmd->cs.shader;
+   struct tvk_shader *sh = (struct tvk_shader *)
+      tvk_const_index_select(cmd, cmd->cs.shader, &cmd->cs.d);
    uint32_t *p;
 
    if (!sh)
       return false;
+   static int say = -1;
+   if (say < 0)
+      say = getenv("TVK_CHECK_FIELDS") != NULL;
+   if (say)
+      fprintf(stderr, "tvk group: %ux%ux%u of at most %u, %u registers, %u local, %u shared, %u slots\n", sh->block[0], sh->block[1],
+              sh->block[2], tvk_block_threads(sh), sh->max_gpr, sh->tls_space, sh->smem_size, sh->ssbo_count + sh->img_count);
+   /* Check cached binaries too. */
+   if (sh->smem_size > 16384 || sh->ssbo_count + sh->img_count > TVK_MAX_SSBOS ||
+       !sh->block[0] || !sh->block[1] || !sh->block[2] || sh->block[2] > 64 ||
+       (uint64_t)sh->block[0] * sh->block[1] * sh->block[2] > tvk_block_threads(sh)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return false;
+   }
 
    /* SSBO → g[i] (+ tamaño en AUX para el compilador) */
    for (uint32_t i = 0; i < sh->ssbo_count; i++) {
       if (sh->ssbo[i].global) {
          /* memoria global: los 4 GiB bajos del espacio virtual (las direcciones de buffer quedan por debajo) */
          cmd->usa_global = true;
+         cmd->global_write = true;
          p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_GLOBAL(i), 5);
          p[0] = 0;
          p[1] = 0;
@@ -593,6 +664,11 @@ tvk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseX, uint32_t base
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
    if (!gx || !gy || !gz)
       return;
+   if (gx > 65535 || gy > 65535 || gz > 65535 ||
+       baseX > 65535 - gx || baseY > 65535 - gy || baseZ > 65535 - gz) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
    if (!tvk_flush_compute(cmd))
       return;
    tvk_emit_dispatch_base(cmd, baseX, baseY, baseZ, gx, gy, gz);
@@ -624,7 +700,11 @@ tvk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer, VkDevic
 {
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(tvk_buffer, buf, _buffer);
-   if (!buf->mem || !tvk_flush_compute(cmd))
+   if (!buf->mem || (offset & 3) || offset > buf->vk.size || buf->vk.size - offset < 12) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+   if (!tvk_flush_compute(cmd))
       return;
    struct tvk_cmd_indirect ind = {
       .at = util_dynarray_num_elements(&cmd->cmds, uint32_t),

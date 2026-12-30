@@ -665,6 +665,7 @@ fn layout(
                 let want = if p.tesla_fixed_bindings() {
                     match class {
                         HandleClass::Sampler { .. } => crate::device::TESLA_FIXED_BINDINGS,
+                        HandleClass::Image(i) if i.access == crate::pipeline::ImageAccess::Storage => crate::device::TESLA_STORAGE,
                         _ => crate::device::TESLA_FIXED_TEXTURES,
                     }
                 } else {
@@ -985,7 +986,8 @@ fn identity_set(
         set: 1,
         bindings: vec![
             array(0, vk::DescriptorType::SAMPLED_IMAGE, textures),
-            array(1, vk::DescriptorType::STORAGE_IMAGE, textures),
+            array(1, vk::DescriptorType::STORAGE_IMAGE,
+                if p.tesla_fixed_bindings() { crate::device::TESLA_STORAGE } else { textures }),
             array(2, vk::DescriptorType::SAMPLER, samplers),
             array(3, vk::DescriptorType::SAMPLER, samplers),
             array(4, vk::DescriptorType::SAMPLER, samplers),

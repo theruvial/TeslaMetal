@@ -19,6 +19,33 @@ _Static_assert(GPU_IB + 8 * IB_COUNT <= GPU_PUSH, "IB overlaps fence commands");
 /* First failure only. Leave MMU selectors, interrupts and all state intact.
  * Holes have zero address. Two offsets above BAR0 denote stolen words.
  * Unit gates follow the step runner. Never probe an engine in reset. */
+/* Bit 7 of 0x400108: a shader processor stopped. nouveau's nv50_gr_tp_trap and nv50_gr_mp_trap name the reason and the
+ * instruction. They take the places of queue and unit registers that say nothing about a shader. Reads only.
+ * Added for Apple's box filter, which faulted with nothing here to explain it (2026-12-29). */
+static void mp_trap(struct gpu *g)
+{
+    static const uint8_t room[] = { 12, 13, 14, 15, 16, 17, 18, 19, 26, 27, 28, 4, 5 };
+    static const uint8_t detail[] = { 0x14, 0x24, 0x70, 0x74 };
+    if (!(rd(g, 0x400108) & 0x80)) return;
+    uint32_t units = rd(g, 0x1540);
+    unsigned n = 0;
+    for (uint32_t tp = 0; tp < 16; ++tp) {
+        uint32_t a = 0x40831c + (tp << 11), cause;
+        if (!(units & 1u << tp) || !((cause = rd(g, a)) & 0x7fffffff)) continue;
+        if (n == sizeof room) return;
+        g->s.reg[room[n]] = a;
+        g->s.value[room[n++]] = cause;
+        for (uint32_t mp = 0; mp < 4; ++mp) {
+            uint32_t base = 0x408100 + (tp << 11) + (mp << 7);
+            if (!(units & 1u << (24 + mp)) || !rd(g, base + 0x14)) continue;
+            for (unsigned i = 0; i < sizeof detail && n < sizeof room; ++i) {
+                g->s.reg[room[n]] = base + detail[i];
+                g->s.value[room[n++]] = rd(g, base + detail[i]);
+            }
+        }
+    }
+}
+
 int gpu_fault(struct gpu *g, uint32_t reason)
 {
     static const uint32_t regs[] = {
@@ -30,6 +57,8 @@ int gpu_fault(struct gpu *g, uint32_t reason)
     };
     _Static_assert(sizeof regs == sizeof g->s.reg, "snapshot size");
     if (g->s.lost) return -1;
+    for (unsigned i = 0; i < sizeof regs / sizeof regs[0]; ++i)
+        g->s.reg[i] = g->s.value[i] = 0;
     g->s.lost = 1;
     g->s.reason = reason;
     uint32_t mc = rd(g, 0x200);
@@ -48,6 +77,7 @@ int gpu_fault(struct gpu *g, uint32_t reason)
         }
         g->s.reg[i] = a;
     }
+    if (mc != UINT32_MAX && (mc & GR_ON) == GR_ON) mp_trap(g);
     return -1;
 }
 
@@ -183,7 +213,27 @@ int gpu_drain(struct gpu *g)
 int gpu_poll(struct gpu *g)
 {
     int rc = sample(g);
-    if (rc < 0) return -1;
+    if (rc < 0) {
+        uint64_t seq = g->pending, now = now_ns(g);
+        unsigned slot = g->resets % 3;
+        if (!g->recover || g->reset_failed || !seq || !g->s.bound ||
+            (g->s.reason != 0x400100 && g->s.reason != 0x400108) ||
+            /* nv50_gr_intr: only TRAP and only TP/MP. Mixed faults stay fatal. */
+            (g->s.value[20] & ~0x00200000u) || g->s.value[21] != 0x80 ||
+            (g->resets >= 3 && now - g->reset_time[slot] < 60000000000ull))
+            return -1;
+        if (gpu_restart(g, g->ref)) {
+            g->reset_failed = 1; /* never retry a partial reset */
+            g->pending = seq;
+            g->s.lost = 1;
+            return -1;
+        }
+        g->reset_time[slot] = now;
+        ++g->resets;
+        g->s.completed = seq;
+        if (tvk_failed(&g->core, g->ref, seq)) return gpu_fault(g, IB_GET);
+        return g->s.lost ? -1 : 0;
+    }
     if (!rc && g->pending) {
         uint64_t seq = g->pending;
         g->pending = 0;
@@ -195,6 +245,7 @@ int gpu_poll(struct gpu *g)
 
 int gpu_sync(struct gpu *g)
 {
-    if (gpu_drain(g) || gpu_poll(g)) return -1;
+    gpu_drain(g);
+    if (gpu_poll(g)) return -1;
     return g->pending ? gpu_fault(g, IB_GET) : 0;
 }

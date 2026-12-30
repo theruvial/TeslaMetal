@@ -2761,6 +2761,21 @@ Converter::visit(nir_alu_instr *insn)
    }
    case nir_op_pack_half_2x16_split: {
       LValues &newDefs = convert(&insn->def);
+      if (info_out->target < 0xc0) {
+         /* No bitfield insert before Fermi, and nothing lowered it, so the encoder dropped it and the packed value
+          * was garbage (2026-12-29: 12 times in each of two WindowServer shaders). Here a converted half also fills
+          * only a 16-bit register. */
+         Value *half[2], *whole[2];
+         for (int s = 0; s < 2; ++s) {
+            half[s] = getSSA(2);
+            whole[s] = getSSA();
+            mkCvt(OP_CVT, TYPE_F16, half[s], TYPE_F32, getSrc(&insn->src[s]));
+            mkCvt(OP_CVT, TYPE_U32, whole[s], TYPE_U16, half[s]);
+         }
+         Value *high = mkOp2v(OP_SHL, TYPE_U32, getSSA(), whole[1], loadImm(NULL, 16));
+         mkOp2(OP_OR, TYPE_U32, newDefs[0], whole[0], high);
+         break;
+      }
       Value *tmpH = getSSA();
       Value *tmpL = getSSA();
 
@@ -2898,7 +2913,9 @@ Converter::visit(nir_alu_instr *insn)
    case nir_op_fquantize2f16: {
       DEFAULT_CHECKS;
       LValues &newDefs = convert(&insn->def);
-      Value *tmp = getSSA();
+      /* Before Fermi a 16-bit operand names half a register. In a whole register N the pair below went through
+       * half register N, which can belong to another value (2026-12-30, Half vertex tests: right only at N = 0). */
+      Value *tmp = getSSA(info_out->target < 0xc0 ? 2 : 4);
       mkCvt(OP_CVT, TYPE_F16, tmp, TYPE_F32, getSrc(&insn->src[0]))->ftz = 1;
       mkCvt(OP_CVT, TYPE_F32, newDefs[0], TYPE_F16, tmp);
       break;

@@ -105,7 +105,14 @@ static void openLayer(Class cls) {
     if ([(id)inner respondsToSelector:sel]) return inner;
     return nil;
 }
-+ (void)load { trace(_cmd); }
+// While a new shader is being built, Core Animation draws with one "generic" shader that can do everything. Ours
+// is 15,123 instructions, takes 20 s to build, and on 2026-12-30 the shapes drawn meanwhile were missing: button
+// fills, titles, Dock icons. A window drawn only once kept the holes. With this set it should wait for the right shader
+// (the name comes from github.com/x86sim/x86sim/pull/886). Set before any device exists. A value already there wins.
++ (void)load {
+    trace(_cmd);
+    if (tvkEqual(getprogname(), "WindowServer")) setenv("CA_DISABLE_GENERIC_SHADERS", "1", 0);
+}
 - (instancetype)init { trace(_cmd); return refuse(self); }
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port {
     trace(_cmd);

@@ -14,7 +14,13 @@ Two steps, so that nothing connects while booting:
 | 1 | The family looks for framebuffers and creates pipes. Every transaction is left to Apple's base class. |
 | 2 | Also publishes `IOAccelDisplayPipeCapabilities` and copies each finished frame onto the screen with the CPU. |
 
-No screen mode, clock or display register is touched. The boot framebuffer is never released. The copy refuses anything but BGRA at exactly the screen's size.
+No screen mode, clock or display register is touched. The boot framebuffer is never released. The copy needs a 1280 by 800 screen.
+
+## How a frame reaches the screen
+
+WindowServer locks a surface, draws into it with the processor, unlocks and swaps. The add-on copies the locked pixels at the unlock and copies the newest frame to screen memory on its own thread. Over blurred areas WindowServer shapes a small surface to just the changed parts. Those strokes are painted onto the newest frame. Whether a surface is a whole frame is decided by its shape, not its buffer size.
+
+With `beam`, the copy waits until it can't cross the line the screen is reading. In a test of the copies, 1747 of 2493 tore without the wait and none of 714 with it for solid windows, and 28 of 698 for a see-through one. The log interval may account for most of those 28 (inferred).
 
 ## A crash worth knowing about
 

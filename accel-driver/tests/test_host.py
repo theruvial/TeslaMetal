@@ -6,7 +6,9 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -95,6 +97,51 @@ class Screen(unittest.TestCase):
         self.assertIn("tvkStartDeviceControl(card, tvkScreen)", ask)
 
 
+class Locks(unittest.TestCase):
+    def test_the_framebuffer_is_never_asked_inside_the_familys_calls(self):
+        for name in ("void tvkTakeFrame(", "void tvkShow("):
+            self.assertNotRegex(body("kext/Display.cpp", name), r"tvkScreen|screenInfo|mapScreen", name)
+
+    def test_a_surface_buffer_reports_its_real_row_length(self):
+        self.assertIn("tvkSetRow(resource, pitch)", body("kext/Surface.cpp", "void shapeSurface("))
+        self.assertEqual((ROOT / "kext/Objects.h").read_text().count("*pitch = rowBytes;"), 2)
+
+    def test_a_locked_buffer_gets_the_newest_frame_before_window_server_draws(self):
+        text = body("kext/Surface.cpp", "void surface_lock_options(")
+        self.assertLess(text.index("IOAccelLegacySurface::surface_lock_options("), text.index("tvkGiveFrame("))
+        self.assertLess(text.index("tvkGiveFrame("), text.index("PASS_RESULT("))
+
+    def test_a_stroke_is_read_before_the_unlock_and_painted_at_its_swap(self):
+        text = body("kext/Surface.cpp", "void surface_unlock_options(")
+        self.assertLess(text.index("tvkTakeStroke("), text.index("IOAccelLegacySurface::surface_unlock_options("))
+        text = body("kext/Surface.cpp", "void didSubmitSwap(")
+        self.assertLess(text.index("tvkPaintStroke("), text.index("tvkShow(capture)"))
+
+    def test_only_root_can_read_the_panel(self):
+        text = body("kext/TVKAccel.cpp", "IOReturn setProperties(")
+        self.assertLess(text.index("kIOClientPrivilegeAdministrator"), text.index("tvkPhoto("))
+
+    def test_frames_and_strokes_reach_the_simulated_panel(self):
+        done = subprocess.run([sys.executable, "-B", ROOT/"tests/frames/run.py", ROOT], capture_output=True, text=True,
+                              env=dict(os.environ, CLANG_BIN=str(Path(tool("clang")).parent)))
+        self.assertEqual(done.returncode, 0, done.stdout[-3000:] + done.stderr[-3000:])
+
+    def test_panel_trials_require_admin_before_either_answer_can_change(self):
+        text = body("kext/TVKAccel.cpp", "IOReturn setProperties(")
+        self.assertIn('getObject("TVKPanelTrial")', text)
+        self.assertLess(text.index("kIOClientPrivilegeAdministrator"), text.index("tvkPanelTrial("))
+        self.assertIn("tvkPanelAnswer(1, index, backed)", (ROOT/"kext/Display.cpp").read_text())
+        self.assertIn("tvkPanelAnswer(2, at, base)", (ROOT/"kext/Family.h").read_text())
+
+    def test_only_root_can_switch_the_filling_off(self):
+        text = body("kext/TVKAccel.cpp", "IOReturn setProperties(")
+        self.assertLess(text.index("kIOClientPrivilegeAdministrator"), text.index("tvkForward"))
+
+    def test_the_locked_pixels_are_copied_before_the_unlock_can_take_them_away(self):
+        text = body("kext/Surface.cpp", "void surface_unlock_options(")
+        self.assertLess(text.index("tvkTakeFrame("), text.index("IOAccelLegacySurface::surface_unlock_options("))
+
+
 class Gates(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -107,6 +154,37 @@ class Gates(unittest.TestCase):
 #include "Gate.h"
 #include "tests/parents.cpp"
 #include "kext/Frame.h"
+#include "kext/Rows.h"
+extern "C" __declspec(dllexport) int rows(unsigned char *src, unsigned char *dst,
+        unsigned char *cache, int valid, int fail) {
+    unsigned written = 0;
+    auto read = [&](unsigned y, unsigned char *row) {
+        if ((int)y == fail) return false;
+        __builtin_memcpy(row, src + y * 32, 16);
+        return true;
+    };
+    return tvkRows(read, dst, 24, 16, 3, cache, valid, written) ? (int)written : -1;
+}
+#include "kext/Pick.h"
+#include "kext/Spare.h"
+#include "kext/Strokes.h"
+#include "kext/Beam.h"
+extern "C" __declspec(dllexport) unsigned beamRow(unsigned l, unsigned e, unsigned t) { return tvkBeamRow(l, e, t); }
+extern "C" __declspec(dllexport) unsigned scanTorn(const unsigned *y, const unsigned *row, unsigned n) {
+    TVKScan s = {}; for (unsigned i = 0; i < n; ++i) s.at(y[i], row[i], 800); return s.torn; }
+extern "C" __declspec(dllexport) int beamClear(unsigned r, unsigned f, unsigned l) { return tvkBeamClear(r, f, l); }
+extern "C" __declspec(dllexport) int layer(const void *region, unsigned long long bytes, const unsigned *from, unsigned w, unsigned h,
+                                           unsigned *screen, unsigned sw, unsigned sh) {
+    static TVKRegion r;
+    if (!tvkReadRegion(region, bytes, &r)) return -1;
+    int n = 0;
+    tvkStrokeRows(r, w, h, sw, sh, [&](unsigned to, unsigned at, unsigned k) {
+        if (to + k > sw * sh || at + k > w * h) n = -1000000;
+        for (unsigned i = 0; i < k && n >= 0; ++i, ++n) screen[to + i] = from[at + i];
+    });
+    return n;
+}
+extern "C" __declspec(dllexport) int spare(int latest, int reading) { return tvkSpare(latest, reading); }
 #include "kext/agdc/Timing.h"
 extern "C" __declspec(dllexport) int link(unsigned w, unsigned h, int screen, unsigned *seen) {
     unsigned t[NVK5_TIMING_WORDS]; NVAGDCLinkConfig l; int why = 0;
@@ -120,6 +198,13 @@ extern "C" __declspec(dllexport) int gate(int e,int m,int o,int a,int b,int c,co
 }
 extern "C" __declspec(dllexport) int probe(const char *s, int d) { return tvkProbe(s, d); }
 extern "C" __declspec(dllexport) int pipe(int m, int a, int ok) { return tvkPipe((TVKMode)m, a, ok); }
+extern "C" void *memset(void *p, int v, __SIZE_TYPE__ n) { for (__SIZE_TYPE__ i = 0; i < n; ++i) ((volatile char *)p)[i] = (char)v; return p; }
+extern "C" void *memcpy(void *p, const void *q, __SIZE_TYPE__ n) { for (__SIZE_TYPE__ i = 0; i < n; ++i) ((volatile char *)p)[i] = ((const char *)q)[i]; return p; }
+static TVKPick picked;
+extern "C" __declspec(dllexport) void pickReset() { picked = TVKPick(); }
+extern "C" __declspec(dllexport) unsigned pick(const unsigned *id, const unsigned long long *hash, unsigned n) {
+    return tvkPick(&picked, id, hash, n);
+}
 extern "C" __declspec(dllexport) int frame(unsigned f, const unsigned long long *v) {
     return !tvkFrameProblem(f, v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8]);
 }
@@ -130,6 +215,102 @@ extern "C" __declspec(dllexport) int frame(unsigned f, const unsigned long long 
         cls.addClassCleanup(_ctypes.FreeLibrary, cls.dll._handle)
         cls.dll.gate.argtypes = [c.c_int]*6 + [c.c_char_p]
         cls.dll.probe.argtypes = [c.c_char_p, c.c_int]
+
+    def pick(self, **pictures):
+        """Pictures as p2=hash: number 2 whose sampled points hash to that value."""
+        n = len(pictures)
+        ids = (c.c_uint*n)(*[int(k[1:]) for k in pictures])
+        return self.dll.pick(ids, (c.c_ulonglong*n)(*pictures.values()), n)
+
+    def layer(self, box, parts, size, screen=(16, 10), extra=0):
+        """Puts a surface of numbered points on an empty screen. Returns the count and the screen's rows."""
+        raw = struct.pack("<I4h", len(parts) + extra, *box) + b"".join(struct.pack("<4h", *p) for p in parts)
+        (w, h), (sw, sh) = size, screen
+        out = (c.c_uint*(sw*sh))()
+        n = self.dll.layer(raw, c.c_ulonglong(len(raw)), (c.c_uint*(w*h))(*range(1, w*h + 1)), w, h, out, sw, sh)
+        return n, [list(out[y*sw:(y + 1)*sw]) for y in range(sh)]
+
+    def test_a_small_surface_lands_at_its_place_and_nowhere_else(self):
+        n, rows = self.layer((3, 2, 4, 3), [(3, 2, 4, 3)], (6, 5))  # its buffer may be larger than its box
+        self.assertEqual(n, 12)
+        self.assertEqual([r[3:7] for r in rows[2:5]], [[1, 2, 3, 4], [7, 8, 9, 10], [13, 14, 15, 16]])
+        self.assertEqual(sum(v != 0 for r in rows for v in r), 12)
+
+    def test_only_the_visible_parts_of_a_covered_surface_are_shown(self):
+        n, rows = self.layer((3, 2, 4, 3), [(3, 2, 4, 1), (3, 4, 1, 1)], (4, 3))
+        self.assertEqual((n, rows[2][3:7], rows[3][3:7], rows[4][3:7]), (5, [1, 2, 3, 4], [0]*4, [9, 0, 0, 0]))
+
+    def test_a_surface_over_the_edge_is_cut_and_never_writes_outside(self):
+        for box in ((-2, -1, 6, 4), (13, 8, 6, 4), (30, 30, 6, 4), (-30, 0, 6, 4), (32767, 32767, 6, 4), (0, 0, 32767, 32767)):
+            n, _ = self.layer(box, [box, (-32768, -32768, 32767, 32767), (0, 0, 32767, 32767)], (6, 4))
+            self.assertGreaterEqual(n, 0, box)
+
+    def test_an_empty_surface_paints_nothing_and_a_broken_region_is_refused(self):
+        self.assertEqual(self.layer((0, 0, 1, 1), [(0, 0, 1, 1)], (4, 4))[0], 0)
+        self.assertEqual(self.layer((0, 0, 4, 4), [], (4, 4))[0], 0)
+        self.assertEqual(self.layer((0, 0, 4, 4), [(0, 0, 4, 4)], (4, 4), extra=1)[0], -1)
+        self.assertEqual(self.layer((0, 0, 4, 4), [(0, 0, 1, 1)]*65, (4, 4))[0], -1)
+
+    def test_a_copy_that_meets_the_panel_reading_is_counted_as_torn(self):
+        def torn(*pairs):
+            n = len(pairs)
+            return self.dll.scanTorn((c.c_uint*n)(*[p[0] for p in pairs]), (c.c_uint*n)(*[p[1] for p in pairs]), n)
+        self.assertEqual(torn((0, 690), (200, 740), (400, 790), (600, 810), (700, 4), (799, 30)), 0)  # starts at the right moment
+        self.assertEqual(torn((0, 200), (200, 250), (400, 300), (799, 400)), 401)                     # overtakes the panel
+        self.assertEqual(torn((300, 100), (320, 310), (340, 330), (345, 350)), 346)                   # the panel overtakes a slow copy
+        self.assertEqual(torn((0, 820), (200, 5), (400, 50)), 0)                                      # starts between two pictures
+
+    def test_a_copy_that_may_start_never_crosses_the_line_the_panel_reads(self):
+        total, end = 823, 14
+        for lines in (125, 190, 300, 600):  # raster lines the panel reads while 800 rows are copied; the kext measures 190
+            for first, last in ((0, 799), (0, 23), (100, 700), (776, 799), (400, 400)):
+                for line in range(total):
+                    row = self.dll.beamRow(line, end, total)
+                    if not self.dll.beamClear(row, first, last):
+                        continue
+                    # one refresh starts at row 0: the part above the beam now belongs to the next one
+                    tail = {(y - row) > (y - first) * lines / 800 for y in range(max(first, row), last + 1)}
+                    head = {(y + total - row) > (y - first) * lines / 800 for y in range(first, min(last + 1, row))}
+                    self.assertLessEqual(len(tail), 1, (lines, first, last, line))
+                    self.assertLessEqual(head, {True}, (lines, first, last, line))
+
+    def test_the_first_visible_line_is_row_zero(self):
+        self.assertEqual([self.dll.beamRow(l, 14, 823) for l in (15, 814, 815, 0, 14)], [0, 799, 800, 808, 822])
+
+    def test_a_new_frame_never_lands_on_the_newest_one_or_the_one_being_read(self):
+        for latest in range(-1, 3):
+            for reading in range(-1, 3):
+                to = self.dll.spare(latest, reading)
+                self.assertIn(to, range(3))
+                self.assertNotIn(to, (latest, reading))
+
+    def test_display_follows_the_desktop_when_the_login_picture_stops_changing(self):
+        self.dll.pickReset()
+        self.assertEqual(self.pick(p2=1), 2)
+        self.assertEqual(self.pick(p2=2, p4=1), 2)
+        self.assertEqual([self.pick(p2=2, p4=i) for i in (2, 3, 4, 5)], [2, 2, 4, 4])
+
+    def test_a_screenshot_never_takes_the_display(self):
+        self.dll.pickReset()
+        self.pick(p2=1)
+        self.assertEqual({self.pick(p2=1, p3=7) for _ in range(50)}, {2})
+
+    def test_a_changing_picture_keeps_the_display_beside_another_changing_one(self):
+        self.dll.pickReset()
+        self.assertEqual({self.pick(p2=i, p3=i+1) for i in range(50)}, {2})
+
+    def test_a_picture_that_disappears_is_replaced_and_no_picture_gives_zero(self):
+        self.dll.pickReset()
+        self.pick(p5=1)
+        self.assertEqual(self.pick(p3=1, p4=1), 0)
+        self.assertEqual(self.pick(p3=1, p4=2), 4)
+        self.assertEqual(self.pick(), 0)
+
+    def test_a_new_empty_picture_is_not_shown_before_it_is_drawn(self):
+        self.dll.pickReset()
+        self.pick(p2=1)
+        self.pick()
+        self.assertEqual([self.pick(p7=0), self.pick(p7=0), self.pick(p7=5)], [0, 0, 7])
 
     def test_link_question_gets_the_panel_size_and_other_screens_are_refused(self):
         seen = (c.c_uint*4)()
@@ -171,6 +352,27 @@ extern "C" __declspec(dllexport) int frame(unsigned f, const unsigned long long 
         self.assertTrue(self.dll.checkPipeParents(-1))
         for slot in range(10, 17):
             self.assertFalse(self.dll.checkPipeParents(slot), slot)
+
+    def test_exact_rows_skip_repeats_keep_padding_and_stop_on_failed_reads(self):
+        src = (c.c_ubyte * 96)(*range(96))
+        dst = (c.c_ubyte * 72)(*([255]*72))
+        cache = (c.c_ubyte * 64)()
+        def copy(valid=1, fail=-1):
+            return self.dll.rows(src, dst, cache, valid, fail)
+        self.assertEqual(copy(0), 3)
+        self.assertEqual(copy(), 0)
+        src[16] ^= 1  # padding
+        self.assertEqual(copy(), 0)
+        src[47] ^= 1  # last visible byte of the middle row
+        self.assertEqual(copy(), 1)
+        for y in range(3):
+            self.assertEqual(dst[y*24:y*24+16], src[y*32:y*32+16])
+            self.assertEqual(dst[y*24+16:y*24+24], [255]*8)
+        src[64] ^= 1
+        self.assertEqual(copy(1, 2), -1)
+        self.assertNotEqual(dst[48], src[64])
+        self.assertEqual(copy(0), 3)
+        self.assertEqual(dst[48], src[64])
 
     def test_a_frame_is_copied_only_when_it_fits_the_screen_exactly(self):
         def fits(fmt=0x42475241, **change):

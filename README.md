@@ -14,19 +14,28 @@ The kernel extension checks requests and memory pages. It does **not** check the
 - Metal drawing for programs you start with our library. It supports buffers, textures, samplers, depth, stencil, blending, indexed and instanced drawing, and copies. It can fill a buffer and wait before showing the next frame. The wait is capped at one second.
 - The Metal layer now also has heaps, events and fences, mip levels, cube and array textures, more than one color target, pipeline caches and function constants. The translator turns large shaders into much smaller programs than before.
 - The driver knows both screen layouts seen at startup. With the lid closed, 1.3.1 failed to start the chip. 1.3.3 and later start it.
+- Metal compute works for our test kernels: threadgroups, indirect dispatch and writing 2D pictures.
 - The test tool can read the chip's clocks. The memory import check passed 10 times out of 10 on 1.3.3.
 
 ## Which version this is
 
-This is kext **1.3.9** with its Vulkan driver, and the newer Metal layer and translator (2026-12-29).
+This is kext **1.3.13** with its Vulkan driver, Metal layer, translator and the add-on in `accel-driver/` (2026-12-30).
 
-- **1.3.4** passed the chip, memory, import, Metal and live window tests on the test Mac. Two test windows were resized and closed by hand with no crash and no chip errors.
-- On **1.3.5**, the Metal layer passed 21 of 21 checks on the test Mac. The raw, import and live window tests haven't been run again since 1.3.4.
-- **1.3.6** lets the kext start next to one more object from the add-on in `accel-driver/`. It loads and runs on the test Mac, but the 21 Metal checks haven't been run on it.
-- Newer changes: `commit` now waits until shared pictures are stored, drawing shaders read small constants directly, and freed shader code space is used again. In the private tree, with the add-on, 23 of 23 layer tests passed on the test Mac. Freeing shader space under pressure hasn't run on it.
-- **1.3.7** to **1.3.9** place pictures in scattered pages when no unbroken run is free, let WindowServer import its own memory (`tvkimport=2`) and allow up to 96 MiB of graphics memory ([how, and the risk](vulkan/ARENA.md)). In the private tree, on the test Mac, 1.3.7 passed 24 of 24 layer tests. 1.3.9 with 96 MiB passed screenshot and memory tests, but **the 24 layer tests haven't been run with 96 MiB**.
-- This published copy itself hasn't been built or run on the Mac. It passed the checks that run on a PC.
-- The Vulkan cube now keeps drawing while you drag its window's corner. That fix has only passed checks on a PC. **It hasn't run on the Mac.**
+What the private build of this code did on the test Mac:
+
+- A logged-in desktop showed on the MacBook's own display, drawn through the add-on. Resizing and moving windows, menus, scrolling, typing and a remote desktop session were tried by hand. It ran at about 30 frames a second and felt a little slow.
+- A wait for the right moment in the screen refresh stopped the tearing. It is off until you run `tvkacceldesktop beam`.
+- **WindowServer still puts the panel's picture together with the processor.** The chip draws into the pictures that go into it. That limits the speed, most of all with see-through windows.
+- Still wrong: see-through areas can be plain gray on the display though a screenshot shows them tinted, and some title bars turn gray where the pointer moved.
+- A YouTube video that crashed WindowServer before now plays. In one test it then froze to one picture every 12 to 26 seconds. The cause is unknown.
+
+Not proven on the chip:
+
+- Moving pictures to normal memory when graphics memory is full (`tvkspill=1`), the retry under memory pressure, and the top of the 184 MiB range. The most seen in use was 82 MiB.
+- Recovery from a stalled shader (`tvkrecover=1`). The chip was not made to fail. System sleep does not happen.
+- Compute. Its tests passed on the test Mac at earlier private builds, not at this one.
+
+**This published copy itself hasn't been built or run on the Mac.** It passed the checks that run on a PC.
 
 We measured the spinning cube on the same MacBook7,1 with the older 1.3.3 on 2026-12-28, without a frame limit.
 
@@ -41,10 +50,10 @@ The four-minute direct run at 1280x800 handed 21,347 frames to macOS with no err
 
 ## Limits and untested work
 
-- You don't get a desktop from this repo yet. In experiments with the add-on in [accel-driver/](accel-driver/README.md), the chip drew macOS's login screen, at about 112 ms of chip time per frame. That was checked in screenshots, not by looking at the display. **A logged-in desktop hasn't been run.** Normal apps don't use the driver automatically.
-- Metal falls back to copying with `TVK_PRESENT=direct`. Metal compute and much of the larger Metal interface are missing.
+- You don't get a desktop from this repo alone. The add-on in [accel-driver/](accel-driver/README.md) draws one on the test Mac, but it needs system protections turned off and a sandbox change that isn't here. Normal apps don't use the driver otherwise.
+- Metal falls back to copying with `TVK_PRESENT=direct`. Much of the larger Metal interface is still missing.
 - A larger set of 190 Metal drawing checks last passed on 1.2.0. The Metal speed below was measured with the older Metal layer.
-- Sleep and other machines are untested. Keep the Mac awake. The memory addresses come from this one machine.
+- Sleep doesn't work and other machines are untested. Keep the Mac awake. The memory addresses come from this one machine.
 - Treat the new memory and display code as experimental. AI reviews of 1.3.3 and of the fixes after it (not run on the Mac) found problems with direct presentation, memory release and the swap script. Most of those were changed in 1.3.4. The last round of changes hasn't been reviewed again, and the kext's part of it has no test of its own.
 - Still open: a failed close or unmap isn't retried.
 
@@ -83,7 +92,7 @@ bash build-on-mac.sh live
 
 The kernel extension has no Apple developer signature. Loading it requires weaker System Integrity Protection settings. macOS may also ask for approval in Security & Privacy. **Keep a recovery boot entry with `tvkoff=1`.**
 
-Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.9 for a first install or upgrade 1.3.6. Check the loaded version after a restart.
+Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.13 for a first install or upgrade 1.3.9. Check the loaded version after a restart.
 
 The driver leaves the chip alone unless you set a level. By default only root can open it. The demos check for root too.
 
@@ -92,12 +101,16 @@ The driver leaves the chip alone unless you set a level. By default only root ca
 | `tvkgpu=1` | Only read the chip's state |
 | `tvkgpu=2` | Also start and stop the chip |
 | `tvkgpu=3` | Also run programs on the chip |
-| `tvkmb=32` | Use 32 MiB of video memory instead of 16. Also takes 64 or 96, see [vulkan/ARENA.md](vulkan/ARENA.md) |
+| `tvkmb=32` | Use 32 MiB of video memory instead of 16. Also takes 64, 96, 128 or 184 (MiB), see [vulkan/ARENA.md](vulkan/ARENA.md) |
 | `tvksys=64` | Allow up to 64 MiB of system memory at level 3 if the memory check passes |
 | `tvkimport=1` | Let root give the GPU access to pages of the calling program. Needs level 3 and working `tvksys`. `tvkimport=2` also lets WindowServer import its own memory, with `tvkdesktop=1` |
 | `tvkdirect=1` | Let root map eligible buffers in the upper 16 MiB directly with `TVK_DIRECT=1`. Needs level 3 and `tvkmb` of 32 or more |
 | `tvkconsole=1` | Let local console users open ordinary clients and submit unchecked commands at level 3. Disables import and direct video memory mapping for everyone |
 | `tvkdesktop=1` | Let WindowServer (UID 88) open ordinary clients only. It can't import memory unless `tvkimport=2`. This doesn't lift its sandbox |
+| `tvkspill=1` | Experimental. Put a tiled picture in normal memory when graphics memory is full. Needs a working `tvksys`. Not tried on the chip |
+| `tvkpressure=1` | Log how full graphics memory is when a request for it fails |
+| `tvkrecover=1` | Experimental. Restart the graphics engine after a stalled shader, and keep the driver running through display sleep. Never tried with a real stall |
+| `tvkscatter=0` or `2` | Never, or always, place tiled pictures in scattered pages. For testing |
 | `tvkoff=1` | Keep the driver off, whatever else is set |
 
 For the full tests use `tvkgpu=3 tvkmb=32 tvksys=64 tvkimport=1`. Leave the other switches off. Run these checks from the repo root. Stop at the first failure. Use a new output directory each time.
@@ -122,6 +135,14 @@ For the Metal cube, run from the repo root.
 sudo env DYLD_INSERT_LIBRARIES="$PWD/build/libTVKMetalInsert.dylib" TVK_PRESENT=quad TVK_SURFACE=reuse \
   ./build/tvk-metal-cube --fps 0 --seconds 30
 ```
+
+## Experimental switches
+
+These are environment variables for programs that use the libraries. All are off unless set to `1`. They passed checks on a PC and gave no proven gain on the test Mac: `TVK_STATE_REUSE`, `TVK_PASS_TABLES`, `TVK_TILE32`, `TVK_LIGHT_SUBMIT`, `TVK_NORMALIZED_FS`, `TVK_LITERAL_FS`, `TVK_CONST_INDEX`, `TVK_NO_DRAW_TIMESTAMPS` (only matters in watch builds).
+
+The Metal layer is built with a retry that frees idle memory and tries again when a request fails. `TVK_PRESSURE=0 bash build-on-mac.sh metal` leaves it out.
+
+A `TVK_WATCH=1` build is for debugging only. Besides logging, it opens `patch-N.dylib` files that root places in `/Library/GPUBundles/tvk/`, into the running program. Don't use such a build otherwise.
 
 ## How it was made
 

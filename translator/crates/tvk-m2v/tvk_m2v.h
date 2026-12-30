@@ -44,14 +44,14 @@ enum { TVK_ADDRESS=1, TVK_TEXTURE, TVK_SAMPLER, TVK_OFFSET, TVK_LEVELS, TVK_LEVE
        TVK_ZEROS, /* address of 64 zero bytes, multiple of 16 */
        TVK_TABLE, /* address of this stage's table: minimum bytes, multiple of 16 */
        TVK_CONSTANTS, /* address of the stage's constant data, multiple of 16 */
-       TVK_BUILTIN_SAMPLER /* heap index of tvk_m2v_samplers()[index], never 0 */ };
+       TVK_STORAGE_IMAGE=15, TVK_BUILTIN_SAMPLER=14 /* heap index of tvk_m2v_samplers()[index], never 0 */ };
 /* Set in TVKPush.offset when the value goes into the stage's table instead of the push block. */
 #define TVK_IN_TABLE 0x80000000u
 typedef struct {
     uint32_t stages, offset, size, kind, index, alignment, minimum; /* minimum=0 if dynamic */
 } TVKPush;
 typedef struct {
-    uint32_t id, kind; /* 1,2,3 = local X,Y,Z; 4 = X*Y*Z */
+    uint32_t id, kind; /* 1,2,3 = local X,Y,Z; 4 = X*Y*Z, 36 = MultiRegion */
 } TVKSpec;
 typedef struct {
     TVKStage vertex, fragment, compute;
@@ -83,6 +83,10 @@ typedef struct {
     const void *bytes;
     uint32_t index, type, size;
 } TVKConstant;
+/* limits receives maximum group size, SIMD width and static shared bytes.
+ * Specialization kind 5+i is the byte length of threadgroup argument i. */
+TVKPipe *tvk_m2v_compute_constants(const TVKLib *, size_t, const TVKConstant *, size_t,
+                                   uint32_t limits[3], char *error);
 /* tvk_m2v_render with values for the function constants of each stage. */
 TVKPipe *tvk_m2v_render_constants(const TVKLib *v, size_t vi, const TVKConstant *vc, size_t nvc,
                                   const TVKLib *f, size_t fi, const TVKConstant *fc, size_t nfc,
@@ -97,6 +101,10 @@ const TVKSamplerDesc *tvk_m2v_samplers(const TVKPipe *, size_t *count);
 const void *tvk_m2v_constant_data(const TVKPipe *, uint32_t stage, size_t *bytes);
 /* Optional array of eight MTLPixelFormats replaces color. Zero leaves a hole. */
 TVKPipe *tvk_m2v_render_targets(const TVKLib *v, size_t vi, const TVKConstant *vc, size_t nvc,
+                                const TVKLib *f, size_t fi, const TVKConstant *fc, size_t nfc,
+                                const TVKRender *, const uint32_t formats[8], char *error);
+/* Optional fill variant. Use only when every runtime fragment sampler is normalized. */
+TVKPipe *tvk_m2v_normalized(const TVKPipe *original, const TVKLib *v, size_t vi, const TVKConstant *vc, size_t nvc,
                                 const TVKLib *f, size_t fi, const TVKConstant *fc, size_t nfc,
                                 const TVKRender *, const uint32_t formats[8], char *error);
 void tvk_m2v_free(TVKPipe *);

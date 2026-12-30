@@ -33,10 +33,11 @@ The profile turns on `shaderInt64`, `bufferDeviceAddress` and
 `shaderSampledImageArrayDynamicIndexing` on Vulkan 1.2. The generic heap
 reserves seven arrays. The C layout filters them by the SPIR-V binding and set
 decorations actually emitted, to fit the 320M. Only sampled images and ordinary
-floating-point samplers are accepted there. Unhandled runtime dependencies,
+floating-point samplers are accepted there. Compute may also write 2D float
+pictures through storage images. Unhandled runtime dependencies,
 specialisations and vertex pulling are refused. Dispatch uses direct full
 groups. Like the rest of the driver, this assumes trusted local programs, valid
-pointers and resources under the caller's control. The 16 MiB and 1024-function
+pointers and resources under the caller's control. The 16 MiB and 16384-function
 caps and unwind guards don't protect against running out of memory or stack.
 
 ## Rebuilding

@@ -11,6 +11,10 @@
 #ifndef TVK_PLATFORM_H
 #define TVK_PLATFORM_H
 
+/* Outside the errno range. Only a confirmed reset can retire failed work. */
+#define TVK_NEEDS_SETUP (-10002)
+#define TVK_BATCH_FAILED (-10001)
+
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -60,6 +64,8 @@ struct tvk_bo {
    uint32_t tile_flags;  /* kind << 8 */
    bool map_read_only;
    bool scattered;
+   bool gpu_written;     /* once a command buffer names it for a GPU write; never cleared (atomic) */
+   const void *host;     /* imported memory: the owner's pointer. It has no second mapping. */
 };
 
 int tvk_bo_new(tvk_dev_t fd, uint64_t size, uint32_t align, uint32_t domain,
@@ -109,6 +115,8 @@ struct tvk_push_entry {
    uint32_t offset;
    uint32_t bytes;
 };
+int tvk_channel_submit_checked(struct tvk_channel *chan, const struct tvk_push_entry *push, uint32_t push_count,
+                       const struct tvk_submit_bo *bos, uint32_t bo_count, bool *published);
 int tvk_channel_submit(struct tvk_channel *chan, const struct tvk_push_entry *push, uint32_t push_count,
                        const struct tvk_submit_bo *bos, uint32_t bo_count);
 

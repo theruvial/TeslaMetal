@@ -799,7 +799,12 @@ fn sampled_native(
     // Pixel coordinates: the plane coordinate (or its texel's centre) and any gradient over the
     // level-0 size, always or behind the runtime sampler's word. A texture slot's through a
     // runtime sampler slot, times the pair's factor, made once.
-    if let (Pixel::Spec(n), Source::Combined(key)) = (s.pixel, s.source) {
+    let normalized = cx.plan.stage == crate::pipeline::sym::Stage::Fragment
+        && matches!(s.pixel, Pixel::Spec(n) if crate::normalized_slot(n));
+    if normalized {
+        // The draw checks every recorded slot. Pixel, heap and constexpr
+        // samplers retain their original lowering on the ordinary pipeline.
+    } else if let (Pixel::Spec(n), Source::Combined(key)) = (s.pixel, s.source) {
         (coord, grad) = pair_scaled(cx, fb, s, (key, n), image, (coord, grad))?;
     } else if let Some(spec) = pixel_coordinates(cx, fb, s)? {
         let (size, size_lanes) = base_size(cx, fb, s, si, image)?;

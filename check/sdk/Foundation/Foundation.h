@@ -72,6 +72,14 @@ typedef struct { NSUInteger location,length; } NSRange;
 - (void)removeAllObjects;
 - (void)setObject:(T)obj atIndexedSubscript:(NSUInteger)i;
 @end
+@interface NSMutableSet<T> : NSObject <NSFastEnumeration>
++ (instancetype)set;
+- (void)addObject:(T)o;
+@end
+@interface NSHashTable<T> : NSObject <NSFastEnumeration>
++ (instancetype)weakObjectsHashTable;
+- (void)addObject:(T)o;
+@end
 @interface NSDictionary<K,V> : NSObject <NSFastEnumeration>
 + (instancetype)dictionaryWithObjects:(const id [])objects forKeys:(const id [])keys count:(NSUInteger)n;
 - (V)objectForKeyedSubscript:(K)k;
@@ -122,6 +130,9 @@ enum { NSDataReadingMappedIfSafe = 1 };
 @property(readonly) void *mutableBytes;
 - (void)appendBytes:(const void *)p length:(NSUInteger)n;
 + (instancetype)data;
+@end
+@interface NSJSONSerialization : NSObject
++ (id)JSONObjectWithData:(NSData *)data options:(NSUInteger)opts error:(NSError **)err;
 @end
 @interface NSError : NSObject
 + (instancetype)errorWithDomain:(NSString *)domain code:(NSInteger)n userInfo:(NSDictionary *)info;

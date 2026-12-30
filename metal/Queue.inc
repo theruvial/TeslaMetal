@@ -16,7 +16,14 @@
 // that reader wait for the chip. Ours cannot, so the picture is stored first.
 - (void)waitForStore{
     [gate lock];
-    while(!stored&&callbackThread!=[NSThread currentThread])[gate wait];
+    NSDate *deadline=[NSDate dateWithTimeIntervalSinceNow:20];
+    while(!stored&&callbackThread!=[NSThread currentThread]){
+        if(![gate waitUntilDate:deadline]){
+            [gate unlock];
+            [self fail:@"shared surface store timeout"];
+            return;
+        }
+    }
     [gate unlock];
 }
 - (void)commit{
@@ -54,7 +61,13 @@
 - (void)deliverScheduled{
     [gate lock];callbackThread=[NSThread currentThread];[gate unlock];
     @synchronized(self){state=MTLCommandBufferStatusScheduled;}
+#ifdef TVK_PRESSURE
+    inFlightWorker++;
+#endif
     for(MTLCommandBufferHandler block in scheduled)block(self);
+#ifdef TVK_PRESSURE
+    inFlightWorker--;
+#endif
     [gate lock];
     callbackThread=nil;scheduledDone=YES;
     [gate broadcast];[gate unlock];

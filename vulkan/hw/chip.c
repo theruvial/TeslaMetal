@@ -1,6 +1,6 @@
 /*
  * Only the measured MCP89 configuration may consume this context program.
- * The 2026-12-24 failure on Misty happened even with an empty runlist:
+ * The 2026-12-24 failure on the test Mac happened even with an empty runlist:
  * an uncleared slot let the idle FIFO load junk. In particular CHID 0
  * must be cleared despite looking enabled at boot. Never bind it.
  * Adapted from MIT nouveau nv50_fifo_init, nv50_gr_init and first-work.
@@ -174,5 +174,43 @@ int gpu_down(struct gpu *g)
     wr(g,MC,rd(g,MC)&~GR);
     if (gpu_wait(g,MC,GR,0) || faults(g) || (rd(g,0x1100)&8))
         return gpu_fault(g,0x132);
+    return 0;
+}
+
+/* Exclusive outer lock. For a stalled shader normal eviction cannot drain.
+ * Stop fetching before dropping GR. Linux 6.12 nvkm/subdev/mc/gt215.c
+ * supplies the two PMC masks. fifo_init resets PFIFO and clears ALL slots.
+ * Preserve the directory, wired pages, user BOs and core channel generation. */
+int gpu_restart(struct gpu *g, uint64_t ref)
+{
+    uint64_t cookie;
+    if (g->shutdown || !g->recover || g->s.level != 3 || !g->s.active)
+        return -1;
+    if (g->s.bound) {
+        if (!g->s.up || !ref || ref != g->ref || rd(g,0)!=0x0af000a2 ||
+            rd(g,MC)!=(0xc0912111u|GR) || rd(g,0x1540)!=UNITS ||
+            rd(g,0x100e10)!=GPU_PHYS>>12 || rd(g,0x100e14)!=0x10000 ||
+            rd(g,0x2600) || rd(g,0x2604)!=(0x80000000u|((GPU_INST+0x4200)>>8)) ||
+            rd(g,0x32f4)!=GPU_LIST>>12 || faults(g) || (rd(g,0x1100)&8))
+            return -1;
+        for (unsigned i=2; i<128; ++i)
+            if (rd(g,0x2600+4*i)&0x80000000u) return -1;
+        wr(g,0x2500,0);
+        wr(g,0x3250,0);
+        wr(g,0x3200,0);
+        if ((rd(g,0x2500)|rd(g,0x3250)|rd(g,0x3200))&1) return -1;
+        wr(g,0x2604,0);
+        if (rd(g,0x2604)) return -1;
+        wr(g,MC,0xc0912111u);
+        delay_us(g,1000);
+        if (rd(g,MC)!=0xc0912111u) return -1;
+        g->s.up = g->s.bound = 0;
+        g->pending = 0;
+    }
+    g->s.lost = 0;
+    if (gpu_up(g)) return gpu_fault(g,0xd010);
+    g->s.up = 1;
+    if (ref && gpu_channel_create(g,g->s.active,ref,g->bindings,g->binding_count,&cookie))
+        return gpu_fault(g,0xd011);
     return 0;
 }

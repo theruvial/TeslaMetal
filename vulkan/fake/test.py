@@ -16,9 +16,27 @@ sources = [*sorted(here.glob('*.c')), *sorted((root/'hw').glob('*.c')),
            root/'core/tvk_core.c',root/'raw/raw.c',root/'backend/tvk_iokit.c',
            root/'backend/tvk_platform_iokit.c']
 with tempfile.TemporaryDirectory(dir=here) as d:
+    # Exercise the real draw emitter and range submitter without the SDK.
+    def part(file, start, end):
+        s = (root/'driver'/file).read_text(encoding='utf8')
+        i = s.index(start)
+        return s[i:s.index(end, i)]
+    private = 'tvk_private.h'
+    device = 'tvk_device.c'
+    (Path(d)/'types.inc').write_text(part(private,'struct tvk_cmd_ib {','/* Draw indirecto'), encoding='utf8')
+    (Path(d)/'submit.inc').write_text(
+        part(private, 'static inline uint32_t *\ntvk_cmd_mthd(', 'void tvk_cmd_serialize') +
+        part('tvk_cmd_draw.c', 'static void\ntvk_set_base(', '/* Multiview:') +
+        part(device, '#define TVK_RING_SIZE', '/* TVK_DEBUG_VOLCAR') +
+        part(device, 'static int\ntvk_run_range(', '/* BC6H/BC7'), encoding='utf8')
+    (Path(d)/'close.inc').write_text(
+        part('tvk_cmd_draw.c','void\ntvk_cmd_serialize(', '\n}') + '\n}\n' +
+        part('tvk_cmd_buffer.c','PUBLIC void\ntvk_MetalClose1(', '\n}') + '\n}\n', encoding='utf8')
+    (Path(d)/'callback.inc').write_text(
+        part(device, 'static VkResult\ntvk_queue_submit(', 'static VkResult tvk_setup_copy'), encoding='utf8')
     exe = Path(d)/'run.exe'
     env = dict(os.environ, TMP=d, TEMP=d)
-    subprocess.run([clang,'-std=c11','-Wall','-Wextra','-Werror','-O2',
+    subprocess.run([clang,'-std=c11','-I'+d,'-Wall','-Wextra','-Werror','-O2',
                     '-DTVK_FAKE_IOKIT','-DTVK_SHADOW_SELECTORS','-DTVK_TEST_ALLOC','-D_CRT_SECURE_NO_WARNINGS',
                     '-fsanitize=undefined','-fsanitize-trap=all',
                     *['-I'+str(root/i) for i in ('core','include','backend','raw')],

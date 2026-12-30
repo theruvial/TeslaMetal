@@ -183,15 +183,23 @@ static int run_compare(const struct tvk_case *c)
 }
 static int run_sampler(const struct tvk_case *c)
 {
-    if (c->refuse == REF_TEXTURE) {
+    id<MTLTexture> tex;
+    if (c->i[9]) {
+        /* mipmapped texture: the data blob is the levels 4x4, 2x2, 1x1
+         * concatenated (64 + 16 + 4 bytes); upload each level. */
         MTLTextureDescriptor *d = [MTLTextureDescriptor
             texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:YES];
         d.usage = MTLTextureUsageShaderRead;
-        return [dev newTextureWithDescriptor:d] == nil;
+        tex = [dev newTextureWithDescriptor:d];
+        if (!tex) return 0;
+        [tex replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:c->data bytesPerRow:16];
+        [tex replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:1 withBytes:c->data + 64 bytesPerRow:8];
+        [tex replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:2 withBytes:c->data + 80 bytesPerRow:4];
+    } else {
+        tex = image2d(dev, MTLPixelFormatRGBA8Unorm, 4, 4, MTLTextureUsageShaderRead);
+        if (!tex) return 0;
+        [tex replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:c->data bytesPerRow:16];
     }
-    id<MTLTexture> tex = image2d(dev, MTLPixelFormatRGBA8Unorm, 4, 4, MTLTextureUsageShaderRead);
-    if (!tex) return 0;
-    [tex replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:c->data bytesPerRow:16];
     MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
     sd.sAddressMode = (MTLSamplerAddressMode)c->i[0];
     sd.tAddressMode = (MTLSamplerAddressMode)c->i[1];
@@ -284,6 +292,194 @@ static int run_cull(const struct tvk_case *c)
     return submit(cmd) && check(color, c);
 }
 
+/* ------------------------------------------------------------ desktop */
+/* Round 6, piece 2: desktop-shaped cases. The draw list is the case's
+ * data blob (see ref3.h); each draw is an axis-aligned rectangle in
+ * target pixels drawn as two triangles whose six vertices all carry
+ * the draw's colour, so coverage is the rectangle exactly. */
+static MTLRenderPassDescriptor *mkpass2(id<MTLTexture> color, MTLLoadAction load,
+                                        const double clear[4])
+{
+    MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+    p.colorAttachments[0].texture = color;
+    p.colorAttachments[0].loadAction = load;
+    p.colorAttachments[0].clearColor = MTLClearColorMake(clear[0], clear[1], clear[2], clear[3]);
+    p.colorAttachments[0].storeAction = MTLStoreActionStore;
+    return p;
+}
+static struct point desk_vb[6 * 1024];
+static id<MTLBuffer> desk_verts(const struct tvk_case *c)
+{
+    unsigned total = c->data_len / 8;
+    if (total > 1024) return nil;
+    for (unsigned k = 0; k < total; k++) {
+        const uint8_t *d = c->data + 8 * k;
+        double X0 = d[0] * 2.0 / TVK_W - 1, X1 = d[2] * 2.0 / TVK_W - 1;
+        double Y0 = 1 - d[1] * 2.0 / TVK_H, Y1 = 1 - d[3] * 2.0 / TVK_H;
+        /* corners BL, BR, TL / BR, TR, TL (pixel y down -> NDC y up) */
+        const double cx[6] = { X0, X1, X0, X1, X1, X0 };
+        const double cy[6] = { Y1, Y1, Y0, Y1, Y0, Y0 };
+        for (int v = 0; v < 6; v++) {
+            struct point *q = &desk_vb[6 * k + v];
+            q->p[0] = (float)cx[v]; q->p[1] = (float)cy[v]; q->p[2] = 0.5f; q->p[3] = 1;
+            for (int j = 0; j < 4; j++) q->color[j] = d[4 + j] / 255.0f;
+        }
+    }
+    return shared(dev, desk_vb, sizeof(struct point) * 6 * total);
+}
+static void desk_draws(id<MTLRenderCommandEncoder> e, unsigned first, unsigned n)
+{
+    for (unsigned k = 0; k < n; k++)
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:6 * (first + k) vertexCount:6];
+}
+/* All of the case's draws over `passes` render passes in ONE command
+ * buffer on one surface: clear first, load+store after. Draws are
+ * split base/rem like the generator (pass p gets base + (p < rem)).
+ * When att1 is set the passes alternate att0/att1 (the wrap case). */
+static int desk_passes(const struct tvk_case *c, id<MTLTexture> att0,
+                       id<MTLTexture> att1, unsigned passes)
+{
+    id<MTLRenderPipelineState> ps = mkpipe(flatv, colorf, vdesc2(32), NO, NULL, MTLColorWriteMaskAll);
+    if (!ps) return 0;
+    id<MTLBuffer> vb = desk_verts(c);
+    if (!vb) return 0;
+    unsigned total = c->data_len / 8;
+    unsigned base = total / passes, rem = total % passes, first = 0;
+    id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    for (unsigned p = 0; p < passes; p++) {
+        unsigned n = base + (p < rem ? 1 : 0);
+        id<MTLTexture> att = (att1 && p % 2) ? att1 : att0;
+        id<MTLRenderCommandEncoder> e = [cmd renderCommandEncoderWithDescriptor:
+            mkpass2(att, p == 0 ? MTLLoadActionClear : MTLLoadActionLoad, c->f)];
+        if (!e) return 0;
+        [e setRenderPipelineState:ps];
+        [e setVertexBuffer:vb offset:0 atIndex:0];
+        desk_draws(e, first, n);
+        [e endEncoding];
+        first += n;
+    }
+    return submit(cmd);
+}
+static int run_desktop_churn(const struct tvk_case *c)
+{
+    id<MTLRenderPipelineState> ps = mkpipe(flatv, texturef, vdesc2(32), NO, NULL, MTLColorWriteMaskAll);
+    MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+    sd.minFilter = MTLSamplerMinMagFilterNearest;
+    sd.magFilter = MTLSamplerMinMagFilterNearest;
+    id<MTLSamplerState> samp = [dev newSamplerStateWithDescriptor:sd];
+    id<MTLTexture> color = target();
+    if (!ps || !samp || !color) return 0;
+    unsigned total = (unsigned)c->i[1], per = (unsigned)c->i[2];
+    id<MTLCommandBuffer> last = nil;
+    for (unsigned first = 0; first < total; first += per) {
+        unsigned n = total - first < per ? total - first : per;
+        /* Textures are made per command buffer, sampled once each,
+         * and released as soon as the buffer is committed - the
+         * desktop/ARC lifetime; the layer must keep what is in
+         * flight alive until the work is done. */
+        NSMutableArray *texs = [NSMutableArray array];
+        for (unsigned k = 0; k < n; k++) {
+            unsigned idx = first + k;
+            id<MTLTexture> tx = image2d(dev, MTLPixelFormatRGBA8Unorm, 8, 8, MTLTextureUsageShaderRead);
+            if (!tx) return 0;
+            uint8_t fill[8 * 8 * 4];
+            for (int px = 0; px < 64; px++) memcpy(fill + 4 * px, c->data + 4 * idx, 4);
+            [tx replaceRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0 withBytes:fill bytesPerRow:32];
+            [texs addObject:tx];
+            /* cell idx of the 8x4 grid (8x12 px cells); uv 0..1 across it */
+            double gx0 = (idx % 8) * 8, gy0 = (idx / 8) * 12;
+            double X0 = gx0 * 2.0 / TVK_W - 1, X1 = (gx0 + 8) * 2.0 / TVK_W - 1;
+            double Y0 = 1 - gy0 * 2.0 / TVK_H, Y1 = 1 - (gy0 + 12) * 2.0 / TVK_H;
+            const double cx[6] = { X0, X1, X0, X1, X1, X0 };
+            const double cy[6] = { Y1, Y1, Y0, Y1, Y0, Y0 };
+            const double cu[6] = { 0, 1, 0, 1, 1, 0 };
+            const double cv[6] = { 1, 1, 0, 1, 0, 0 };
+            for (int v = 0; v < 6; v++) {
+                struct point *q = &desk_vb[6 * k + v];
+                q->p[0] = (float)cx[v]; q->p[1] = (float)cy[v]; q->p[2] = 0.5f; q->p[3] = 1;
+                q->color[0] = (float)cu[v]; q->color[1] = (float)cv[v]; q->color[2] = 0; q->color[3] = 1;
+            }
+        }
+        id<MTLCommandBuffer> cmd = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> e = [cmd renderCommandEncoderWithDescriptor:
+            mkpass2(color, first == 0 ? MTLLoadActionClear : MTLLoadActionLoad, c->f)];
+        if (!e) return 0;
+        [e setRenderPipelineState:ps];
+        [e setVertexBuffer:shared(dev, desk_vb, sizeof(struct point) * 6 * n) offset:0 atIndex:0];
+        [e setFragmentSamplerState:samp atIndex:0];
+        for (unsigned k = 0; k < n; k++) {
+            [e setFragmentTexture:[texs objectAtIndex:k] atIndex:0];
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:6 * k vertexCount:6];
+        }
+        [e endEncoding];
+        [cmd commit];
+        [texs removeAllObjects];   /* freed while the buffer may still run */
+        last = cmd;
+    }
+    if (!last) return 0;
+    [last waitUntilCompleted];
+    if (last.error || last.status != MTLCommandBufferStatusCompleted) return 0;
+    return check(color, c);
+}
+static int run_desktop_screenshot(const struct tvk_case *c)
+{
+    id<MTLRenderPipelineState> ps = mkpipe(flatv, colorf, vdesc2(32), NO, NULL, MTLColorWriteMaskAll);
+    id<MTLTexture> color = target();
+    if (!ps || !color) return 0;
+    id<MTLBuffer> vb = desk_verts(c);
+    if (!vb) return 0;
+    unsigned mid = (unsigned)c->i[1], total = c->data_len / 8;
+    id<MTLCommandBuffer> cmd1 = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> e1 = [cmd1 renderCommandEncoderWithDescriptor:
+        mkpass2(color, MTLLoadActionClear, c->f)];
+    if (!e1) return 0;
+    [e1 setRenderPipelineState:ps];
+    [e1 setVertexBuffer:vb offset:0 atIndex:0];
+    desk_draws(e1, 0, mid);
+    [e1 endEncoding];
+    [cmd1 commit];
+    /* The next frame is fully encoded before the screenshot is
+     * taken, and stays uncommitted while it is read back: the
+     * readback must show exactly the first stage's draws. */
+    id<MTLCommandBuffer> cmd2 = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> e2 = [cmd2 renderCommandEncoderWithDescriptor:
+        mkpass2(color, MTLLoadActionLoad, c->f)];
+    if (!e2) return 0;
+    [e2 setRenderPipelineState:ps];
+    [e2 setVertexBuffer:vb offset:0 atIndex:0];
+    desk_draws(e2, mid, total - mid);
+    [e2 endEncoding];
+    [cmd1 waitUntilCompleted];
+    if (cmd1.error || cmd1.status != MTLCommandBufferStatusCompleted) return 0;
+    uint8_t shot[TVK_W * TVK_H * 4] = { 0 };
+    [color getBytes:shot bytesPerRow:TVK_W * 4
+        fromRegion:MTLRegionMake2D(0, 0, TVK_W, TVK_H) mipmapLevel:0];
+    if (!ref3_verify_upto(c, shot, mid)) return 0;
+    return submit(cmd2) && check(color, c);
+}
+static int run_desktop(const struct tvk_case *c)
+{
+    switch (c->i[0]) {
+    case 0: {
+        id<MTLTexture> color = target();
+        if (!color) return 0;
+        return desk_passes(c, color, nil, (unsigned)c->i[1]) && check(color, c);
+    }
+    case 1: return run_desktop_churn(c);
+    case 2: {
+        id<MTLTexture> base = image2d(dev, MTLPixelFormatRGBA8Unorm, TVK_W, TVK_H,
+                                      MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+        if (!base) return 0;
+        id<MTLTexture> viewA = [base newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
+        id<MTLTexture> viewB = [base newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
+        if (!viewA || !viewB) return 0;
+        return desk_passes(c, viewA, base, (unsigned)c->i[2]) && check(viewB, c);
+    }
+    case 3: return run_desktop_screenshot(c);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -307,6 +503,7 @@ int main(int argc, char **argv)
                 case FAM_SAMPLER: ok = run_sampler(c); break;
                 case FAM_VFMT:    ok = run_vfmt(c); break;
                 case FAM_CULL:    ok = run_cull(c); break;
+                case FAM_DESKTOP: ok = run_desktop(c); break;
                 }
             }
             printf("{\"test\":\"%s\",\"pass\":%s}\n", c->name, ok ? "true" : "false");

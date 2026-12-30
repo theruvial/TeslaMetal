@@ -218,7 +218,15 @@ void execute(void) {
    unsigned next=(R(GET)+1)&mask;
    if (next==R(PUT)) REQUIRE(start==0x4066080 && hi==28*256);
    else if (start<CLIENT) REQUIRE(start==0x4066000 && hi==128*256 && !R(GET));
-   stream(start,hi>>8,start<CLIENT?SUFFIX:USER);
+   /* Long index packets span descriptors. Compare every fetched word
+    * with the unfragmented stream, retaining real suffix/fence handling. */
+   extern const uint32_t *expected_stream, *expected_end;
+   if (expected_stream && start>=CLIENT) {
+     for (unsigned i=0;i<(hi>>8);i+=4) {
+       REQUIRE(expected_stream<expected_end);
+       REQUIRE(fetch(start+i,USER)==*expected_stream++);
+     }
+   } else stream(start,hi>>8,start<CLIENT?SUFFIX:USER);
    R(GET)=next; hw.decoded++;
  }
 }

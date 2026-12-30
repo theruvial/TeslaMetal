@@ -281,8 +281,11 @@ TargetNV50::insnCanLoad(const Instruction *i, int s,
 
    // immediate 0 can be represented by GPR $r63/$r127
    // this does not work with global memory ld/st/atom
+   // nor with 16-bit sources: there the number names half of a register that can be in use (2026-12-29)
+   static const bool oldZero = getenv("TVK_SKIP_PASSES") && (atoi(getenv("TVK_SKIP_PASSES")) & 1 << 18);
    if (sf == FILE_IMMEDIATE && ld->getSrc(0)->reg.data.u64 == 0)
       return (!i->isPseudo() &&
+              (oldZero || typeSizeof(i->sType) != 2) &&
               !i->asTex() &&
               i->op != OP_EXPORT &&
               i->op != OP_STORE &&
@@ -365,6 +368,13 @@ TargetNV50::insnCanLoad(const Instruction *i, int s,
 
    if (sf == FILE_IMMEDIATE) {
       if (ldSize == 2 && (i->op == OP_AND || i->op == OP_OR || i->op == OP_XOR))
+         return false;
+      /* The immediate form has six bits per register, and halves are numbered to 127. A half above 63 sets the
+       * 32-bit flag next to the field and names another register: the picture address of Apple's box filter went
+       * outside the picture (320M, 2026-12-29). Shifts have their own, wide form.
+       * TVK_SKIP_PASSES bit 17 brings the old behaviour back for a comparison. */
+      static const bool old = getenv("TVK_SKIP_PASSES") && (atoi(getenv("TVK_SKIP_PASSES")) & 1 << 17);
+      if (!old && typeSizeof(i->dType) == 2 && i->op != OP_MOV && i->op != OP_SHL && i->op != OP_SHR)
          return false;
       return ldSize <= 4;
    }

@@ -8,7 +8,7 @@
 static VkDevice gpu;
 static VkQueue queue;
 static unsigned created,submitted,destroyed,waited;
-static VkResult creation,submission,completion;
+static VkResult creation,submission,completion,probe;
 static VkFence pending[16];
 static VkResult vkCreateFence(VkDevice d,const VkFenceCreateInfo *info,
                               const VkAllocationCallbacks *a,VkFence *out){
@@ -24,13 +24,13 @@ static VkResult vkQueueSubmit(VkQueue q,uint32_t n,const VkSubmitInfo *info,VkFe
     return VK_SUCCESS;
 }
 static VkResult vkWaitForFences(VkDevice d,uint32_t n,const VkFence *f,VkBool32 all,uint64_t timeout){
-    assert(d==gpu&&n==1&&all&&timeout==UINT64_MAX&&waited<submitted);
+    assert(d==gpu&&n==1&&all&&timeout==15000000000ull&&waited<submitted);
     assert(*f==pending[waited++]);
     return completion;
 }
 static VkResult vkGetFenceStatus(VkDevice d,VkFence f){
     assert(d==gpu&&f==pending[waited-1]&&completion==VK_TIMEOUT);
-    return VK_SUCCESS;
+    return probe;
 }
 static void vkDestroyFence(VkDevice d,VkFence f,const VkAllocationCallbacks *a){
     assert(d==gpu&&f&&!a);
@@ -91,8 +91,33 @@ static void test_failed_submits_never_wait_and_loss_is_sticky(void){
     submission=VK_SUCCESS;
     assert(tvSubmit(cb,&b)==VK_ERROR_DEVICE_LOST&&!b);
 }
+static VkCommandBuffer bad;
+static uint32_t failed_recording(VkCommandBuffer cb){return cb==bad;}
+static void test_recovery_is_local_to_the_failed_recording(void){
+    VkFence a,b;
+    tvLost=0;
+    bad=(VkCommandBuffer)&a;
+    batchFailed=failed_recording;
+    completion=VK_SUCCESS;
+    assert(!tvSubmit(bad,&a));
+    assert(!tvSubmit((VkCommandBuffer)&b,&b));
+    assert(tvFinishRecording(&a,bad)==VK_ERROR_UNKNOWN&&!a&&!tvLost);
+    assert(!tvFinishRecording(&b,(VkCommandBuffer)&b)&&!b&&!tvLost);
+    assert(created==destroyed);
+}
+static void test_timeout_quarantines_an_unconfirmed_fence(void){
+    VkFence f;
+    tvLost=0;
+    completion=VK_TIMEOUT;
+    probe=VK_NOT_READY;
+    unsigned before=destroyed;
+    assert(!tvSubmit((VkCommandBuffer)&f,&f));
+    assert(tvFinish(&f)==VK_TIMEOUT&&f&&destroyed==before&&tvLost);
+}
 int main(void){
     test_slots_stay_occupied_until_ordered_retirement();
     test_failed_submits_never_wait_and_loss_is_sticky();
+    test_recovery_is_local_to_the_failed_recording();
+    test_timeout_quarantines_an_unconfirmed_fence();
     puts("FIFO, back-pressure, exclusive present, fence lifetime and device loss passed");
 }

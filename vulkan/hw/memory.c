@@ -20,7 +20,7 @@ static inline uint32_t page_count(const struct gpu *g)
 #define CTRL 0x400500u
 #define INV 0x100c80u
 
-_Static_assert(GPU_BASE >= 0x01000000 && GPU_MAX_END <= 0x0c000000, "provisional envelope");
+_Static_assert(GPU_BASE >= 0x01000000 && GPU_MAX_END <= 0x0f800000, "below the firmware slot");
 _Static_assert(GPU_USER >= GPU_BASE + 0x100000 && GPU_USER < GPU_END, "reserved prefix");
 _Static_assert(GPU_DIRECT_END <= GPU_SHORT_END && GPU_SHORT_END / PG == PT_BYTES / 8, "PT coverage");
 _Static_assert(GPU_PT >= GPU_BASE && GPU_PT + PT_BYTES <= GPU_USER, "isolated PT");
@@ -124,7 +124,7 @@ static int valid_storage(uint32_t domain, uint32_t kind)
  * word aligned. Keep permanent grants separate from live reservations. */
 #define UPPER ((GPU_END - GPU_USER) / PG)
 #define DIRECT_STOP ((GPU_DIRECT_END - GPU_USER) / PG)
-_Static_assert((GPU_USER | GPU_END | GPU_DIRECT_END | GPU_SHORT_END | GPU_MAX_END |
+_Static_assert((GPU_USER | GPU_END | GPU_DIRECT_END | GPU_SHORT_END | GPU_128_END | GPU_MAX_END |
                 GPU_FULL_PT) % (64 * PG) == 0, "whole bitmap words");
 static uint64_t busy(const struct gpu *g, uint32_t word)
 {
@@ -207,7 +207,7 @@ static const char *page_rule(uint64_t a, int user)
 /* Keep a sorted list independent of core handles. Even a failed create
  * can leave live translations, so transfer ownership before publishing. */
 static int system_alloc(struct gpu *g, uint64_t size, uint32_t align, uint32_t flags,
-                        uint64_t address, uint64_t *cookie, uint64_t *va)
+                        uint32_t kind, uint64_t address, uint64_t *cookie, uint64_t *va)
 {
     const int user = address != 0; /* the caller's own pages rather than new ones */
     if (!(user ? g->wire_user != 0 : g->wire != 0))
@@ -255,8 +255,8 @@ static int system_alloc(struct gpu *g, uint64_t size, uint32_t align, uint32_t f
     *slot = s;
     for (uint32_t i = 0; i < size / PG; ++i) {
         uint32_t p = leaf(g, base + i * PG);
-        /* SYS_COH target 2, kind 0, no compression. See CONTRACTS.md. */
-        st(g, p + 4, (uint32_t)(s->dma[i] >> 32));
+        /* SYS_COH target 2. GPU-only spill keeps the uncompressed kind at bit 40. */
+        st(g, p + 4, (uint32_t)(s->dma[i] >> 32) | (kind << 8));
         st(g, p, (uint32_t)s->dma[i] | 0x21u | ((flags & TVK_BUF_GPU_READONLY) ? 8u : 0));
     }
     if (gpu_tlb(g)) return deny(g, "TLB invalidate failed", address);
@@ -288,8 +288,9 @@ static void system_release(struct gpu *g, uint64_t cookie)
 }
 
 #define CHUNK_PAGES (GPU_CHUNK / PG)
-_Static_assert(GPU_MAX_END <= GPU_SCATTER && GPU_SYS <= GPU_FULL_PT / 8 * PG,
-               "scatter VA must fit below system mappings");
+_Static_assert(GPU_96_END <= GPU_SCATTER && GPU_MAX_END <= GPU_SYS &&
+               GPU_HIGH_SCATTER >= GPU_SYS && GPU_VA_END == GPU_FULL_PT / 8 * PG,
+               "identity, legacy scatter and high scatter bounds");
 _Static_assert(GPU_USER % GPU_CHUNK == 0 && GPU_SCATTER % GPU_CHUNK == 0 &&
                CHUNK_PAGES == 16 && GPU_CHUNK >= TVK_MAX_ALIGN &&
                (GPU_MAX_END - GPU_USER) / PG < UINT16_MAX,
@@ -323,11 +324,12 @@ static uint32_t chunks_for(uint32_t count)
 static uint32_t scatter_alloc(struct gpu *g, uint32_t count, uint32_t kind, int ro)
 {
     uint32_t need = chunks_for(count), run = 0, slot = 0;
-    for (; slot < GPU_SLOTS; ++slot) {
+    uint32_t slots = g->limit > GPU_96_END ? GPU_SLOTS : GPU_LEGACY_SLOTS;
+    for (; slot < slots; ++slot) {
         run = g->chunks[slot].first ? 0 : run + 1;
         if (run == need) break;
     }
-    if (slot == GPU_SLOTS) return 0;
+    if (slot == slots) return 0;
     slot = slot + 1 - need;
     struct gpu_chunk *chunks = g->chunks + slot;
     uint32_t found = 0;
@@ -350,7 +352,7 @@ static uint32_t scatter_alloc(struct gpu *g, uint32_t count, uint32_t kind, int 
         }
     }
     chunks->count = (uint16_t)count;
-    uint32_t base = GPU_SCATTER + slot * GPU_CHUNK;
+    uint32_t base = gpu_scatter_base(g) + slot * GPU_CHUNK;
     for (uint32_t i = 0; i < need; ++i) {
         uint32_t first = chunks[i].first;
         /* No physical head: a stolen offset cannot release this buffer. */
@@ -376,7 +378,8 @@ int gpu_alloc(void *ctx, uint32_t client, uint64_t size, uint32_t align,
         !valid_storage(domain, kind) || (flags & ~(uint32_t)(TVK_BUF_GPU_READONLY | TVK_BUF_SYSTEM)))
         return -1;
     if (flags & TVK_BUF_SYSTEM)
-        return domain == TVK_DOMAIN_GART ? system_alloc(g, size, align, flags, 0, cookie, va) : -1;
+        return (domain == TVK_DOMAIN_GART || (kind && g->core.spill_images)) ?
+            system_alloc(g, size, align, flags, kind, 0, cookie, va) : -1;
     if (size > g->limit - GPU_USER) return arena_result(g, size, kind, 0);
     uint32_t count = (uint32_t)size / PG;
     uint32_t first = page_count(g);
@@ -388,7 +391,8 @@ int gpu_alloc(void *ctx, uint32_t client, uint64_t size, uint32_t align,
     if (first == page_count(g)) {
         uint32_t base = scatter ? scatter_alloc(g, count, kind, flags & TVK_BUF_GPU_READONLY) : 0;
         *cookie = *va = base;
-        return arena_result(g, size, kind, base);
+        int rc = arena_result(g, size, kind, base);
+        return rc && !g->s.lost && kind && g->core.spill_images ? TVK_ALLOC_FULL : rc;
     }
     if (g->pending && gpu_drain(g)) {
         gpu_fault(g, INV);
@@ -416,20 +420,20 @@ int gpu_import(void *ctx, uint32_t client, uint64_t address, uint64_t size,
     if (g->s.lost || !g->s.up || !client || client != g->s.active || !address || address % PG ||
         !size || size % PG || size > TVK_IMPORT_MAX_BYTES)
         return -1;
-    return system_alloc(g, size, PG, TVK_BUF_SYSTEM, address, cookie, va);
+    return system_alloc(g, size, PG, TVK_BUF_SYSTEM, 0, address, cookie, va);
 }
 
 void gpu_release(void *ctx, uint64_t cookie)
 {
     struct gpu *g = ctx;
     if (g->s.lost || !g->s.up) return;
-    if (cookie >= GPU_SYS) { system_release(g, cookie); return; }
+    if (cookie >= GPU_SYS && !gpu_is_scatter(g, cookie)) { system_release(g, cookie); return; }
     uint32_t addr = (uint32_t)cookie;
     struct gpu_chunk *chunks = 0;
     uint32_t count, first = 0;
-    if (addr >= GPU_SCATTER) {
+    if (gpu_is_scatter(g, cookie)) {
         if (!g->core.system_limit || addr % GPU_CHUNK) return;
-        chunks = &g->chunks[(addr - GPU_SCATTER) / GPU_CHUNK];
+        chunks = &g->chunks[(addr - gpu_scatter_base(g)) / GPU_CHUNK];
         count = chunks->count;
         if (!count) return;
     } else {

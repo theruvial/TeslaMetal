@@ -40,6 +40,30 @@ pub(crate) mod spv;
 pub(crate) mod structurize;
 pub mod vk;
 
+// One synchronous translation. Record exactly which fragment sampler slots
+// the caller must check before selecting this optional program.
+std::thread_local! {
+    static NORMALIZED: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[doc(hidden)]
+pub fn normalized_fragment<T>(translate: impl FnOnce() -> T) -> (T, u32) {
+    struct Restore(Option<u32>);
+    impl Drop for Restore {
+        fn drop(&mut self) { NORMALIZED.set(self.0); }
+    }
+    let _restore = Restore(NORMALIZED.replace(Some(0)));
+    let result = translate();
+    (result, NORMALIZED.get().unwrap_or_default())
+}
+
+pub(crate) fn normalized_slot(slot: u32) -> bool {
+    let Some(mask) = NORMALIZED.get() else { return false };
+    if slot >= 31 { return false; }
+    NORMALIZED.set(Some(mask | (1 << slot)));
+    true
+}
+
 // Beside the API modules: the operations of the bit sets, the half-precision conversions and the
 // `METAL2VULKAN_*` registry (which the `metal2vulkan` binary reads, so the last two are `pub` and
 // hidden in every build), and, for the crate's tests and test support only, the SPIR-V binary

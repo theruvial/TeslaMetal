@@ -48,6 +48,7 @@ static kern_return_t validateParents(kmod_info_t *, void *) {
     const int wanted = argument("tvkaccelpipe");
     if (wanted) {
         tvkPipeLevel = tvkPipe(mode(), wanted, pipeParentsMatch());
+        tvkCompareRows = tvkPipeLevel == 2 && argument("tvkaccelrows") == 1;
         IOLog("TVKAccel tvkaccelpipe=%d, screen path level %d\n", wanted, tvkPipeLevel);
     }
     return KERN_SUCCESS;
@@ -73,6 +74,7 @@ class TVKAccel : public IOGraphicsAccelerator2 {
     int desktop = 0;
     IOAccelDisplayMachine *machine = nullptr; // owned by the family
     IOService *card = nullptr;
+    IOMemoryMap *registers = nullptr; // read only, made once and kept until restart
 
     OSObject *makeTask() {
         auto t = OSTypeAlloc(TVKTask);
@@ -96,6 +98,7 @@ public:
         TRACE();
         const auto stage = mode();
         if (stage == TVKOff || !OSDynamicCast(IOPCIDevice, provider) || stamps) return false;
+        if (!tvkFramesStart()) return false;
         constexpr unsigned bytes = TVKEvents::count * sizeof(unsigned);
         stamps = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
             kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, 4096);
@@ -199,9 +202,31 @@ public:
         auto wanted = OSDynamicCast(OSDictionary, props);
         auto value = wanted ? OSDynamicCast(OSBoolean, wanted->getObject("TVKDesktop")) : nullptr;
         auto pipe = wanted ? OSDynamicCast(OSBoolean, wanted->getObject("TVKPipe")) : nullptr;
-        if (!value && !pipe) return kIOReturnUnsupported;
+        auto forward = wanted ? OSDynamicCast(OSBoolean, wanted->getObject("TVKForward")) : nullptr;
+        auto trace = wanted ? OSDynamicCast(OSNumber, wanted->getObject("TVKTrace")) : nullptr;
+        auto beam = wanted ? OSDynamicCast(OSBoolean, wanted->getObject("TVKBeam")) : nullptr;
+        auto trial = wanted ? OSDynamicCast(OSNumber, wanted->getObject("TVKPanelTrial")) : nullptr;
+        auto photo = wanted ? OSDynamicCast(OSNumber, wanted->getObject("TVKPhoto")) : nullptr;
+        if (!value && !pipe && !forward && !trace && !photo && !beam && !trial) return kIOReturnUnsupported;
         if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
             return kIOReturnNotPrivileged;
+        if (beam) {
+            auto pci = OSDynamicCast(IOPCIDevice, card);
+            if (!registers && pci) registers = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache | kIOMapReadOnly);
+            if (!registers || registers->getLength() < 0x617000) return kIOReturnNoMemory;
+            tvkBeamStart(reinterpret_cast<const volatile uint8_t *>(registers->getVirtualAddress()));
+            __atomic_store_n(&tvkBeam, beam->isTrue() ? 1 : 0, __ATOMIC_RELEASE);
+            IOLog("TVKAccel beam=%d\n", beam->isTrue());
+            return kIOReturnSuccess;
+        }
+        if (trial) return tvkPanelTrial(trial->unsigned64BitValue());
+        if (photo) return tvkPhoto(photo->unsigned64BitValue());
+        if (forward) {
+            __atomic_store_n(&tvkForward, forward->isTrue() ? 1 : 0, __ATOMIC_RELEASE);
+            IOLog("TVKAccel forward=%d\n", forward->isTrue());
+        }
+        if (trace) __atomic_store_n(&tvkTrace, int(min(trace->unsigned32BitValue(), 400u)), __ATOMIC_RELEASE);
+        if (!value && !pipe) return kIOReturnSuccess;
         // Connecting cannot be undone short of a restart, so false is refused.
         if (pipe) return pipe->isTrue() ? connectScreen() : kIOReturnUnsupported;
         __atomic_store_n(&desktop, value->isTrue() ? 1 : 0, __ATOMIC_RELEASE);

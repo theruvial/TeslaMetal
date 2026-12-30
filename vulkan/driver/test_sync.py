@@ -28,7 +28,7 @@ class Sync(unittest.TestCase):
             (tmp / "queue.inc").write_text(
                 private[ib:private.index("};", ib)+2] + "\n" +
                 source[source.index("#define TVK_RING_SIZE"):source.index("/* TVK_DEBUG_VOLCAR")] +
-                source[source.index("static VkResult\ntvk_queue_submit("):source.index("/* Estado inicial del canal")],
+                source[source.index("static VkResult\ntvk_queue_submit("):source.index("static VkResult tvk_setup_copy")],
                 encoding="utf8")
             exe = tmp / "checks.exe"
             cc = BIN / "clang.exe"
@@ -38,7 +38,9 @@ class Sync(unittest.TestCase):
                             "-I", tmp, "-I", MESA / "src/vulkan/runtime", "-I", MESA / "include",
                             "-I", HERE.parent / "backend", HERE / "checks/sync.c", "-o", exe],
                            env=env, cwd=tmp, timeout=45, check=True)
-            for case in ("binary", "timeline", "future", "deadline", "submit", "failure", "growth", "grow_indices", "publication"):
+            for case in ("binary", "timeline", "future", "deadline", "bounded", "recover", "wake", "submit", "failure", "growth", "grow_indices", "publication",
+                         "test_long_push_continues_without_an_intermediate_fence",
+                         "test_refusal_only_fails_one_recording", "test_refusal_after_a_put_stays_terminal"):
                 with self.subTest(case=case):
                     subprocess.run([exe, case], cwd=tmp, timeout=5, check=True)
 

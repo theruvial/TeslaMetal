@@ -320,7 +320,7 @@ tvk_get_device_properties(const struct tvk_instance *instance,
       .maxFragmentOutputAttachments = 8,
       .maxFragmentDualSrcAttachments = 1,
       .maxFragmentCombinedOutputResources = 8 + 4 + 4,
-      .maxComputeSharedMemorySize = 16384,   /* en realidad 16 KiB − 32 B: s[0..0x20] son del grid */
+      .maxComputeSharedMemorySize = 16384 - TVK_SHARED_BASE,   /* en realidad 16 KiB − 32 B: s[0..0x20] son del grid */
       .maxComputeWorkGroupCount = { 65535, 65535, 65535 },
       .maxComputeWorkGroupInvocations = 512,
       .maxComputeWorkGroupSize = { 512, 512, 64 },

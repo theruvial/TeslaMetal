@@ -10,7 +10,7 @@ Emits, next to this script:
 The CPU reference (ref3.h) and the runner (cases.m) are hand-written and
 are NOT regenerated; this script only produces data and shader fixtures.
 Enum values are the public macOS 12 SDK values (Metal.framework headers,
-read on Misty 2026-12-27)."""
+read on the test Mac 2026-12-27)."""
 import json, struct, sys
 from pathlib import Path
 
@@ -139,37 +139,79 @@ add("sampler_minify_Nearest", "FAM_SAMPLER",
 add("sampler_minify_Linear", "FAM_SAMPLER",
     "Repeat, minFilter=Linear magFilter=Nearest, uv -16..16 (footprint 2 texels/px, minification, single level)",
     "ref3.h:sampler_expected", i=(2, 2, 1, 0, 0, 0, 1, 1, 0, 0), f=MINIF, data=TEX4)
-# sampler refusals (creation returns nil in this layer)
-add("sampler_refuse_MirrorClampToEdge", "FAM_SAMPLER",
-    "sAddressMode=MirrorClampToEdge: no Vulkan equal in this layer's mode() table",
-    "TVKMetal.m mode(): MirrorClampToEdge -> VK_SAMPLER_ADDRESS_MODE_MAX_ENUM -> refuse unsupported sampler",
-    i=(1, 0, 0, 0, 0, 0, 1, 1, 0, 0), f=INRANGE, data=TEX4, refuse=2)  # REF_SAMPLER
+# ---------------------------------------------------------------- sampler,
+# round 5 update (2026-12-29): the ten sampler_refuse_* cases below used to
+# expect creation to return nil. The layer grew all of these features
+# (TVKMetal.m mode()/samplerState() and Texture.inc imageInfo()), so nine are now real picture tests whose expectations come from
+# the public documentation, computed by ref3.h. The tenth, Compare, is
+# retired - see the note at the end of this section.
+# Mipmapped texture blob: level 0 is TEX4; levels 1 (2x2) and 2 (1x1) are
+# distinct synthetic texels. Level contents are test INPUT data chosen
+# here; the reference samples the same bytes. Nothing is derived from
+# what the driver draws.
+def texel_mip1(x, y):
+    return (40 + 100 * x, 30 + 100 * y, 200 - 60 * x - 40 * y, 255)
+TEX_MIP = TEX4 + bytes(b for y in range(2) for x in range(2) for b in texel_mip1(x, y)) \
+    + bytes((123, 45, 67, 255))
+add("sampler_MirrorClampToEdge_Nearest", "FAM_SAMPLER",
+    "sAddressMode=MirrorClampToEdge, tAddressMode=ClampToEdge, min/mag=Nearest, uv range -0.75..1.75 (magnification)",
+    "ref3.h:sampler_expected; wrap(u)=min(1-1/(2*size), max(1/(2*size), |u|)) per GL_ARB_texture_mirror_clamp_to_edge, "
+    "the definition VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE shares (mirrored once, in the negative direction only); "
+    "TVKMetal.m mode() maps it and device creation enables samplerMirrorClampToEdge",
+    i=(1, 0, 0, 0, 0, 0, 1, 1, 0, 0), f=RANGE, data=TEX4)
+add("sampler_MirrorClampToEdge_Linear", "FAM_SAMPLER",
+    "s/tAddressMode=MirrorClampToEdge, min/mag=Linear, uv range -0.75..1.75 (magnification)",
+    "ref3.h:sampler_expected; wrap(u)=min(1-1/(2*size), max(1/(2*size), |u|)) per GL_ARB_texture_mirror_clamp_to_edge",
+    i=(1, 1, 1, 1, 0, 0, 1, 1, 0, 0), f=RANGE, data=TEX4)
 for bc, bname in ((0, "TransparentBlack"), (1, "OpaqueBlack"), (2, "OpaqueWhite")):
-    add(f"sampler_refuse_BorderColor_{bname}", "FAM_SAMPLER",
-        f"address=ClampToBorderColor, borderColor={bname}: not in this layer's mode() table",
-        "TVKMetal.m mode(): ClampToBorderColor -> VK_SAMPLER_ADDRESS_MODE_MAX_ENUM -> refuse unsupported sampler",
-        i=(5, 5, 0, 0, 0, bc, 1, 1, 0, 0), f=INRANGE, data=TEX4, refuse=2)
-for mf, mname in ((1, "Nearest"), (2, "Linear")):
-    add(f"sampler_refuse_MipFilter_{mname}", "FAM_SAMPLER",
-        f"mipFilter={mname}: layer refuses any nonzero mipFilter (single-level textures)",
-        "TVKMetal.m samplerState(): if(d.mipFilter) refuse unsupported sampler",
-        i=(0, 0, 0, 0, mf, 0, 1, 1, 0, 0), f=INRANGE, data=TEX4, refuse=2)
-add("sampler_refuse_Anisotropy", "FAM_SAMPLER",
-    "maxAnisotropy=4: layer requires maxAnisotropy==1",
-    "TVKMetal.m samplerState(): if(d.maxAnisotropy!=1) refuse unsupported sampler",
-    i=(0, 0, 0, 0, 0, 0, 4, 1, 0, 0), f=INRANGE, data=TEX4, refuse=2)
-add("sampler_refuse_Unnormalized", "FAM_SAMPLER",
-    "normalizedCoordinates=NO: layer requires normalized coordinates",
-    "TVKMetal.m samplerState(): if(!d.normalizedCoordinates) refuse unsupported sampler",
-    i=(0, 0, 0, 0, 0, 0, 1, 0, 0, 0), f=INRANGE, data=TEX4, refuse=2)
-add("sampler_refuse_Compare", "FAM_SAMPLER",
-    "sampler compareFunction=Less: layer requires MTLCompareFunctionNever",
-    "TVKMetal.m samplerState(): if(d.compareFunction!=MTLCompareFunctionNever) refuse unsupported sampler",
-    i=(0, 0, 0, 0, 0, 0, 1, 1, 1, 0), f=INRANGE, data=TEX4, refuse=2)
-add("sampler_refuse_MipmappedTexture", "FAM_SAMPLER",
-    "texture descriptor mipmapped (4x4 -> 3 levels): layer accepts single-level textures only",
-    "TVKMetal.m texture(): d.mipmapLevelCount!=1 -> refuse only single-level 2D",
-    i=(0, 0, 0, 0, 0, 0, 1, 1, 0, 1), f=INRANGE, data=TEX4, refuse=3)  # REF_TEXTURE
+    add(f"sampler_BorderColor_{bname}", "FAM_SAMPLER",
+        f"s/tAddressMode=ClampToBorderColor, borderColor={bname}, min/mag=Linear, uv range -0.75..1.75: "
+        "out-of-range taps are the border colour and blend with their filter weights",
+        "ref3.h:sampler_expected; border colours are the documented MTLSamplerBorderColor values "
+        "(TransparentBlack (0,0,0,0), OpaqueBlack (0,0,0,1), OpaqueWhite (1,1,1,1)); TVKMetal.m mode() maps "
+        "ClampToBorderColor to VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER and samplerState() sets ci.borderColor",
+        i=(5, 5, 1, 1, 0, bc, 1, 1, 0, 0), f=RANGE, data=TEX4)
+add("sampler_mip_NearestLevel", "FAM_SAMPLER",
+    "mipmapped texture (4x4/2x2/1x1 in data), mipFilter=Nearest, min/mag=Nearest, Repeat, footprint exactly "
+    "2 texels/px (lambda=1): every sample reads level 1",
+    "ref3.h:sampler_expected; LOD lambda=log2(max footprint) and nearest level selection per the public "
+    "Vulkan texel-filtering rules, which Metal follows; TVKMetal.m samplerState() maps mipFilter to "
+    "VK_SAMPLER_MIPMAP_MODE_NEAREST and Texture.inc imageInfo() accepts 3 levels for 4x4",
+    i=(2, 2, 0, 0, 1, 0, 1, 1, 0, 1), f=(0.0, 0.0, 0.5, 0.5), data=TEX_MIP)
+add("sampler_mip_LinearLevels", "FAM_SAMPLER",
+    "mipmapped texture, mipFilter=Linear, minFilter=Linear, magFilter=Nearest, Repeat, footprint 2^1.5 "
+    "texels/px (lambda=1.5): every sample blends levels 1 and 2 half and half, each bilinear",
+    "ref3.h:sampler_expected; trilinear blend of floor/ceil(lambda) with weight frac(lambda) per the public "
+    "Vulkan texel-filtering rules; TVKMetal.m samplerState() maps mipFilter=Linear to VK_SAMPLER_MIPMAP_MODE_LINEAR",
+    i=(2, 2, 1, 0, 2, 0, 1, 1, 0, 1), f=(0.0, 0.0, 2 ** 1.5 / 4, 2 ** 1.5 / 4), data=TEX_MIP)
+add("sampler_Anisotropy", "FAM_SAMPLER",
+    "maxAnisotropy=4, ClampToEdge/Nearest, uv 0..1 (pure magnification): anisotropy is documented to apply "
+    "only when the level of detail indicates minification, so the picture is the plain magnification picture",
+    "ref3.h:sampler_expected; TVKMetal.m samplerState() accepts 1<maxAnisotropy<=16 and device creation "
+    "enables samplerAnisotropy",
+    i=(0, 0, 0, 0, 0, 0, 4, 1, 0, 0), f=INRANGE, data=TEX4)
+add("sampler_Unnormalized", "FAM_SAMPLER",
+    "normalizedCoordinates=NO: the same affine now spans texel coordinates 0..4 on both axes, "
+    "ClampToEdge/Nearest (the layer requires min==mag and edge modes for pixel-coordinate samplers)",
+    "ref3.h:sampler_expected; unnormalized coordinates are texel coordinates (Metal documentation for "
+    "MTLSamplerDescriptor.normalizedCoordinates); TVKMetal.m samplerState() accepts them and the "
+    "translator normalizes pixel coordinates before sampling",
+    i=(0, 0, 0, 0, 0, 0, 1, 0, 0, 0), f=(0.0, 0.0, 4.0 / 64, 4.0 / 48), data=TEX4)
+add("sampler_mipmapped_Level0", "FAM_SAMPLER",
+    "mipmapped texture (4x4 -> 3 levels) sampled at magnification with mipFilter=NotMipmapped: creation "
+    "succeeds and level 0 is read",
+    "ref3.h:sampler_expected; Texture.inc imageInfo() accepts mipmapLevelCount up to 14 when the size "
+    "allows it ((width|height) >> (levels-1)) != 0",
+    i=(0, 0, 0, 0, 0, 0, 1, 1, 0, 1), f=INRANGE, data=TEX_MIP)
+# sampler_refuse_Compare is RETIRED, not converted (round 5): the layer no
+# longer refuses a sampler with compareFunction=Less - samplerState()
+# creates it with ci.compareEnable=1. But public Metal documentation
+# scopes a sampler's compare function to depth textures and the
+# sample_compare / gather_compare operations; for the plain sample of a
+# colour texture that this runner performs, no documented expected
+# picture exists, so a picture case would have to copy somebody's
+# behaviour instead of a rule. The right test needs a depth-texture
+# sample_compare fixture, which this machinery does not have yet.
 
 # ---------------------------------------------------------------- cull
 # i: cullMode (0 None,1 Front,2 Back), winding (0 Clockwise,1 CounterClockwise), order (0 CCW verts,1 CW)
@@ -353,6 +395,104 @@ shapes = sorted({shape_of(k, c) for _, _, k, c in VFMT})
 for base, count in shapes:
     shape_fixture(base, count)
 
+# ---------------------------------------------------------------- desktop
+# Round 6, piece 2: cases in the shape of what the desktop does - many
+# passes and draws in one command buffer, texture churn, several
+# textures over one surface, a screenshot mid-stream. The draw lists
+# are INPUT data produced here (like the sampler texture blobs): each
+# draw is 8 bytes x0,y0,x1,y1,r,g,b,a - an axis-aligned rectangle in
+# target pixels (64x48, y down) filled with one RGBA8 colour, drawn as
+# two triangles with blending off, so the documented result is
+# painter's order: the last draw covering a pixel wins. Rectangles
+# align to pixel boundaries, so coverage is exact regardless of the
+# triangles' shared diagonal. Colours are exact bytes; the runner
+# passes them as byte/255 floats.
+import random
+DESK_CLEAR = (13 / 255, 26 / 255, 51 / 255, 1.0)
+def desk_draw(x0, y0, x1, y1, rgba):
+    return bytes((x0, y0, x1, y1) + rgba)
+def desk_colour(k):
+    return ((37 * k + 91) % 256, (101 * k + 47) % 256, (197 * k + 13) % 256, 255)
+
+def passes_case(name, total, wmax, hmax):
+    # 21 passes in ONE command buffer; pass p gets base + (p < rem)
+    # draws (base = total//21, rem = total%21), the LAST of them a
+    # sentinel: column p, full height, in a colour of the form
+    # (255, g, 255-g) that the random sequence also uses - position,
+    # not colour, identifies it. Random draws stay at x >= 24, so they
+    # can never cover a sentinel column (0..20): if pass p's store is
+    # dropped, or any later pass's load is dropped, pass p's sentinel
+    # is missing from the final picture. Rectangle sizes shrink as
+    # the draw count grows, so early passes still own a visible share
+    # of the final picture (measured, not asserted).
+    rng = random.Random(20261230 + total)
+    passes = 21
+    base, rem = divmod(total, passes)
+    blob = bytearray()
+    k = 0
+    for p in range(passes):
+        n = base + (1 if p < rem else 0)
+        for _ in range(n - 1):
+            w = rng.randint(3, wmax); h = rng.randint(2, hmax)
+            x0 = rng.randint(24, 64 - w); y0 = rng.randint(0, 48 - h)
+            blob += desk_draw(x0, y0, x0 + w, y0 + h, desk_colour(k)); k += 1
+        g = (37 * p) % 256
+        blob += desk_draw(p, 0, p + 1, 48, (255, g, 255 - g, 255)); k += 1
+    add(name, "FAM_DESKTOP",
+        f"21 render passes in ONE command buffer on one surface (clear, then load+store), "
+        f"{total} rectangle draws in painter's order; column p is pass p's sentinel, drawn last in its pass",
+        "ref3.h:desktop_expected (painter's order over the case's draw list)",
+        i=(0, passes, total), f=DESK_CLEAR, data=bytes(blob))
+passes_case("desktop_passes_300", 300, 8, 8)
+passes_case("desktop_passes_1000", 1000, 3, 3)
+
+# Churn: 32 textures of 8x8, each one constant colour (the data blob
+# is one RGBA8 colour per texture), sampled once into its grid cell
+# (8 cols x 4 rows of 8x12 px) and freed per command: 16 textures per
+# command buffer, two command buffers, released right after commit.
+add("desktop_churn", "FAM_DESKTOP",
+    "32 small textures made, sampled once each into a grid, and freed per command "
+    "(16 per command buffer, two command buffers, released after commit without waiting); "
+    "cell k shows texture k's constant colour",
+    "ref3.h:desktop_expected (cell colour = the texture's constant colour, Nearest sample of a constant texture)",
+    i=(1, 32, 16), f=DESK_CLEAR,
+    data=bytes(b for k in range(32) for b in desk_colour(500 + k)))
+
+# Wrap: one surface, three wrappers (base + two same-format views).
+# Six passes alternate the render target between view A and the base
+# (load+store after the first); readback goes through view B. The
+# wrappers share one storage, so the picture is painter's order over
+# all draws whichever wrapper a pass rendered through.
+_rng = random.Random(20261230 + 24)
+_blob = bytearray()
+for _k in range(24):
+    _w = _rng.randint(6, 18); _h = _rng.randint(4, 12)
+    _x0 = _rng.randint(0, 64 - _w); _y0 = _rng.randint(0, 48 - _h)
+    _blob += desk_draw(_x0, _y0, _x0 + _w, _y0 + _h, desk_colour(2000 + _k))
+add("desktop_wrap", "FAM_DESKTOP",
+    "one surface wrapped by the base texture and two same-format views in one command buffer: "
+    "6 passes alternate rendering through view A and the base (clear, then load+store), "
+    "readback through view B; one storage, so the picture is painter's order over all 24 draws",
+    "ref3.h:desktop_expected (painter's order over the case's draw list)",
+    i=(2, 24, 6), f=DESK_CLEAR, data=bytes(_blob))
+
+# Screenshot: command buffer 1 draws 40 rectangles and completes;
+# command buffer 2 (40 more, load+store) is fully encoded but NOT
+# committed; a getBytes readback then must show exactly the first 40
+# draws, and after commit the full 80.
+_rng = random.Random(20261230 + 80)
+_blob = bytearray()
+for _k in range(80):
+    _w = _rng.randint(3, 9); _h = _rng.randint(2, 8)
+    _x0 = _rng.randint(0, 64 - _w); _y0 = _rng.randint(0, 48 - _h)
+    _blob += desk_draw(_x0, _y0, _x0 + _w, _y0 + _h, desk_colour(3000 + _k))
+add("desktop_screenshot", "FAM_DESKTOP",
+    "screenshot of a surface while it is drawn on: command buffer 1 draws 40 rectangles and completes; "
+    "command buffer 2 (40 more, load+store) is fully encoded but not committed; the getBytes readback "
+    "must show exactly the first 40 draws, and after commit the full 80",
+    "ref3.h:desktop_expected + ref3_verify_upto (pictures over draw-list prefixes)",
+    i=(3, 40, 80), f=DESK_CLEAR, data=bytes(_blob))
+
 # ---------------------------------------------------------------- emit
 def cbytes(b):
     return ",".join(str(x) for x in b)
@@ -378,7 +518,8 @@ with open(OUT / "cases.inc", "w") as fh:
     fh.write(f"static const unsigned tvk_case_count = {len(cases)};\n")
 REFUSE_AT = {0: None, 1: "pipeline", 2: "sampler", 3: "texture"}
 FAMNAME = {"FAM_BLEND": "blend", "FAM_MASK": "mask", "FAM_COMPARE": "compare",
-           "FAM_SAMPLER": "sampler", "FAM_VFMT": "vfmt", "FAM_CULL": "cull"}
+           "FAM_SAMPLER": "sampler", "FAM_VFMT": "vfmt", "FAM_CULL": "cull",
+           "FAM_DESKTOP": "desktop"}
 with open(OUT / "manifest.jsonl", "w") as fh:
     for c in cases:
         fh.write(json.dumps({

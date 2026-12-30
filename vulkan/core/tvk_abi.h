@@ -43,6 +43,8 @@ enum tvk_status {
     TVK_E_NOMEM,    // the back end could not allocate
     TVK_E_BUSY,     // still in use by the GPU (WAIT), or already mapped
     TVK_E_DEVICE,   // the back end failed or answered nonsense
+    TVK_E_REBIND,   // SUBMIT refused before PUT, resend engine setup first
+    TVK_E_BATCH,    // WAIT retired this use with an error, channel recovered
 };
 
 // Same values as NOUVEAU_GEM_DOMAIN_*, so the port can pass them through.

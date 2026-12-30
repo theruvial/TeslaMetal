@@ -7,6 +7,8 @@
  * SPDX-License-Identifier: MIT
  */
 #include "tvk_private.h"
+#include <stdlib.h>
+#include <string.h>
 
 #include "util/u_atomic.h"
 
@@ -35,6 +37,21 @@ tvk_choose_tile_mode(uint32_t height)
    return 0x00;
 }
 
+/* Keep mip tails, arrays and linear presentation on their existing layouts. */
+static bool
+tvk_screen_tiles(const struct tvk_image *img)
+{
+   if (img->linear || img->vk.image_type != VK_IMAGE_TYPE_2D ||
+       img->vk.extent.width != 1280 || img->vk.extent.height != 800 ||
+       img->vk.mip_levels != 1 || img->vk.array_layers != 1 ||
+       img->ms_x || img->ms_y ||
+       (img->vk.format != VK_FORMAT_B8G8R8A8_UNORM &&
+        img->vk.format != VK_FORMAT_R8G8B8A8_UNORM))
+      return false;
+   const char *value = getenv("TVK_TILE32");
+   return value && !strcmp(value, "1");
+}
+
 static void
 tvk_image_layout(struct tvk_image *img)
 {
@@ -61,7 +78,7 @@ tvk_image_layout(struct tvk_image *img)
    for (uint32_t l = 0; l < img->vk.mip_levels; l++) {
       struct tvk_image_level *lvl = &img->level[l];
       lvl->offset = total;
-      lvl->tile_mode = tvk_choose_tile_mode(h);
+      lvl->tile_mode = tvk_screen_tiles(img) ? 0x30 : tvk_choose_tile_mode(h);
       if (is_3d && lvl->tile_mode > 0x20)
          lvl->tile_mode = 0x20;
       lvl->pitch = align(w * bpp, TVK_TILE_W(lvl->tile_mode));

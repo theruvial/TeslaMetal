@@ -24,9 +24,19 @@
     [self boundary:event value:value signal:NO];
 }
 - (void)submitParts{
+    // Host waits consume one budget per command. Never charge GPU time.
+    double remaining=5;
+    const char *limit=getenv("TVK_EVENT_WAIT_MS");
+    if(limit&&*limit){
+        unsigned ms=0;
+        while(*limit>='0'&&*limit<='9'&&ms<=5000)ms=ms*10+(*limit++-'0');
+        if(!*limit&&ms<=5000)remaining=ms/1000.0;
+        else problem(@"invalid TVK_EVENT_WAIT_MS (expected 0..5000)");
+    }
     for(TVBoundary *part in parts){
         if(self.error)return;
         if(!uploadSurfaces(part->inputs)){[self fail:@"event upload"];return;}
+        for(TVTexture *t in discarded)t->seeded=NO;
         if(part->outputs.count){
             appendStores(self,part->before,part->outputs);
             if(!self.error)[self closeRecording:part->before];
@@ -36,7 +46,7 @@
 #endif
         if(!self.error)@synchronized(device){[self checkResult:tvSubmit(part->before,&fence)];}
         [self scheduleAfterSubmit:part->outputs];
-        [self checkResult:tvFinish(&fence)];
+        [self finishGPU:part->before];
         if(part->outputs.count){
 #ifdef TVK_WATCH
             double elapsed=CACurrentMediaTime()-sent;
@@ -48,6 +58,6 @@
         }
         if(self.error)return;
         if(part->signal)[part->event setSignaledValue:part->value];
-        else if(![part->event reach:part->value])[self fail:@"event wait unsatisfied on single channel"];
+        else if(![part->event reach:part->value budget:&remaining])[self fail:@"event wait unsatisfied on single channel"];
     }
 }

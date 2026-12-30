@@ -9,5 +9,5 @@ publish = false
 crate-type = ["staticlib"]
 
 [dependencies]
-metal2vulkan = { path = "../metal2vulkan", features = ["serde"] }
+metal2vulkan = { path = "../metal2vulkan", features = ["serde", "no-extended-formats"] }
 serde_json.workspace = true

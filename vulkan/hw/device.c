@@ -54,7 +54,8 @@ static int stop(struct gpu *g) {
 static int alloc_cb(void *p, uint32_t client, uint64_t n, uint32_t align,
                     uint32_t domain, uint32_t kind, uint32_t flags,
                     uint64_t *cookie, uint64_t *va) {
-    return start(p, client) || gpu_alloc(p, client, n, align, domain, kind, flags, cookie, va);
+    if (start(p, client)) return -1;
+    return gpu_alloc(p, client, n, align, domain, kind, flags, cookie, va);
 }
 
 static int channel_cb(void *p, uint32_t client, uint64_t ref,
@@ -74,6 +75,10 @@ static int submit_cb(void *ctx, uint64_t channel, uint64_t seq,
                      const struct tvk_resolved_buffer *buffers, uint32_t count,
                      const struct tvk_resolved_push *push, uint32_t n) {
     struct gpu *g = ctx;
+    if (g->rebind) {
+        g->rebind = 2; /* resolved, no shadow transfer and no PUT */
+        return -1;
+    }
     if (g->prepare_submit) g->prepare_submit(g->io.ctx, buffers, count);
     return gpu_submit(ctx, channel, seq, buffers, count, push, n);
 }
@@ -84,12 +89,13 @@ int gpu_init(struct gpu *g, const struct gpu_io *io, uint32_t level) {
 
 int gpu_init_limit(struct gpu *g, const struct gpu_io *io, uint32_t level, uint32_t limit) {
     if (limit != GPU_END && limit != GPU_DIRECT_END &&
-        limit != GPU_SHORT_END && limit != GPU_MAX_END) return TVK_E_INVALID;
+        limit != GPU_SHORT_END && limit != GPU_96_END &&
+        limit != GPU_128_END && limit != GPU_MAX_END) return TVK_E_INVALID;
     static const struct tvk_ops ops = {
         alloc_cb, gpu_release, channel_cb, gpu_channel_stop, submit_cb, import_cb
     };
     /* Stay within the short table until the system probe succeeds. */
-    const uint32_t effective = limit == GPU_MAX_END ? GPU_DIRECT_END : limit;
+    const uint32_t effective = limit > GPU_SHORT_END ? GPU_DIRECT_END : limit;
     const uint64_t pool = effective - GPU_USER;
     const struct tvk_config cfg = {
         0xaf, 0xf7030003, TVK_DOMAIN_VRAM | TVK_DOMAIN_GART,
@@ -115,6 +121,8 @@ void gpu_enable_system(struct gpu *g, uint32_t mb,
                        int (*unwire)(struct gpu_system *)) {
     if (!mb || mb > 256 || g->s.level != 3 || g->s.up || g->core.system_limit ||
         !wire || !unwire) return;
+    if (g->requested_limit > GPU_96_END && mb > (GPU_HIGH_SCATTER-GPU_SYS)>>20)
+        mb = (GPU_HIGH_SCATTER-GPU_SYS)>>20;
     g->limit = g->requested_limit;
     g->wire = wire;
     g->unwire = unwire;
@@ -199,6 +207,10 @@ int gpu_request(struct gpu *g, uint32_t client, const void *in, size_t n,
         }
     }
     int rc = tvk_request(&g->core, client, in, n, out, m);
+    if (g->rebind == 2) {
+        g->rebind = 0;
+        return TVK_E_REBIND;
+    }
     if (!rc && (q->op == TVK_OP_BUFFER_CREATE || q->op == TVK_OP_BUFFER_INFO || q->op == TVK_OP_IMPORT)) {
         struct tvk_buffer_reply *r = out;
         if (r->flags & TVK_BUF_SYSTEM)
