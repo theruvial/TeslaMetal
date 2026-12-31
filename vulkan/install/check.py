@@ -75,7 +75,7 @@ assert swap_stubs in swap
 head, first, rest = re.split(r"(restore\(\) \{\n[^\n]*\n)", swap)
 swap = head + first + "    if [[ -f interrupt_undo ]]; then kill -TERM $$; fi\n" + rest
 
-def simulate(action="upgrade", loaded="1.3.21", installed="1.3.21", candidate="1.3.27",
+def simulate(action="upgrade", loaded="1.3.21", installed="1.3.21", candidate="1.3.28",
              bundle="org.thea.TVKGPU", fault=None, apply=True, success=False):
     with tempfile.TemporaryDirectory(dir=here) as d:
         base = Path(d)
@@ -87,7 +87,7 @@ def simulate(action="upgrade", loaded="1.3.21", installed="1.3.21", candidate="1
             kc.parent.mkdir(parents=True)
             kc.write_bytes(b"old")
             (base/"csr").write_text("unexpected" if fault=="sip" else "%03%0a%00%00")
-            row = "org.thea.TVKGPU 1.3.27"
+            row = "org.thea.TVKGPU 1.3.28"
             if fault=="undo":
                 (base/"interrupt_undo").touch()
             if fault in ("inspect","undo"):
@@ -171,9 +171,9 @@ simulate(action="install",loaded=None,installed=None,candidate="1.3.13")
 simulate(action="install",loaded=None,installed=None,candidate="1.3.1")
 simulate(action="install",loaded=None)
 simulate(installed=None)
-simulate(installed="1.3.27")
+simulate(installed="1.3.28")
 simulate(candidate="1.3.13")
-simulate(loaded="1.3.27")
+simulate(loaded="1.3.28")
 simulate(loaded="1.0.0",installed="1.0.0")
 simulate(loaded="1.0.0")
 simulate(bundle="org.example.TVKGPU")
@@ -185,7 +185,7 @@ simulate("swap",success=True)
 simulate("swap",installed="1.3.1",success=True)
 simulate("swap",installed="1.3.7",success=True)
 simulate("swap",candidate="1.3.1")
-simulate("swap",installed="1.3.27")
+simulate("swap",installed="1.3.28")
 for problem in ["sip","signature","rename","inspect","duplicate","sync","interrupt","undo"]:
     simulate("swap",fault=problem)
 print("Passed swap preview, version and SIP checks, collection inspection and rollback")

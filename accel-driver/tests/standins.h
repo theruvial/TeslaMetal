@@ -50,7 +50,8 @@ struct IOSimpleLock;
 IOSimpleLock *IOSimpleLockAlloc();
 int IOSimpleLockLockDisableInterrupt(IOSimpleLock *);
 void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *, int);
-struct OSString : OSObject { const char *getCStringNoCopy(); };
+struct OSString : OSObject { static OSString *withCString(const char *); const char *getCStringNoCopy(); };
+struct OSData : OSObject { static OSData *withBytes(const void *, unsigned); const void *getBytesNoCopy() const; unsigned getLength() const; };
 struct OSBoolean : OSObject { bool isTrue() const; };
 struct OSDictionary : OSObject {
     static OSDictionary *withCapacity(unsigned);
@@ -60,7 +61,7 @@ struct OSDictionary : OSObject {
 extern OSBoolean *kOSBooleanTrue;
 struct OSIterator : OSObject { OSObject *getNextObject(); };
 struct IORegistryPlane;
-extern const IORegistryPlane *gIOServicePlane;
+extern const IORegistryPlane *gIOServicePlane, *gIODTPlane;
 using size_t = decltype(sizeof 0);
 using IORangeScalar = uint64_t;
 using IODisplayModeID = int;
@@ -80,6 +81,7 @@ extern const char *kIOClientPrivilegeAdministrator;
 task_t current_task();
 struct IORegistryEntry : OSObject {
     static IORegistryEntry *getRegistryRoot();
+    static IORegistryEntry *fromPath(const char *, const IORegistryPlane *);
     OSObject *copyProperty(const char *);
     virtual IOReturn setProperties(OSObject *);
     bool setProperty(const char *, const char *);
@@ -104,6 +106,7 @@ struct IOService : IORegistryEntry {
     void detach(IOService *);
     void registerService();
     static OSDictionary *serviceMatching(const char *);
+    static IOService *getResourceService();
     static OSIterator *getMatchingServices(OSDictionary *);
     IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *);
     IOService *getProvider() const;
@@ -176,6 +179,8 @@ struct IOMemoryMap : OSObject {
 };
 struct IODeviceMemory : OSObject { IOMemoryMap *map(IOOptionBits); };
 struct IOMemoryDescriptor : OSObject {
+    static IOMemoryDescriptor *withAddressRange(uint64_t, uint64_t, IOOptionBits, task_t);
+    IOMemoryMap *map(IOOptionBits = 0);
     int prepare();
     int complete();
     uint64_t getLength();
@@ -203,3 +208,18 @@ struct OSNumber : OSObject { unsigned unsigned32BitValue() const; unsigned long 
 static inline unsigned min(unsigned a, unsigned b) { return a < b ? a : b; }
 using int16_t = short;
 void IOFree(void *, size_t);
+void OSSynchronizeIO();
+#define OSSafeReleaseNULL(p) do { if (p) (p)->release(); (p) = nullptr; } while (0)
+void IODelay(unsigned);
+enum { kIODirectionOut = 200, kIOReturnNoDevice, kIOReturnTimeout, kMicrosecondScale = 1000 };
+// Direct.inc: its thread, and whether a process still runs.
+int snprintf(char *, size_t, const char *, ...) __attribute__((format(printf,3,4)));
+using thread_t = struct thread *;
+using wait_result_t = int;
+int kernel_thread_start(void (*)(void *, wait_result_t), void *, thread_t *);
+void thread_deallocate(thread_t);
+int thread_terminate(thread_t);
+thread_t current_thread();
+using proc_t = struct proc *;
+proc_t proc_find(int);
+int proc_rele(proc_t);

@@ -13,7 +13,7 @@ esac
 if [[ $# == 1 ]]; then
     echo "Dry run only. $1 $dst. Apply requires --apply on MacBook7,1 with macOS 12.7.6."
     if [[ $1 == upgrade ]]; then
-        echo 'Keep 1.3.21 in /Library/TVKGPU-backup-1.3.21.XXXXXXXX and stage 1.3.27.'
+        echo 'Keep 1.3.21 in /Library/TVKGPU-backup-1.3.21.XXXXXXXX and stage 1.3.28.'
         echo 'If loaded, leave the running driver alone until restart.'
     fi
     exit 0
@@ -68,7 +68,7 @@ check_bundle "$stage/TVKGPU.kext"
 chown -R root:wheel "$stage/TVKGPU.kext"
 chmod -R go-w "$stage/TVKGPU.kext"
 codesign --verify --strict "$stage/TVKGPU.kext"
-check_version "$stage/TVKGPU.kext" 1.3.27
+check_version "$stage/TVKGPU.kext" 1.3.28
 if [[ $1 == upgrade ]]; then
     archive=$(mktemp -d "/Library/TVKGPU-backup-1.3.21.XXXXXXXX")
     echo "Backup destination $archive/TVKGPU.kext"
@@ -87,7 +87,7 @@ mv "$stage/TVKGPU.kext" "$dst"
 trap - EXIT HUP INT TERM
 rmdir "$stage"
 if [[ -n $running ]]; then
-    echo '1.3.27 staged on disk. 1.3.21 remains active. No load or unload requested.'
+    echo '1.3.28 staged on disk. 1.3.21 remains active. No load or unload requested.'
     echo 'Check Security & Privacy for approval. Verify the loaded version after restart.'
     exit 0
 fi

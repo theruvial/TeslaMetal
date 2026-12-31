@@ -9,6 +9,10 @@ import _ctypes
 root = Path(__file__).resolve().parent
 tools = Path(__import__("os").environ.get("CLANG_BIN", "C:/Program Files/LLVM/bin"))
 assert b"\r" not in (root / "build.sh").read_bytes()
+# This kext is MIT. The start-up guard follows a GPL project and stays in the accelerator (2026-12-30).
+for source in root.iterdir():
+    if source.suffix in (".cpp", ".h", ".inc", ".plist", ".sh"):
+        assert b"GPL" not in source.read_bytes(), source.name
 with tempfile.TemporaryDirectory(dir=root) as tmp:
     def run(tool, *args):
         subprocess.run([tools / (tool + ".exe"), *args], cwd=tmp, check=True,

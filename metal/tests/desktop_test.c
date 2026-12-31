@@ -68,6 +68,17 @@ static void test_import_requires_whole_aligned_pages_and_valid_pitch(void){
     assert(!tvImportSize(4096,65536,1,4,65536));
     assert(tvImportSize(4096,4096,2048,4,9u<<20)==8u<<20);
     assert(!tvImportSize(4096,4096,2049,4,9u<<20));
+    size_t lead=9;
+    assert(tvReadSpan(0,5120,1280,800,4,4096000,&lead)==4096000&&!lead);
+    assert(tvReadSpan(4160,2048,2048,540,1,2<<20,&lead)==1110016&&lead==64); // a second plane inside a page
+    assert(!tvReadSpan(4160,2048,2048,540,1,4160+2048*540-1,&lead));        // past the end
+    assert(!tvReadSpan(0,5120,1280,800,4,4095999,&lead));
+    assert(!tvReadSpan(64,4096,1024,64,4,64+4096*64,&lead));                // its last page is not all ours
+    assert(!tvReadSpan(2,5120,1280,800,4,8<<20,&lead));                     // not on a pixel
+    assert(!tvReadSpan(0,5122,1280,800,4,8<<20,&lead));
+    assert(!tvReadSpan(0,5120,1281,800,4,8<<20,&lead));
+    assert(!tvReadSpan(0,1024,256,255,4,1<<20,&lead)&&tvReadSpan(0,1024,256,256,4,1<<20,&lead)); // small ones stay
+    assert(tvReadSpan(0,7680,1920,1080,4,9<<20,&lead)&&!tvReadSpan(0,8192,1920,1080,4,9<<20,&lead));
     unsigned char a[]={1,2,3,4,5,6},b[8]={0};
     tvRows(b+1,2,a,2,2,3);
     assert(!b[0]&&!b[7]&&!memcmp(a,b+1,6));

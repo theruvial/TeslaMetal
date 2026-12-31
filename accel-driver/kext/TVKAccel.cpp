@@ -6,8 +6,14 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IORangeAllocator.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSString.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSNumber.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <libkern/version.h>
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
@@ -17,6 +23,7 @@
 #include "Objects.h"
 #include "Parents.h"
 #include "Flip.h"
+#include "TVKBootWay.h"
 
 #if NM_ERA != 1200 || !defined(__x86_64__)
 #error Only the Monterey x86_64 tables were checked
@@ -27,6 +34,7 @@ static int argument(const char *name) {
     return PE_parse_boot_argn(name, &value, sizeof value) ? value : 0;
 }
 
+int tvkDirect;
 static bool parentsVerified;
 static TVKMode mode() {
     if (!__atomic_load_n(&parentsVerified, __ATOMIC_ACQUIRE)) return TVKOff;
@@ -90,6 +98,7 @@ class TVKAccel : public IOGraphicsAccelerator2 {
         }
         return t;
     }
+#include "Direct.inc"
 public:
     IOService *probe(IOService *provider, SInt32 *score) override {
         TRACE();
@@ -143,7 +152,9 @@ public:
         __atomic_store_n(&published, stage == TVKMetal, __ATOMIC_RELEASE);
         if (stage == TVKMetal) { ONCE("register metal=1\n"); }
         else { ONCE("register metal=0\n"); }
+        bootPrepare(stage == TVKMetal);
         registerService();
+        bootBegin();
         return true;
     }
 
@@ -184,8 +195,8 @@ public:
         return kIOReturnSuccess;
     }
 
-    // The only way the screen gets connected: root asks for it on a running
-    // system. NullMoth re-runs the family's sweep the same way (nvrm-accel.cpp:712).
+    // The only ways the screen gets connected: root asks for it on a running
+    // system, or tvkboot=1 (Direct.inc). NullMoth re-runs the family's sweep the same way (nvrm-accel.cpp:712).
     IOReturn connectScreen() {
         auto pci = OSDynamicCast(IOPCIDevice, card);
         if (!tvkPipeLevel || !machine || !pci) return kIOReturnUnsupported;
@@ -195,6 +206,8 @@ public:
             __atomic_store_n(&tvkConnected, 0, __ATOMIC_RELEASE);
             return kIOReturnError;
         }
+        // IOGraphics may be in the middle of the same sweep.
+        for (unsigned n = 0; tvkDirect && n < 100 && static_cast<TVKDisplay *>(machine)->sweeping(); ++n) IOSleep(20);
         if (!machine->getFramebufferCount()) tvkOfferFramebuffers(card, machine);
         if (machine->getFramebufferCount() == 1) tvkPresentConnect(card);
         else tvkPresentOff();
@@ -222,8 +235,19 @@ public:
         return kIOReturnSuccess;
     }
 
+    IOReturn switchBeam(bool on) {
+        auto pci = OSDynamicCast(IOPCIDevice, card);
+        if (!registers && pci) registers = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache | kIOMapReadOnly);
+        if (!registers || registers->getLength() < 0x617000) return kIOReturnNoMemory;
+        tvkBeamStart(reinterpret_cast<const volatile uint8_t *>(registers->getVirtualAddress()));
+        __atomic_store_n(&tvkBeam, on ? 1 : 0, __ATOMIC_RELEASE);
+        IOLog("TVKAccel beam=%d\n", on);
+        return kIOReturnSuccess;
+    }
+
     void stop(IOService *provider) override {
         TRACE();
+        bootStop();
         tvkPresentOff();
         __atomic_store_n(&published, false, __ATOMIC_RELEASE);
         IOGraphicsAccelerator2::stop(provider);
@@ -248,10 +272,13 @@ public:
         char name[33] = {};
         proc_selfname(name, sizeof name);
         tvkStartSee();
+        const bool server = tvkEqual(name, "WindowServer");
+        if (server) { bootWait(); bootServer(proc_selfpid()); }
         if (!__atomic_load_n(&published, __ATOMIC_ACQUIRE) || !tvkProbe(name, __atomic_load_n(&desktop, __ATOMIC_ACQUIRE)))
             return kIOReturnUnsupported;
-        if (tvkEqual(name, "WindowServer")) tvkScanServer(proc_selfpid());
+        if (server) tvkScanServer(proc_selfpid());
         const IOReturn r = IOGraphicsAccelerator2::newUserClient(task, security, type, out);
+        if (server && r == kIOReturnSuccess) bootServed(proc_selfpid());
         STARTLOG(16, "user client type %u for %s -> 0x%x, given %d", unsigned(type), name, r, *out != nullptr);
         return r;
     }
@@ -269,20 +296,14 @@ public:
         auto photo = wanted ? OSDynamicCast(OSNumber, wanted->getObject("TVKPhoto")) : nullptr;
         auto poke = wanted ? OSDynamicCast(OSNumber, wanted->getObject("TVKPoke")) : nullptr;
         auto show = wanted ? OSDynamicCast(OSBoolean, wanted->getObject("TVKShow")) : nullptr;
-        if (!show && !value && !pipe && !forward && !trace && !photo && !beam && !trial && !poke) return kIOReturnUnsupported;
+        auto rules = wanted ? OSDynamicCast(OSBoolean, wanted->getObject("TVKRules")) : nullptr;
+        if (!rules && !show && !value && !pipe && !forward && !trace && !photo && !beam && !trial && !poke) return kIOReturnUnsupported;
         if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
             return kIOReturnNotPrivileged;
+        if (rules) return rules->isTrue() ? bootRules() : kIOReturnUnsupported;
         if (show) return show->isTrue() ? kIOReturnUnsupported : tvkPresentStop();
         if (value && !value->isTrue() && tvkPresentOff() != kIOReturnSuccess) return kIOReturnIOError;
-        if (beam) {
-            auto pci = OSDynamicCast(IOPCIDevice, card);
-            if (!registers && pci) registers = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache | kIOMapReadOnly);
-            if (!registers || registers->getLength() < 0x617000) return kIOReturnNoMemory;
-            tvkBeamStart(reinterpret_cast<const volatile uint8_t *>(registers->getVirtualAddress()));
-            __atomic_store_n(&tvkBeam, beam->isTrue() ? 1 : 0, __ATOMIC_RELEASE);
-            IOLog("TVKAccel beam=%d\n", beam->isTrue());
-            return kIOReturnSuccess;
-        }
+        if (beam) return switchBeam(beam->isTrue());
         if (poke) return pokeMachine(poke->unsigned32BitValue());
         if (trial) return tvkPanelTrial(trial->unsigned64BitValue());
         if (photo) return tvkPhoto(photo->unsigned64BitValue());

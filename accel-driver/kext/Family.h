@@ -45,25 +45,34 @@ OSDefineMetaClassAndStructors(TVKEvents, IOAccelEventMachineFast2)
 
 class TVKDisplay : public IOAccelLegacyDisplayMachine {
     OSDeclareDefaultStructors(TVKDisplay)
-    bool swept = false; // the family's start ran, so its stop must too
+    enum { None, Sweeping, Swept };
+    int swept = None; // the family's start ran, so its stop must too
+    bool asked = false;
 public:
+    // With tvkboot=1 IOGraphics and our own thread may both come (Direct.inc). One of them sweeps.
+    bool sweeping() const { return __atomic_load_n(&swept, __ATOMIC_ACQUIRE) == Sweeping; }
+    bool wasAsked() const { return __atomic_load_n(&asked, __ATOMIC_ACQUIRE); }
     // Never sweep while booting: the family calls this from a framebuffer's
     // probe (the 2026-12-28 panic came that way). The sweep and its teardown run
-    // only after root has connected the screen.
+    // only after the screen has been connected, by root or by tvkboot=1.
     bool start(IOPCIDevice *pci) override {
         TRACE();
-        if (!tvkLive() || swept) return pci != nullptr;
+        __atomic_store_n(&asked, true, __ATOMIC_RELEASE);
+        int none = None;
+        if (!tvkLive() || !__atomic_compare_exchange_n(&swept, &none, Sweeping, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return pci != nullptr;
         TVKSTEP("display machine: calling the family's start (framebuffer sweep)");
-        swept = IOAccelLegacyDisplayMachine::start(pci);
-        STARTLOG(4, "machine start -> %d", swept);
-        IOLog("TVKAccel display machine: sweep -> %d, framebuffers %u\n", swept, getFramebufferCount());
-        return swept;
+        const bool ok = IOAccelLegacyDisplayMachine::start(pci);
+        __atomic_store_n(&swept, ok ? Swept : None, __ATOMIC_RELEASE);
+        STARTLOG(4, "machine start -> %d", ok);
+        IOLog("TVKAccel display machine: sweep -> %d, framebuffers %u\n", ok, getFramebufferCount());
+        return ok;
     }
     void stop() override {
         TRACE();
         STARTLOG(4, "machine stop");
-        if (swept) IOAccelLegacyDisplayMachine::stop();
-        swept = false;
+        if (__atomic_load_n(&swept, __ATOMIC_ACQUIRE)) IOAccelLegacyDisplayMachine::stop();
+        __atomic_store_n(&swept, int(None), __ATOMIC_RELEASE);
     }
     void found_framebuffer(IOFramebuffer *fb) override {
         TRACE();

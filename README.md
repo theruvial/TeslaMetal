@@ -19,7 +19,7 @@ The kernel extension checks requests and memory pages. It does **not** check the
 
 ## Which version this is
 
-This is kext **1.3.27** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2026-12-30).
+This is kext **1.3.28** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2026-12-30).
 
 What the private build of this code did on the test Mac:
 
@@ -29,17 +29,18 @@ What the private build of this code did on the test Mac:
 - If the chip can't have all the system memory you asked for with `tvksys`, the driver logs an error and doesn't start. It used to go on with less, and WindowServer crashed.
 - No tearing was seen by eye with four pictures. With three it tore.
 - 60 windows of 1000x700 stayed open with `tvkmove=1`. Without it WindowServer crashed at about 43.
+- **It can start straight into the driver's desktop** with `tvkboot=1`, without a second login. After two bad starts in a row it leaves the chip alone and shows macOS's plain desktop. That way back was tried by setting the counter by hand, not with a real failure. See [accel-driver/README.md](accel-driver/README.md#starting-directly).
+- Video now plays. Our own test program showed H.264 at 720p60 at 56 to 58 pictures a second, and 1080p60 at 57 in a window and 33 full screen. The processor decodes it. In Firefox 162, 720p60 on a bare page ran at about 55, but 1080p60 in a window only at about 5. On YouTube, switch off Ambient mode: it makes Firefox redraw much of the page for every picture. Without it, 720p60 ran at about 48 in a window and 29 full screen.
 - Our own small screen driver, TVKScreen, stands in for macOS's boot framebuffer.
 
 Not proven on the chip:
 
-- Hours of load, or a hot room, with the divider out. The driver puts it back at 85 °C, but the chip has never got that warm in a test.
+- Hours of load, or a hot room, with the divider out. The driver puts it back at 85 °C and takes it out again once the chip has cooled down. Both happened for real during video tests with the fan at its slowest setting.
 - Going back to the processor's path after a fault, and recovery from a stalled shader (`tvkrecover=1`). The chip was not made to fail. `tvkrecover` also doesn't save the page table of the `tvkmove` range.
-- Video. In an earlier version a YouTube video froze to one picture every 12 to 26 seconds. It hasn't been tried again with this version.
 - Several programs using the driver at once, a second screen, mode changes and system sleep.
 - Compute. Its tests passed on the test Mac at earlier private builds, not at this one.
 
-**This published copy itself hasn't been run on the Mac.** Its kernel extension, test tool and accelerator add-on were built there, but not its Vulkan driver, Metal layer or screen driver. All of it passed the checks that run on a PC. The private build also starts straight into the driver's desktop. That part isn't here.
+**This published copy itself hasn't been run on the Mac.** Its kernel extension, test tool and accelerator add-on were built there, but not its Vulkan driver, Metal layer or screen driver. All of it passed the checks that run on a PC.
 
 We measured the spinning cube on the same MacBook7,1 with the older 1.3.3 on 2026-12-28, without a frame limit.
 
@@ -96,7 +97,7 @@ bash build-on-mac.sh live
 
 The kernel extension has no Apple developer signature. Loading it requires weaker System Integrity Protection settings. macOS may also ask for approval in Security & Privacy. **Keep a recovery boot entry with `tvkoff=1`.**
 
-Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.27 for a first install or upgrade 1.3.21. Check the loaded version after a restart.
+Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.28 for a first install or upgrade 1.3.21. Check the loaded version after a restart.
 
 The driver leaves the chip alone unless you set a level. By default only root can open it. The demos check for root too.
 
@@ -122,6 +123,7 @@ The driver leaves the chip alone unless you set a level. By default only root ca
 | `tvklater=1` | With `tvkflip=1`: tell macOS a picture is done before the chip copies it for the screen. macOS can then start the next one about 1.8 ms sooner |
 | `tvkfull=3` | Take out the thermal clock divider once the chip has been below 80 °C for three seconds. It goes back at 85 °C until the chip has cooled down, before sleep, and until the next start if a reading makes no sense. Needs level 3 |
 | `tvkfull=1` | Only let root take the divider out by hand with `tvk-raw --full 1`, then `--full 0`. It goes back after 120 seconds, and `--full 2` puts it back at once |
+| `tvkboot=1` | Take the picture macOS's firmware left on the screen as proof that the display is where the driver expects it, if the accelerator add-on chose the direct start. See [accel-driver/README.md](accel-driver/README.md#starting-directly) |
 | `tvkoff=1` | Keep the driver off, whatever else is set |
 
 For the full tests use `tvkgpu=3 tvkmb=32 tvksys=64 tvkimport=1`. Leave the other switches off. Run these checks from the repo root. Stop at the first failure. Use a new output directory each time.
@@ -162,6 +164,7 @@ These are environment variables for programs that use the libraries. All are off
 | `TVK_LIGHT_SUBMIT` | `light-submit` | Do less work around each submit |
 | `TVK_GROUP_TEX=N` | `group-tex-N` | Start up to N (2 to 15) texture reads before using the first. 4 was best |
 | `TVK_LAZY_FLUSH` | `lazy-flush` | Flush the chip's caches only when something changed |
+| `TVK_CHIP_READS` | `chip-reads` | Let the chip fetch large changed window and video pictures itself, without the processor copying them. Needs `tvkimport` |
 | `TVK_WIDE_HALF` | `wide-half` | Keep `half` numbers at 32 bits. The last bit of a color can differ |
 
 The measured desktop above ran with all of these except `TVK_WIDE_HALF`. Most of their gains weren't measured one by one.

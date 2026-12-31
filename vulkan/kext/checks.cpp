@@ -613,6 +613,110 @@ extern "C" __declspec(dllexport) int check(){
     }
     showArg=desktopArg=mbArg=sysArg=importArg=0;
     frontWords[0]=frontWords[1]=0;
+    // tvkboot=1: the firmware's console is the proof while the picture stands still.
+    stillPicture=true;
+    const PE_Video good={0xaf010000,8192,1280,800,32};
+    auto starts=[&](bool chip){
+        auto t=new TVKGPU;
+        const unsigned before=up;
+        bool ok=t->start(&pci) && !t->newUserClient(task,nullptr,0,&c);
+        a={}; a.structureInput=&create; a.structureInputSize=sizeof(create);
+        a.structureOutput=&bo; a.structureOutputSize=sizeof(bo);
+        a.scalarOutputCount=1; a.scalarOutput=out;
+        ok=ok && !call() && out[0]==(chip?0:TVK_E_DEVICE) && up==before+chip;
+        c->clientClose(); c->release();
+        t->stop(&pci); t->release();
+        return ok && !opens && !tasks && !allocated;
+    };
+    console=good;
+    bootAnswer=2;
+    CHECK(starts(false)); // without tvkboot the console proves nothing
+    tvkbootArg=1;
+    CHECK(starts(true));
+    const int others[]={-1,0,1,3};
+    for (int answer : others) { // none yet, none, the script, fallen back
+        bootAnswer=answer;
+        CHECK(starts(false) && bootAnswer==answer);
+    }
+    bootAnswer=2;
+    nvramReads=0;
+    scriptArg=1;
+    CHECK(starts(false) && !nvramReads); // tvkscript wins
+    scriptArg=0; off=1;
+    s=new TVKGPU;
+    CHECK(!s->probe(&pci,nullptr)); // tvkoff wins
+    s->release();
+    off=0;
+    badStarts=2;
+    CHECK(starts(true) && !nvramReads && bootAnswer==2); // the count is the accelerator's business, and nothing is written
+    // The answer comes after this kext's start, as when it attaches first.
+    bootAnswer=-1;
+    s=new TVKGPU;
+    CHECK(s->start(&pci));
+    bootAnswer=2;
+    CHECK(!s->newUserClient(task,nullptr,0,&c));
+    a={}; a.structureInput=&create; a.structureInputSize=sizeof(create);
+    a.structureOutput=&bo; a.structureOutputSize=sizeof(bo);
+    a.scalarOutputCount=1; a.scalarOutput=out;
+    CHECK(!call() && !out[0]);
+    c->clientClose(); c->release();
+    s->stop(&pci); s->release();
+    // Each wrong value of the console alone.
+    const PE_Video wrongs[]={PE_Video{0xaf000000,8192,1280,800,32},PE_Video{0xaf020000,8192,1280,800,32},
+                       PE_Video{0,8192,1280,800,32},PE_Video{0xaf010000,5120,1280,800,32},
+                       PE_Video{0xaf010000,8192,1024,800,32},PE_Video{0xaf010000,8192,1280,768,32},
+                       PE_Video{0xaf010000,8192,1280,800,16}};
+    for (auto &wrong : wrongs) {
+        console=wrong;
+        CHECK(starts(false));
+    }
+    // Good proof, but another refusal of safe(): a queued flip.
+    console=good;
+    regs[0x610a84/4]=1;
+    CHECK(starts(false));
+    regs[0x610a84/4]=0x100;
+    // Only the measured console at a known place, also behind BAR3, and only where the window is long enough.
+    const char *why;
+    TVKConsole seen={0xaf010000,1280,800,8192,32,{0xd0000000,0xce000000},{0x10000000,0x2000000}};
+    CHECK(tvkConsoleAt(&seen,&why)==TVK_AT_STOLEN);
+    seen.base=0xd0010000; CHECK(tvkConsoleAt(&seen,&why)==TVK_AT_BAR1);
+    seen.base=0xce010000; CHECK(tvkConsoleAt(&seen,&why)==TVK_AT_BAR3);
+    seen.barLength[1]=0x640000; CHECK(!tvkConsoleAt(&seen,&why));
+    seen.base=0x10000; seen.bar[0]=seen.bar[1]=0; CHECK(!tvkConsoleAt(&seen,&why));
+    // The block layout measured on the test Mac, and no two pixels in one place.
+    const struct {unsigned x,y,at;} known[]={{0,0,0},{1,0,4},{0,1,8},{15,31,2044},{16,0,2048},{517,273,2163788},{1279,799,6455292}};
+    for (auto &k : known) CHECK(tvkBlockAt(k.x,k.y,0x8003)==k.at);
+    static bool taken[4096];
+    for (unsigned h=0;h<2;++h) {
+        for (auto &t : taken) t=false;
+        for (unsigned y=0;y<(h?4u:32u);++y) for (unsigned x=0;x<(h?1024u:128u);++x) {
+            const unsigned k=tvkBlockAt(x,y,h?0x8000:0x8003)/4;
+            CHECK(k<4096 && !taken[k]);
+            taken[k]=true;
+        }
+    }
+    // Through the card's window the pixels must be the ones in stolen memory.
+    pci.bar1.address=windowBar; pci.bar1.n=0x10000000;
+    console.v_baseAddr=windowBar+0x10000;
+    const unsigned storages[]={0x8003,0x8000};
+    for (unsigned storage : storages) {
+        regs[0x610b24/4]=regs[0x610b20/4]=storage;
+        for (unsigned y=0;y<800;++y) for (unsigned x=0;x<1280;++x) {
+            const uint32_t pixel=(x*7919+y*104729)&0xffffff;
+            windowWords[y*2048+x]=pixel;
+            frontWords[(0x10000+tvkBlockAt(x,y,storage))/4]=pixel;
+        }
+        CHECK(starts(true));
+    }
+    console.v_baseAddr|=1; // a flag, not part of the address
+    CHECK(starts(true));
+    pci.bar1.n=0x600000;
+    CHECK(starts(false)); // the window is too short
+    pci.bar1.n=0x10000000;
+    for (auto &w : windowWords) w^=0x10101;
+    CHECK(starts(false)); // the window shows other memory
+    regs[0x610b24/4]=regs[0x610b20/4]=0x8000;
+    stillPicture=false; tvkbootArg=0; badStarts=bootAnswer=-1; console={};
     // The registry changes while drivers still attach: look again, then start with all the memory (2026-12-30).
     int sysBefore=sysArg;
     auto startsWithMemory=[&](bool expected){
