@@ -2166,6 +2166,23 @@ Converter::visit(nir_intrinsic_instr *insn)
       Value *indirectOffset;
       uint32_t index = getIndirect(&insn->src[0], 0, indirectIndex);
       uint32_t offset = getIndirect(&insn->src[1], 0, indirectOffset);
+      /* TVK (2026-12-30): a direct constant read is "low address byte + a fixed offset", the byte kept by the
+       * driver in c0 past the 128 push bytes. Put the offset in the instruction, so every read shares one address
+       * register instead of an add and a shift each. Only that exact shape: the sum stays below 512. */
+      if (indirectOffset && nir_def_instr(insn->src[1].ssa)->type == nir_instr_type_alu) {
+         nir_alu_instr *sum = nir_instr_as_alu(nir_def_instr(insn->src[1].ssa));
+         if (sum->op == nir_op_iadd && nir_src_is_const(sum->src[1].src) &&
+             nir_def_instr(sum->src[0].src.ssa)->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *low = nir_instr_as_intrinsic(nir_def_instr(sum->src[0].src.ssa));
+            const uint32_t add = nir_src_comp_as_uint(sum->src[1].src, sum->src[1].swizzle[0]);
+            if (low->intrinsic == nir_intrinsic_load_ubo && low->def.num_components == 1 &&
+                nir_src_is_const(low->src[0]) && nir_src_as_uint(low->src[0]) == 0 &&
+                nir_src_is_const(low->src[1]) && nir_src_as_uint(low->src[1]) >= 128 && add < 256) {
+               indirectOffset = getSrc(&sum->src[0].src, 0, true);
+               offset = add;
+            }
+         }
+      }
       if (indirectOffset)
          indirectOffset = mkOp1v(OP_MOV, TYPE_U32, getSSA(4, FILE_ADDRESS), indirectOffset);
 
