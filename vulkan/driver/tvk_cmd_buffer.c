@@ -111,6 +111,7 @@ tvk_cmd_free_owned(struct tvk_cmd_buffer *cmd)
    memset(&cmd->cond, 0, sizeof(cmd->cond));
    memset(&cmd->gen, 0, sizeof(cmd->gen));
    cmd->usa_global = cmd->names = cmd->nameless = false;
+   cmd->cs_names = false;
    cmd->serialized_end = 0;
    cmd->global_write = false;
    cmd->upload = NULL;
@@ -230,11 +231,10 @@ tvk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer, const VkDependencyInfo *p
 /* Metal calls this for each buffer address a graphics draw gets, before the draw (2026-12-30). A batch that uses
  * addresses otherwise names every addressable memory alive, and the kernel compares each of those, whole, with its
  * last copy: about 2 MB for the desktop, though a draw reads a few KB. The caller keeps the memory until the batch
- * is done. Compute can store through any address, so its batches still name everything (tvk_run_cmd). */
-PUBLIC void
-tvk_MetalNames1(VkCommandBuffer commandBuffer, uint64_t address)
+ * is done. */
+static void
+tvk_name_address(struct tvk_cmd_buffer *cmd, uint64_t address, bool write)
 {
-   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
    struct tvk_device *dev = tvk_cmd_device(cmd);
    struct tvk_bo *bo = NULL;
    simple_mtx_lock(&dev->bda_lock);
@@ -251,10 +251,34 @@ tvk_MetalNames1(VkCommandBuffer commandBuffer, uint64_t address)
    }
    cmd->names = true;
    /* (two memories can share a handle, which the kernel takes only once) */
-   util_dynarray_foreach(&cmd->refs, struct tvk_submit_bo, r)
-      if (r->bo->handle == bo->handle)
+   util_dynarray_foreach(&cmd->refs, struct tvk_submit_bo, r) {
+      if (r->bo->handle == bo->handle) {
+         if (write)
+            tvk_const_index_note_write(bo);
+         r->write |= write;
          return;
-   tvk_cmd_ref_bo(cmd, bo, false);
+      }
+   }
+   tvk_cmd_ref_bo(cmd, bo, write);
+}
+
+PUBLIC void
+tvk_MetalNames1(VkCommandBuffer commandBuffer, uint64_t address)
+{
+   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   tvk_name_address(cmd, address, false);
+}
+
+/* The same for the next dispatch. A kernel can store through its addresses, so without names its batch lists all
+ * memory as written, and the kernel extension reads every mapped buffer back from the chip: 57 ms for the one small
+ * job before each WebGL draw (2026-12-31). A Metal kernel only gets addresses from its bindings, as our layer has no
+ * argument buffers and gives out no addresses. Were that to change, those memories must be named here too. */
+PUBLIC void
+tvk_MetalNames2(VkCommandBuffer commandBuffer, uint64_t address, uint32_t write)
+{
+   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   tvk_name_address(cmd, address, write);
+   cmd->cs_names = true;
 }
 
 /* Only for the synthetic Metal host-read barrier. A write may become
@@ -580,6 +604,8 @@ tvk_flush_compute(struct tvk_cmd_buffer *cmd)
          /* memoria global: los 4 GiB bajos del espacio virtual (las direcciones de buffer quedan por debajo) */
          cmd->usa_global = true;
          cmd->global_write = true;
+         cmd->nameless |= !cmd->cs_names;
+         cmd->cs_names = false; /* for this dispatch only */
          p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_GLOBAL(i), 5);
          p[0] = 0;
          p[1] = 0;

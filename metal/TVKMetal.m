@@ -28,6 +28,8 @@ static void (*directBindings)(VkCommandBuffer,const struct tvk_direct_list *);
 // Tells the chip driver which memory a draw's buffer addresses lie in, or NULL with an older driver. Without it every
 // batch makes the kernel compare all buffers alive (2026-12-30). TVK_NAME_ALL, or the file name-all, keeps it that way.
 static void (*nameAddress)(VkCommandBuffer,uint64_t);
+// The same for a kernel, which may also write there. One small kernel per WebGL draw took 57 ms without (2026-12-31).
+static void (*nameKernel)(VkCommandBuffer,uint64_t,uint32_t);
 #include "probe_check.h"
 #pragma clang diagnostic ignored "-Wprotocol"
 #pragma clang diagnostic ignored "-Wobjc-protocol-property-synthesis"
@@ -150,8 +152,10 @@ static BOOL start(void) {
     // The same for shaders without the per-fetch sampler checks (drawn with only when every bound sampler allows it).
     if(switchedOn(dir,"TVK_NORMALIZED_FS",@"normalized-fs"))setenv("TVK_NORMALIZED_FS","1",0);
     if(switchedOn(dir,"TVK_STATE_REUSE",@"state-reuse"))setenv("TVK_STATE_REUSE","1",0);
-    if(!switchedOn(dir,"TVK_NAME_ALL",@"name-all"))
+    if(!switchedOn(dir,"TVK_NAME_ALL",@"name-all")){
         nameAddress=(__typeof__(nameAddress))dlsym(lib,"tvk_MetalNames1");
+        nameKernel=(__typeof__(nameKernel))dlsym(lib,"tvk_MetalNames2");
+    }
     if(switchedOn(dir,"TVK_LIGHT_SUBMIT",@"light-submit"))
         lightClose=(__typeof__(lightClose))dlsym(lib,"tvk_MetalClose1");
     showImage=(__typeof__(showImage))dlsym(lib,"tvk_MetalShow1");
@@ -425,6 +429,7 @@ static TVBuffer *buffer(NSUInteger n,const void *data){
     BOOL delayedSchedule;
     BOOL finished,scheduledDone,stored; NSMutableArray *parts;
     double at[6]; // TVK_TIMELINE
+    char *notes; // TVK_TIMELINE: what is in it, printed when the chip needs over 20 ms
     double ours[3]; // TVK_TIMELINE: seconds inside this layer making the command, its passes and its draws
 }
 - (instancetype)initWithUsage:(VkCommandBufferUsageFlags)usage;
@@ -436,6 +441,15 @@ static TVBuffer *buffer(NSUInteger n,const void *data){
 - (void)fail:(NSString *)why;
 @end
 #ifdef TVK_TIMELINE
+// A 100x60 WebGL picture kept the chip busy for 57 ms and nothing said with what (2026-12-31).
+enum { NoteRoom=900 };
+static void tvNote(TVCommand *c,const char *f,...) __attribute__((format(printf,2,3)));
+static void tvNote(TVCommand *c,const char *f,...){
+    if(!c->notes&&!(c->notes=calloc(1,NoteRoom)))return;
+    size_t n=strlen(c->notes);
+    va_list v;va_start(v,f);vsnprintf(c->notes+n,NoteRoom-n,f,v);va_end(v);
+}
+#define NOTE(...) tvNote(__VA_ARGS__)
 // Begin to commit is mostly WindowServer's own code; these spans say how much of it is ours (2026-12-30).
 typedef struct { double *sum,start; } TVSpan;
 static void spanEnd(TVSpan *s){*s->sum+=CACurrentMediaTime()-s->start;}
@@ -481,6 +495,7 @@ static void timeKeep(const TVTimeLine *l){
 }
 #define SPAN(command,part) __attribute__((cleanup(spanEnd),unused)) TVSpan span={&(command)->ours[part],CACurrentMediaTime()}
 #else
+#define NOTE(...) ((void)0)
 #define SPAN(command,part) ((void)0)
 #endif
 // Where a frame's time goes outside the draw itself (2026-12-27), printed with TVK_METAL_TIMING.
@@ -655,6 +670,7 @@ static BOOL transferAt(TVCommand *c,TVTexture *t,MTLOrigin o,MTLSize s,TVBuffer 
         .imageOffset={o.x,o.y,0},.imageExtent={s.width,s.height,1}};
     [c->keep addObject:t];[c->keep addObject:b];name(c,t);name(c,b);
     barrier(c->cb);
+    NOTE(c," %s %lux%lu",upload?"up":"down",(unsigned long)s.width,(unsigned long)s.height);
     if(upload)vkCmdCopyBufferToImage(c->cb,b->buf,t->image,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
     else vkCmdCopyImageToBuffer(c->cb,t->image,VK_IMAGE_LAYOUT_GENERAL,b->buf,1,&copy);
     return YES;
@@ -1953,8 +1969,17 @@ static BOOL bindResources(TVEncoder *e,VkImage *targets,TVTexture *depthTarget){
         default:return NO;
         }
         if(a.size>8)return NO;
-        // Not for a command with unretained references: nothing keeps its buffers until the driver submits.
-        if(nameAddress&&!compute&&!c->borrowed){
+        // The driver looks at named memory again when it submits. A command with unretained references keeps nothing by
+        // itself, so hold those buffers here. All of Apple's OpenGL comes that way (2026-12-31).
+        if(c->borrowed&&(nameKernel||nameAddress)){
+            if(a.kind==TVK_ADDRESS&&b)[c->inlineData addObject:b];
+            else if(a.kind==TVK_CONSTANTS)[c->inlineData addObject:p];
+        }
+        if(nameKernel&&compute){
+            if(a.kind==TVK_ADDRESS)nameKernel(c->cb,b->addr+s->offset[i],1);
+            else if(a.kind==TVK_CONSTANTS||a.kind==TVK_ZEROS||a.kind==TVK_TABLE)nameKernel(c->cb,value,0);
+        }
+        if(nameAddress&&!compute){
             if(a.kind==TVK_ADDRESS)nameAddress(c->cb,b?b->addr+s->offset[i]:none->addr);
             else if(a.kind==TVK_CONSTANTS||a.kind==TVK_ZEROS||a.kind==TVK_TABLE)nameAddress(c->cb,value);
         }
@@ -2227,10 +2252,11 @@ SLOTS(Fragment,fragment)
         VALIDATE([ib isKindOfClass:[TVBuffer class]]&&it<=MTLIndexTypeUInt32&&off%stride==0&&off<ib->size&&n<=(ib->size-off)/stride);
         [cmd->keep addObject:ib];name(cmd,(TVResource *)ib);
         vkCmdBindIndexBuffer(cmd->cb,ib->buf,ib->shift+off,stride==2?VK_INDEX_TYPE_UINT16:VK_INDEX_TYPE_UINT32);
+        NOTE(cmd," draw i%lu x%lu",(unsigned long)n,(unsigned long)instances);
         if(args)vkCmdDrawIndexedIndirect(cmd->cb,args->buf,args->shift+atArgs,1,sizeof(VkDrawIndexedIndirectCommand));
         else vkCmdDrawIndexed(cmd->cb,n,instances,0,base,initial);
     }else if(args)vkCmdDrawIndirect(cmd->cb,args->buf,args->shift+atArgs,1,sizeof(VkDrawIndirectCommand));
-    else vkCmdDraw(cmd->cb,n,instances,first,initial);
+    else{NOTE(cmd," draw %lu x%lu",(unsigned long)n,(unsigned long)instances);vkCmdDraw(cmd->cb,n,instances,first,initial);}
     watchMark(cmd);
 }
 - (void)drawPrimitives:(MTLPrimitiveType)t indirectBuffer:(id<MTLBuffer>)a indirectBufferOffset:(NSUInteger)o{
@@ -2284,6 +2310,7 @@ SLOTS(Fragment,fragment)
             .srcOffsets={{0,0,0},{mipExtent(a->w,l-1),mipExtent(a->h,l-1),1}},
             .dstOffsets={{0,0,0},{mipExtent(a->w,l),mipExtent(a->h,l),1}}};
         b.srcSubresource.layerCount=b.dstSubresource.layerCount=a->slices;
+        NOTE(cmd," mip %u",l);
         vkCmdBlitImage(cmd->cb,a->image,VK_IMAGE_LAYOUT_GENERAL,a->image,VK_IMAGE_LAYOUT_GENERAL,1,&b,VK_FILTER_LINEAR);
     }
 }
@@ -2292,6 +2319,7 @@ SLOTS(Fragment,fragment)
     VALIDATE([a isKindOfClass:[TVBuffer class]]&&[b isKindOfClass:[TVBuffer class]]&&n&&o<a->size&&d<b->size&&
              n<=a->size-o&&n<=b->size-d&&(a!=b||o+n<=d||d+n<=o));
     [cmd->keep addObject:a];[cmd->keep addObject:b];name(cmd,(TVResource *)a);name(cmd,(TVResource *)b);barrier(cmd->cb);
+    NOTE(cmd," copy %lu",(unsigned long)n);
     vkCmdCopyBuffer(cmd->cb,a->buf,b->buf,1,&(VkBufferCopy){a->shift+o,b->shift+d,n});
 }
 // macOS Metal wants a multiple of four for both, as the chip's fill does.
@@ -2300,6 +2328,7 @@ SLOTS(Fragment,fragment)
     VALIDATE([b isKindOfClass:[TVBuffer class]]&&range.length&&range.location<b->size&&
              range.length<=b->size-range.location&&!(range.location&3)&&!(range.length&3));
     [cmd->keep addObject:b];name(cmd,(TVResource *)b);barrier(cmd->cb);
+    NOTE(cmd," fill %lu",(unsigned long)range.length);
     vkCmdFillBuffer(cmd->cb,b->buf,b->shift+range.location,range.length,value*0x01010101u);
 }
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)o
@@ -2311,6 +2340,7 @@ SLOTS(Fragment,fragment)
     VALIDATE(region(a,o,n,sl,ss)&&region(b,d,n,dl,ds)&&a->pixel==b->pixel&&
              a->image!=b->image&&trackSurface(cmd,a,NO)&&trackSurface(cmd,b,YES));
     [cmd->keep addObject:a];[cmd->keep addObject:b];name(cmd,(TVResource *)a);name(cmd,(TVResource *)b);barrier(cmd->cb);
+    NOTE(cmd," image %lux%lu",(unsigned long)n.width,(unsigned long)n.height);
     vkCmdCopyImage(cmd->cb,a->image,VK_IMAGE_LAYOUT_GENERAL,b->image,VK_IMAGE_LAYOUT_GENERAL,1,&(VkImageCopy){
         .srcSubresource=plane(a,sl,ss),.dstSubresource=plane(b,dl,ds),
         .srcOffset={o.x,o.y,0},.dstOffset={d.x,d.y,0},.extent={n.width,n.height,1}});
@@ -2824,6 +2854,10 @@ static TVTexture *attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAtt
         TVTimeLine line={(unsigned)((uintptr_t)(__bridge void *)self>>4)&0xffff,{at[0],at[1],at[2],at[3],at[4],at[5],CACurrentMediaTime()},
             {ours[0],ours[1],ours[2]},(unsigned long)given,t?IOSurfaceGetID((__bridge IOSurfaceRef)t->backing):0,t?t->w:0,t?t->h:0,storing.count!=0};
         timeKeep(&line);
+        if(notes){
+            if(at[4]-at[3]>.02)NSLog(@"TVKslow %04x chip %.1f ms:%s",line.name,1e3*(at[4]-at[3]),notes);
+            free(notes);notes=NULL;
+        }
     }
 #else
     (void)given;

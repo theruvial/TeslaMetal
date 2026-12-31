@@ -14,7 +14,7 @@ int gpu_share_enable(struct gpu *g,unsigned mode) {
 }
 /* Reserve two thirds for desktop allocations and half the wired window.
  * Count whole chunks for tiled fallback even before scatter is needed. */
-static uint64_t app_arena(struct gpu *g) { return (g->core.config.vram_size/3)&~65535ull; }
+static uint64_t app_third(struct gpu *g) { return (g->core.config.vram_size/3)&~65535ull; }
 static uint64_t app_system(struct gpu *g) { return g->core.system_limit/2; }
 static uint64_t app_bytes(struct gpu *g,unsigned index) {
     uint64_t arena=0;
@@ -24,6 +24,17 @@ static uint64_t app_bytes(struct gpu *g,unsigned index) {
             arena += o->kind ? (o->size+GPU_CHUNK-1) & ~(uint64_t)(GPU_CHUNK-1) : o->size;
     }
     return arena;
+}
+/* A third is always the app's. Beyond that it may borrow what nobody uses, up
+ * to two thirds, while a fifth of the arena stays free for the desktop, which
+ * can also move its own pictures out. Firefox died in full screen video at
+ * its third with 66 MiB unused (2026-12-31). A small arena is not lent. */
+static uint64_t app_arena(struct gpu *g) {
+    uint64_t third=app_third(g), all=g->core.config.vram_size;
+    if (all < 128ull<<20) return third;
+    uint64_t left=gpu_arena_free(g), keep=all/5;
+    uint64_t most=app_bytes(g,(g->share.owner[APP].id&0xffffu)-1) + (left>keep ? left-keep : 0);
+    return most<third ? third : most>2*third ? 2*third : most&~65535ull;
 }
 int gpu_enroll(struct gpu *g, unsigned role) {
     struct gpu_dispatch *d=&g->share;
@@ -159,7 +170,12 @@ int gpu_shared_request(struct gpu *g, uint32_t id,
             uint64_t left = q->flags & TVK_BUF_SYSTEM ? app_system(g)-c->system_used :
                             app_arena(g)-arena;
             if (q->kind) left &= ~(uint64_t)(GPU_CHUNK-1);
-            if (q->size > left) return TVK_E_QUOTA;
+            /* The core can move this app's old pictures out, or put a new one
+             * in system memory. alloc_cb and relocate_cb hold the same limits,
+             * so let it try (2026-12-31: an app got 59 MiB and no more). */
+            int movable = q->domain==TVK_DOMAIN_VRAM && !(q->flags & TVK_BUF_SYSTEM) && q->size<=app_arena(g) &&
+                          (g->core.move_images || (g->core.spill_images && q->kind));
+            if (q->size > left && !movable) return TVK_E_QUOTA;
         }
     }
     return gpu_request(g,id,in,n,out,m);

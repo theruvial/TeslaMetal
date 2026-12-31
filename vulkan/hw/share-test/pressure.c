@@ -115,13 +115,13 @@ static void destroy(unsigned role,unsigned n) {
     CHECK(!see(role,va));
     *i=live[role][--count[role]];
 }
-static void submit(unsigned role) {
+static void submit_at(unsigned role,unsigned start) {
     memset(&batch,0,sizeof batch);
     batch.hdr=(struct tvk_hdr)HEADER(batch,SUBMIT);
     batch.channel=line[role]; batch.push_count=1;
     batch.buffers[0]=(struct tvk_submit_buffer){ring[role].r.handle,1};
     batch.pushes[0].length=64;
-    unsigned n=1,start=pick(count[role]+1);
+    unsigned n=1;
     for (unsigned i=start;i<count[role] && n<9;i++,n++)
         batch.buffers[n]=(struct tvk_submit_buffer){live[role][i].r.handle,3};
     batch.buffer_count=n;
@@ -130,6 +130,7 @@ static void submit(unsigned role) {
     CHECK(!rc && dev.pending);
     for (unsigned i=0;i+1<n;i++) verify(role,&live[role][start+i]);
 }
+static void submit(unsigned role) { submit_at(role,pick(count[role]+1)); }
 static void join(unsigned role) {
     CHECK(!gpu_enroll(&dev,role));
     CHECK(!create(role,PAGE,0,0));
@@ -187,7 +188,16 @@ int main(int argc,char **argv) {
     uint64_t app=fill(1,0,0);
     uint64_t desk=fill(0,0,0);
     printf("linear, app first: app %llu MiB, then desktop %llu MiB\n",app/M,desk/M);
-    CHECK(app>=56*M && app<=60*M && desk>=110*M);
+    CHECK(app>=110*M && app<=119*M && desk>=58*M);
+    apart();
+    for (unsigned r=0;r<2;r++) while (count[r]) destroy(r,count[r]-1);
+    /* The app borrows what the desktop leaves, but never the last fifth. */
+    for (desk=0;desk<70*M;desk+=M) CHECK(!create(0,M,0,0));
+    app=fill(1,0,0);
+    uint64_t left=gpu_arena_free(&dev);
+    printf("desktop holds %llu MiB: app %llu MiB, %llu left\n",desk/M,app/M,left/M);
+    CHECK(app>=68*M && left>=34*M);
+    for (;desk<100*M;desk+=M) CHECK(!create(0,M,0,0));
     apart();
     for (unsigned r=0;r<2;r++) while (count[r]) destroy(r,count[r]-1);
     app=fill(1,0,TVK_BUF_SYSTEM); desk=fill(0,0,TVK_BUF_SYSTEM);
@@ -198,6 +208,22 @@ int main(int argc,char **argv) {
     app=fill(1,0x70,0); submit(1);
     desk=fill(0,0x70,0);
     printf("pictures, app first: app %llu MiB, then desktop %llu MiB\n",app/M,desk/M);
+    CHECK(desk>=110*M);
+    apart();
+    for (unsigned r=0;r<2;r++) while (count[r]) destroy(r,count[r]-1);
+    /* An app that has drawn with its pictures gets room for more: the old
+     * ones move out. The early limit refused it at 59 MiB (2026-12-31). */
+    uint64_t moved=dev.core.moves_out;
+    for (app=0;count[1]<250 && !create(1,M,0x70,0);app+=M) { submit_at(1,count[1]-1); CHECK(!gpu_sync(&dev)); }
+    uint64_t in_arena=0;
+    for (unsigned i=0;i<dev.core.object_count;i++) {
+        const struct tvk_object *o=&dev.objects[i];
+        if (o->used && !o->moved && !(o->flags&TVK_BUF_SYSTEM) && o->client+1==(dev.share.owner[GPU_APP].id&65535)) in_arena+=o->size;
+    }
+    moved=dev.core.moves_out-moved;
+    printf("drawn pictures: app %llu MiB, %llu of them in the arena, %llu moved out\n",app/M,in_arena/M,moved);
+    CHECK(app>=200*M && app<=(119+96+64)*M && in_arena<=119*M && moved);
+    desk=fill(0,0x70,0);
     CHECK(desk>=110*M);
     apart();
     unsigned refused[2]={0},batches=0,deaths=0;

@@ -52,6 +52,7 @@ void gpu_release(void *ctx,uint64_t va){
     ++releases;
 }
 int gpu_relocate(void*,uint32_t,uint64_t,int,uint64_t*,uint64_t*){return -1;}
+uint64_t gpu_arena_free(const struct gpu*){return 0;}
 int gpu_import(void *ctx,uint32_t,uint64_t a,uint64_t n,uint64_t*c,uint64_t*v){
     auto g=static_cast<gpu *>(ctx);
     if(!showArg || !g->wire_user || g->system || !(g->system=g->wire_user(g->io.ctx,a,n)))return -1;
@@ -779,6 +780,8 @@ extern "C" __declspec(dllexport) int check(){
         CHECK(!invoke(ws,&create,sizeof create) && !out[0]);
         uid=501;
         processName="plugin-container";
+        CHECK(s->newUserClient(task,nullptr,0,&other)==kIOReturnNotPrivileged);
+        processName="Firefox GPU Helper"; // not on the list in this copy
         CHECK(s->newUserClient(task,nullptr,0,&other)==kIOReturnNotPrivileged);
         processName="firefox";
         CHECK(s->newUserClient(task,nullptr,1,&other)==kIOReturnNotPrivileged);
