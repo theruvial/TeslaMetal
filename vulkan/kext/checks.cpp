@@ -843,6 +843,15 @@ extern "C" __declspec(dllexport) int check(){
         CHECK(s->newUserClient(task,nullptr,0,&other)==kIOReturnNotPrivileged);
         processName="Firefox GPU Helper"; // not on the list in this copy
         CHECK(s->newUserClient(task,nullptr,0,&other)==kIOReturnNotPrivileged);
+        const char *nearly[]={"Patina","patin","patina2","patina-helper"};
+        for (auto close : nearly) {
+            processName=close;
+            CHECK(s->newUserClient(task,nullptr,0,&other)==kIOReturnNotPrivileged);
+        }
+        processName="patina";
+        CHECK(s->newUserClient(task,nullptr,1,&other)==kIOReturnNotPrivileged); // no more than firefox gets
+        CHECK(!s->newUserClient(task,nullptr,0,&other));
+        CHECK(!other->clientClose()); other->release();
         // With sharing on, root is let in only as the video firmware loader, and only with tvkvideo=1.
         uid=0; consoleOK=0; processName="tvk-metal-video";
         CHECK(s->newUserClient(task,nullptr,0,&other)==kIOReturnNotPrivileged);
@@ -983,12 +992,68 @@ extern "C" __declspec(dllexport) int check(){
         for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
     }
     { // Nothing is written back unless it was saved going down, and only a cold chip counts as cold.
-        static struct Fake { uint32_t v=5; unsigned writes=0; uint32_t rd(uint32_t){return v;}
-            void wr(uint32_t,uint32_t){++writes;} void delay(unsigned){} } io;
+        static struct Chip { // a register file; reading `bad` raises the bus fault, as a dead address does
+            uint32_t at[1024]={}, v[1024]={}, bad=0, writes=0, faults=0; unsigned n=0;
+            uint32_t &reg(uint32_t a){ for(unsigned i=0;i<n;++i) if(at[i]==a) return v[i]; at[n]=a; v[n]=0; return v[n++]; }
+            uint32_t rd(uint32_t a){ if(a&&a==bad){reg(0x1100)|=8; reg(0x9084)=a; return 0xbad;} return reg(a); }
+            void wr(uint32_t a,uint32_t x){ if(a==0x1100) reg(a)&=~x; else { reg(a)=x; ++writes; } }
+            void delay(unsigned){}
+        } io;
+        auto say=[](const char *what,uint32_t,uint32_t,uint32_t,uint32_t){ if(what[0]=='F') ++io.faults; };
         TVKWake w;
         CHECK(!w.cold(io));
-        w.save(io); CHECK(!w.cold(io) && !io.writes);
-        io.v=0; CHECK(w.cold(io));
+        io.reg(0x100e10)=0xaf000; io.reg(0x61c080)=0xb98; io.reg(0x100c18)=0;
+        io.reg(0xe820)=0x01010015; io.reg(0xe824)=0x12345; io.reg(0x4120)=0x001c3021; io.reg(0x4160)=0x3e063121;
+        io.bad=0x004194;
+        w.save(io,say);
+        CHECK(io.faults==1 && !(io.reg(0x1100)&8) && !w.cold(io) && !io.writes); // found, named, cleared
+        io.bad=0;
+        io.reg(0x100e10)=0; io.reg(0xe820)=0x01010008; io.reg(0xe824)=0; io.reg(0x4120)=0x001c0101;
+        io.reg(0x4160)=0x00040101; io.reg(0x4194)=0x77;
+        CHECK(w.cold(io));
+        w.restore(io,say);
+        CHECK(io.reg(0x100e10)==0xaf000 && io.reg(0xe820)==0x01010015 && io.reg(0xe824)==0x12345);
+        CHECK(io.reg(0x4120)==0x001c3021 && io.reg(0x4160)==0x3e063121);
+        CHECK(io.reg(0x4194)==0x77); // could not be read going down, so never written
+        { // The picture: the saved methods are sent again, the supervisor answered, the panel script run.
+            static uint8_t rom[512];
+            static struct Engine { // Chip plus a display engine that walks the three supervisor stages
+                uint32_t at[1024]={}, v[1024]={}, sent[128]={}, words=0, stage=0, pll=0; unsigned n=0;
+                uint32_t &reg(uint32_t a){ for(unsigned i=0;i<n;++i) if(at[i]==a) return v[i]; at[n]=a; v[n]=0; return v[n++]; }
+                uint32_t rd(uint32_t a){ return reg(a); }
+                void wr(uint32_t a,uint32_t x){
+                    if(a==0x640000) { reg(a)=x; reg(0x640004)=x; if(x) { words=x/4;
+                        for(uint32_t i=0;i<words;++i) sent[i]=reg(0x700000+4*i); reg(0x610024)=0x10; reg(0x610030)=0x280; } return; }
+                    if(a==0x610024) { reg(a)&=~x; stage=x; return; }
+                    if(a==0x610030) { if(stage==0x10) reg(0x610024)=0x20; if(stage==0x20) reg(0x610024)=0x40; return; }
+                    if(a==0x614100) ++pll;
+                    reg(a)=x; }
+                void delay(unsigned){}
+            } e;
+            const auto put=[](unsigned a,uint32_t v,unsigned bytes){for(unsigned i=0;i<bytes;++i) rom[a+i]=uint8_t(v>>(8*i));};
+            put(0x10,0x4942b8ff,4); put(0x14,0x0054,2); put(0x19,6,1); put(0x1a,1,1); // BIT header at 0x10
+            put(0x1c,'U',1); put(0x1d,1,1); put(0x20,0x30,2); put(0x30,0x40,2);
+            put(0x40,0x21,1); put(0x41,5,1); put(0x42,2,1); put(0x43,1,1); put(0x44,12,1); put(0x45,0x60,2);
+            put(0x60,3,2); put(0x62,0x1c1,4); put(0x65,1,1); put(0x6e,0x80,2); // output, one setting, clocks at 0x80
+            put(0x80,7000,2); put(0x82,0xa0,2);
+            put(0xa0,0x5b,1); put(0xa1,0xc0,2); // call, then write two output registers and mask one
+            put(0xa3,0x58,1); put(0xa4,0x4061c118,4); put(0xa8,2,1); put(0xa9,0x15151515,4); put(0xad,0x15,4);
+            put(0xb1,0x71,1);
+            put(0xc0,0x6e,1); put(0xc1,0x4000e100,4); put(0xc5,0xfff7ffff,4); put(0xc9,0x00080000,4); put(0xcd,0x71,1);
+            const auto say=[](const char *,uint32_t,uint32_t,uint32_t,uint32_t){};
+            static TVKRelight light; static TVKWake w;
+            e.reg(0x610ad4)=71000; e.reg(0x610b1c)=0x03200500; e.reg(0x614104)=0x000d0125; e.reg(0x61c040)=0x8b0000;
+            e.reg(0x001700)=0xff0; e.reg(0x700000)=0x1234; e.reg(0x00e100)=0;
+            w.save(e,say); light.save(e,say);
+            e.reg(0x614104)=7; e.reg(0x61c040)=0;
+            CHECK(!TVKRelight::attachScript({rom,sizeof rom},60000) && !light.light(e,nullptr,0,w,say) && !e.words);
+            CHECK(light.light(e,rom,sizeof rom,w,say));
+            CHECK(e.reg(0x61c040)==0x8b0000 && e.reg(0x61c118)==0x15151515 && e.reg(0x61c11c)==0x15);
+            CHECK(e.reg(0x00e100)==0x00080000 && e.reg(0x614104)==0x000d0125 && e.pll==1);
+            bool size=false; for(uint32_t i=0;i+1<e.words;i+=2) size|=e.sent[i]==(1u<<18|0x868) && e.sent[i+1]==0x03200500;
+            CHECK(size && e.sent[e.words-2]==(1u<<18|0x80));
+            CHECK(e.reg(0x001700)==0xff0 && e.reg(0x700000)==0x1234 && e.reg(0x610204)==(0x0f8000u|1));
+        }
         static struct Rom { uint32_t where=0x00bf0009, window=7; uint32_t rd(uint32_t a){
                 return a==0x619f04?where:a==0x001700?window:a==0x700000?0x1234aa55:a; }
             void wr(uint32_t a,uint32_t v){if(a==0x001700)window=v;} } rom;

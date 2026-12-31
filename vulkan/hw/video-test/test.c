@@ -127,6 +127,15 @@ static void an_engine_that_halts_leaves_the_chip_as_it_was(void) {
     CHECK(g.video_seen[2][0] == 0); /* never reached */
 }
 
+/* Read only: the log carries what is needed to work out the video clock (nouveau clk/gt215.c, source 0x21). */
+static void a_start_keeps_the_video_clock_registers(void) {
+    static const uint32_t at[6] = { 0x41a4, 0x471c, 0xe820, 0xe824, 0xe8a0, 0xe8a4 };
+    reset();
+    for (int i = 0; i < 6; i++) reg[at[i] / 4] = 0x1230 + (uint32_t)i;
+    CHECK(gpu_video_start(&g, fw) == GPU_VIDEO_OK);
+    for (int i = 0; i < 6; i++) CHECK(g.video_clock[i] == 0x1230 + (uint32_t)i && reg[at[i] / 4] == 0x1230 + (uint32_t)i);
+}
+
 static void an_engine_that_reads_zero_fails_the_start(void) {
     reset(); dead = 2;
     CHECK(gpu_video_start(&g, fw) == GPU_VIDEO_ENGINE);
@@ -324,6 +333,7 @@ int main(void) {
     recovery_turns_video_off_before_it_checks_the_chip();
     a_memory_fault_during_boot_fails_the_start();
     an_engine_that_reads_zero_fails_the_start();
+    a_start_keeps_the_video_clock_registers();
     without_firmware_nothing_is_touched();
     a_wrong_sized_image_is_refused_before_any_write();
     a_stopped_chip_is_refused();

@@ -189,7 +189,7 @@ uint32_t vp4_picture_commands(uint32_t *out, const struct vp4_stream *v, const s
 {
     uint32_t n = 0, slice, bucket, ring;
     sizes(v, slices, &slice, &bucket, &ring);
-    const uint32_t bsp = b->bsp >> 8, inter = b->inter >> 8, comm = bsp + 5;
+    const uint32_t bsp = b->bsp >> 8, inter = b->inter >> 8, comm = b->comm >> 8;
     const uint32_t step = v->ref_stride >> 8, ref = b->ref >> 8;
     const uint32_t target = ref + step * pic->slot;
     /* slice count in bits 4..15; 3 = H.264; bit 17 = watchdog */

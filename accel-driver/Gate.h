@@ -24,7 +24,7 @@ static inline int tvkPipe(enum TVKMode mode, int arg, int sizesMatch) {
 // Our own test programs, by name. WindowServer only while root has switched it
 // on for this boot: a bad answer to it costs the whole login session.
 static inline int tvkProbeShared(const char *process, int desktop, int sharing) {
-    if (sharing==1 && tvkEqual(process,"firefox")) return 1;
+    if (sharing==1 && (tvkEqual(process,"firefox") || tvkEqual(process,"patina"))) return 1;
     const char *own = "tvk-metal-";
     const char *at = process;
     if (tvkEqual(process, "tvkaccelprobe")) return 1;

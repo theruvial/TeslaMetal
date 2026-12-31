@@ -30,7 +30,7 @@
 extern "C" {
 extern kern_return_t _start(kmod_info_t *, void *);
 extern kern_return_t _stop(kmod_info_t *, void *);
-KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.38", _start, _stop);
+KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.40", _start, _stop);
 __private_extern__ kmod_start_func_t *_realmain = nullptr;
 __private_extern__ kmod_stop_func_t *_antimain = nullptr;
 __private_extern__ int _kext_apple_cc = __APPLE_CC__;
@@ -38,6 +38,7 @@ __private_extern__ int _kext_apple_cc = __APPLE_CC__;
 #endif
 #include "tvk_hw.h"
 #include "Wake.h"
+#include "Relight.h"
 #include "display.h"
 #include "ConsoleProof.h"
 #include "video.h"
@@ -256,8 +257,12 @@ class TVKGPU : public IOService, public Apertures {
     // powered: macOS tells us the real power change. going: it has announced a sleep but not cut power yet.
     bool powered = false, going = false;
     TVKWake wakeState;
+    TVKRelight relight;
+    uint32_t *biosImage = nullptr; // the chip's video BIOS copy, for the panel's scripts
+    unsigned biosSize = 0;
     bool wakeSwitch = false, cold = false; // tvkwake=1 (Wake.h); cold from the restore until the chip is up again
     void sleepNow();
+    void relightPanel();
     uint64_t resumeRef = 0;
     uint32_t deferredClose = 0, deferredApp = 0;
     size_t imageBytes = GPU_FULL_PT+0x4000;
@@ -370,7 +375,8 @@ class TVKGPUClient : public IOUserClient {
             return !loader[i] && !name[i] && arg("tvkvideo")==1 && privileged(task,false,false);
         }
         if (clientHasPrivilege(task,kIOClientPrivilegeLocalUser)!=kIOReturnSuccess) return false;
-        const char *exact[]={"firefox","tvkaccelprobe"};
+        // patina is a Firefox build that draws in its main process (2026-12-31).
+        const char *exact[]={"firefox","patina","tvkaccelprobe"};
         for (auto word : exact) {
             unsigned i=0;
             while (word[i] && word[i]==name[i]) ++i;
@@ -1156,14 +1162,34 @@ struct TVKWakeIo {
     void delay(unsigned us) { IODelay(us); }
 };
 
+// One line per register. A "FAULT" line names the access that set the bus fault bit and what the bus recorded.
+static void wakeSay(const char *name, uint32_t at, uint32_t was, uint32_t found, uint32_t now) {
+    IOLog("TVKGPU wake: %s %06x before %08x cold %08x now %08x\n", name, at, was, found, now);
+}
+
 void TVKGPU::sleepNow() {
     if (wakeSwitch) {
         TVKWakeIo io{g};
-        wakeState.save(io); // while everything is still on
+        wakeState.save(io, wakeSay); // while everything is still on
+        relight.save(io, wakeSay);
+        uint32_t watch[TVKWake::Watch];
+        const unsigned count = TVKWake::watched(watch);
+        for (unsigned i = 0; i < count; i += 4) // what the screen step starts from
+            IOLog("TVKGPU wake: had %06x %08x, %06x %08x, %06x %08x, %06x %08x\n",
+                  watch[i], wakeState.seen[i], watch[(i+1)%count], wakeState.seen[(i+1)%count],
+                  watch[(i+2)%count], wakeState.seen[(i+2)%count], watch[(i+3)%count], wakeState.seen[(i+3)%count]);
         IOLog("TVKGPU wake: saved the registers\n");
     }
     sleeping = true;
     park();
+}
+
+void TVKGPU::relightPanel() {
+    TVKWakeIo io{g};
+    if (relight.light(io, reinterpret_cast<const uint8_t *>(biosImage), biosSize, wakeState, wakeSay))
+        IOLog("TVKGPU wake: screen taken by the display engine\n");
+    else
+        IOLog("TVKGPU wake: screen not restored\n");
 }
 
 void TVKGPU::resume() {
@@ -1172,9 +1198,7 @@ void TVKGPU::resume() {
     if (wakeSwitch && wakeState.saved && wakeState.cold(io)) {
         IOLog("TVKGPU wake: the chip is cold, putting registers back\n");
         pci->configWrite16(kIOPCIConfigCommand, pci->configRead16(kIOPCIConfigCommand) | 6); // memory and bus master
-        wakeState.restore(io, [](const char *name, uint32_t at, uint32_t was, uint32_t found, uint32_t now) {
-            IOLog("TVKGPU wake: %s %06x before %08x cold %08x now %08x\n", name, at, was, found, now);
-        });
+        wakeState.restore(io, wakeSay);
         cold = true;
     }
     if (!parked) {
@@ -1190,7 +1214,10 @@ void TVKGPU::resume() {
         ok = checkPages(static_cast<Wired *>(p), p->size, true);
     if (g->share.mode) {
         const bool up = ok && !gpu_power(g,vmImage,1);
-        if (cold) IOLog("TVKGPU wake: checks %d, chip %s, reason 0x%x\n", ok, up ? "up" : "not up", g->s.reason);
+        if (cold) {
+            IOLog("TVKGPU wake: checks %d, chip %s, reason 0x%x\n", ok, up ? "up" : "not up", g->s.reason);
+            relightPanel();
+        }
         cold = false;
         if (!up) { g->s.lost=1; keepLost(); return; }
         wakeFull();
@@ -1199,7 +1226,10 @@ void TVKGPU::resume() {
         return;
     }
     const bool failed = !ok || !checkVM(true) || gpu_preflight(g) || gpu_restart(g,resumeRef);
-    if (cold) IOLog("TVKGPU wake: checks %d, chip %s, reason 0x%x\n", ok, failed ? "not up" : "up", g->s.reason);
+    if (cold) {
+        IOLog("TVKGPU wake: checks %d, chip %s, reason 0x%x\n", ok, failed ? "not up" : "up", g->s.reason);
+        relightPanel();
+    }
     cold = false;
     if (failed) {
         if (!g->s.lost) g->s.reason = 0xd012;
@@ -1474,14 +1504,16 @@ bool TVKGPU::start(IOService *provider) {
                     wakeSwitch = arg("tvkwake") == 1;
                     if (wakeSwitch) {
                         // For the next step: ioreg -rn TVKGPU -k TVKVBIOS
-                        auto image = static_cast<uint32_t *>(IOMalloc(TVKWake::Bios));
+                        auto image = biosImage ? biosImage : static_cast<uint32_t *>(IOMalloc(TVKWake::Bios));
+                        biosImage = image;
                         IOLockLock(lock);
                         TVKWakeIo io{g};
                         const unsigned got = image ? TVKWake::bios(io, image) : 0;
+                        TVKWake::faulted(io, wakeSay, 0x700000);
                         IOLockUnlock(lock);
                         if (got) setProperty("TVKVBIOS", image, got);
                         IOLog("TVKGPU wake: on, video BIOS %u bytes\n", got);
-                        if (image) IOFree(image, TVKWake::Bios);
+                        biosSize = got;
                     }
                     if (powered) changePowerStateTo(1);
                 }
@@ -1522,6 +1554,9 @@ void TVKGPU::cleanup() {
     if (displayPower) displayPower->remove();
     if (power) power->remove();
     if (powered) PMstop();
+    if (biosImage) IOFree(biosImage, TVKWake::Bios);
+    biosImage = nullptr;
+    biosSize = 0;
     powered = false;
     if (vmImage) IOFree(vmImage,imageBytes);
     if (heatAttached) {
@@ -1821,6 +1856,10 @@ IOReturn TVKGPUClient::video(IOExternalMethodArguments *a) {
         for (unsigned e = 0; images && e < 3; e++)
             IOLog("TVKGPU: video engine %u caps %08x limits %08x intr %08x fault %08x\n", e,
                   dev->g->video_seen[e][0], dev->g->video_seen[e][1], dev->g->video_seen[e][2], dev->g->video_seen[e][3]);
+        if (images && !rc)
+            IOLog("TVKGPU: video clock 41a4 %08x 471c %08x e820 %08x %08x e8a0 %08x %08x\n",
+                  dev->g->video_clock[0], dev->g->video_clock[1], dev->g->video_clock[2], dev->g->video_clock[3],
+                  dev->g->video_clock[4], dev->g->video_clock[5]);
         a->scalarOutput[0] = static_cast<uint64_t>(static_cast<int64_t>(rc));
         result = kIOReturnSuccess;
     }

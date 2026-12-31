@@ -19,6 +19,7 @@ struct vp4_stream {
 /* GPU virtual addresses, all multiples of 256. */
 struct vp4_buffers {
     uint32_t bsp, inter, fw, ref, luma, chroma;
+    uint32_t comm; /* the engines' status, struct comm: 0x200 bytes, 0x100 aligned */
 };
 
 void vp4_open(struct vp4_stream *, const struct h264_sps *);
