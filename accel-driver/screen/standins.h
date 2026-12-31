@@ -19,7 +19,7 @@ enum { kIOPCIConfigVendorID = 0, kIOPCIConfigDeviceID = 2, kIOPCIConfigCommand =
        kIOMapReadOnly = 2, kSecondScale = 1 };
 enum { kIOPMPreventSystemSleep = 0x10, kIOPMPowerOn = 2, kIOPMDeviceUsable = 0x8000 };
 enum { kIOPowerStateAttribute = 0x70777273, kIOFBSystemAperture = 0, kConnectionEnable = 1, kConnectionCheckEnable,
-       kConnectionFlags, kConnectionPower, kIOConnectionBuiltIn = 0x800, kIOFBVBLInterruptType = 0x76626c20,
+       kConnectionFlags, kConnectionPower, kIOConnectionBuiltIn = 0x800, kPanelTFTConnect = 2, kIOFBVBLInterruptType = 0x76626c20,
        kConnectionColorModesSupported, kConnectionColorMode, kConnectionColorDepthsSupported, kConnectionControllerColorDepth,
        kConnectionControllerDepthsSupported, kIOFBConnectInterruptType, kIOWindowServerActiveAttribute,
        kIOFBRedGammaScaleAttribute, kIOFBGreenGammaScaleAttribute, kIOFBBlueGammaScaleAttribute };
@@ -31,9 +31,9 @@ enum { kDisplayModeDefaultFlag = 4, kDisplayModeValidFlag = 1, kDisplayModeSafeF
 #define IO32BitDirectPixels "--------RRRRRRRRGGGGGGGGBBBBBBBB"
 struct IOPMPowerState { unsigned long v[12]; };
 
-static int argScreen, argOff, argAsk;
+static int argScreen, argOff, argAsk, argSleep, argBright, argVblIdle, argColour;
 static bool PE_parse_boot_argn(const char *k, int *v, unsigned) {
-    const int *a = k[3] == 'o' ? &argOff : k[9] == 'a' ? &argAsk : &argScreen; // tvkoff, tvkscreenask, tvkscreen
+    const int *a = k[3] == 'b' ? &argBright : k[3] == 'v' ? &argVblIdle : k[3] == 'c' ? &argColour : k[3] == 'o' ? &argOff : k[9] == 'a' ? &argAsk : k[9] == 's' ? &argSleep : &argScreen; // ..., tvkscreensleep
     if (!*a) return false;
     *v = *a;
     return true;
@@ -54,13 +54,29 @@ alignas(16) static char pool[1 << 20]; static size_t used;
 static void *IOMalloc(size_t n) { void *p = pool + used; used += (n + 15) & ~size_t(15); if (used > sizeof pool) __builtin_trap(); return p; }
 static void IOFree(void *, size_t n) { used -= (n + 15) & ~size_t(15); }
 
-struct OSObject {};
+struct OSObject { void release() const {} };
 struct OSSymbol : OSObject { const char *s; OSSymbol(const char *p) : s(p) {}
+    static const OSSymbol *withCString(const char *p) { static OSSymbol k[4] = {"", "", "", ""}; static int n; OSSymbol &s = k[n++ & 3]; s.s = p; return &s; }
+    void release() const {}
     bool isEqualTo(const char *o) const { const char *a = s; while (*a && *a == *o) ++a, ++o; return *a == *o; } };
 struct OSNumber : OSObject { uint32_t v = 0; uint32_t unsigned32BitValue() const { return v; } };
+struct OSDictionary : OSObject { uint32_t value = 0, min = 0, max = 0; bool has = false;
+    uint32_t linear = 0, linearMax = 0;
+    OSObject *values = nullptr; // the one other key a test hands in
+    OSObject *getObject(const char *) const { return values; }
+    static OSDictionary *withCapacity(unsigned) { static OSDictionary d; d = {}; return &d; }
+    static OSDictionary *withDictionary(const OSDictionary *o) { static OSDictionary d; d = *o; return &d; }
+    void release() {} };
+struct IOLock { int held = 0; };
+static IOLock *IOLockAlloc() { static IOLock l; return &l; }
+static void IOLockLock(IOLock *l) { if (l->held++) __builtin_trap(); }
+static void IOLockUnlock(IOLock *l) { --l->held; }
 struct OSData : OSObject { const uint8_t *p = nullptr; unsigned n = 0;
     unsigned getLength() const { return n; } const void *getBytesNoCopy() const { return p; } };
 struct OSMetaClass { unsigned size; unsigned getClassSize() const { return size; } };
+#define kIODisplayBrightnessKey "brightness"
+#define kIODisplayLinearBrightnessKey "linear-brightness"
+#define kIODisplayParametersKey "IODisplayParameters"
 #define OSDeclareDefaultStructors(T) public: T() = default;
 #define OSDefineMetaClassAndStructors(T, B)
 #define OSDynamicCast(T, p) static_cast<T *>(p)
@@ -106,6 +122,26 @@ struct IOService : OSObject {
     void temporaryPowerClampOn() {}
     void changePowerStateTo(unsigned long s) { state = int(s); }
 };
+struct IODisplay {
+    OSDictionary kept; bool set = false;
+    OSObject *copyProperty(const char *) { return set ? &kept : nullptr; }
+    bool setProperty(const char *, OSObject *o) { kept = *static_cast<OSDictionary *>(o); set = true; return true; }
+    static bool addParameter(OSDictionary *d, const OSSymbol *k, int lo, int hi) {
+        if (k->s[0] == 'l') d->linearMax = hi; else { d->has = true; d->min = lo; d->max = hi; }
+        return true; }
+    static bool setParameter(OSDictionary *d, const OSSymbol *k, int v) { (k->s[0] == 'l' ? d->linear : d->value) = v; return true; }
+};
+struct IODisplayParameterHandler : IOService {
+    static void *operator new(size_t n) { return IOMalloc(n); }
+    bool init() { return true; }
+    bool attach(IOService *) { return true; }
+    void detach(IOService *) {}
+    void release() {}
+    virtual bool setDisplay(IODisplay *) = 0;
+    virtual bool doIntegerSet(OSDictionary *, const OSSymbol *, UInt32) = 0;
+    virtual bool doDataSet(const OSSymbol *, OSData *) = 0;
+    virtual bool doUpdate() = 0;
+};
 struct IOPCIDevice : IOService {
     uint16_t config[32] = {}; IODeviceMemory *bars[3] = {};
     uint16_t configRead16(int at) const { return config[at / 2]; }
@@ -133,6 +169,7 @@ struct IOFramebuffer : IOService {
     static inline bool startFails = false;
     int events[8] = {}; int eventCount = 0, superAttributes = 0;
     bool start(IOService *) override { return !startFails; }
+    virtual IOReturn setProperties(OSObject *) { return kIOReturnUnsupported; }
     void handleEvent(int e, void * = nullptr) { if (eventCount < 8) events[eventCount++] = e; }
     // The image is the picture itself: width, height, then one word per point. A width of 0 can't be converted.
     static bool convertCursorImage(void *image, IOHardwareCursorDescriptor *want, IOHardwareCursorInfo *got) {
@@ -164,6 +201,7 @@ struct IOFramebuffer : IOService {
     virtual IOReturn connectFlags(IOIndex, IODisplayModeID, IOOptionBits *) { return kIOReturnUnsupported; }
     virtual IOItemCount getConnectionCount() { return 0; }
     virtual IOReturn getAttributeForConnection(IOIndex, IOSelect, uintptr_t *) { return kIOReturnUnsupported; }
+    virtual IOReturn getAppleSense(IOIndex, UInt32 *, UInt32 *, UInt32 *, UInt32 *) { return kIOReturnUnsupported; }
     virtual IOReturn setAttributeForConnection(IOIndex, IOSelect, uintptr_t) { return kIOReturnUnsupported; }
     virtual IOReturn getAttribute(IOSelect, uintptr_t *) { return kIOReturnUnsupported; }
     virtual IOReturn setAttribute(IOSelect, uintptr_t) { ++superAttributes; return kIOReturnUnsupported; }

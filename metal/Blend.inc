@@ -19,8 +19,10 @@ static BOOL colorStates(TVRenderState *p,MTLRenderPipelineDescriptor *d,VkPipeli
         if(!a.pixelFormat)continue;
         VkFormat fmt=format(a.pixelFormat);
         if(a.blendingEnabled&&(fmt==VK_FORMAT_R16_UNORM||fmt==VK_FORMAT_R16G16_UNORM||
-            fmt==VK_FORMAT_R16G16B16A16_UNORM))return NO;
-        if(!fmt||fmt==VK_FORMAT_D24_UNORM_S8_UINT||fmt==VK_FORMAT_D32_SFLOAT||i>=limits.maxColorAttachments||
+            fmt==VK_FORMAT_R16G16B16A16_UNORM||fmt==VK_FORMAT_R8_SNORM||fmt==VK_FORMAT_R8G8_SNORM||
+            fmt==VK_FORMAT_R8G8B8A8_SNORM||fmt==VK_FORMAT_R16_SNORM||fmt==VK_FORMAT_R16G16_SNORM||
+            fmt==VK_FORMAT_R16G16B16A16_SNORM))return NO;
+        if(!fmt||fmt==VK_FORMAT_D24_UNORM_S8_UINT||fmt==VK_FORMAT_D32_SFLOAT||fmt==VK_FORMAT_D16_UNORM||i>=limits.maxColorAttachments||
            a.rgbBlendOperation>MTLBlendOperationMax||a.alphaBlendOperation>MTLBlendOperationMax||
            (a.writeMask&~MTLColorWriteMaskAll))return NO;
         VkPipelineColorBlendAttachmentState blend={.blendEnable=a.blendingEnabled,

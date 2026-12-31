@@ -549,7 +549,8 @@ static int channel_create(struct tvk_core *core, struct tvk_client *c, uint32_t 
             continue;
         }
         if (!e->handle || (e->oclass != TVK_CLASS_M2MF && e->oclass != TVK_CLASS_2D &&
-                           e->oclass != TVK_CLASS_COMPUTE && e->oclass != TVK_CLASS_3D))
+                           e->oclass != TVK_CLASS_COMPUTE && e->oclass != TVK_CLASS_3D &&
+                           e->oclass != TVK_CLASS_MSVLD && e->oclass != TVK_CLASS_MSPDEC && e->oclass != TVK_CLASS_MSPPP))
             return TVK_E_INVALID;
         for (uint32_t j = 0; j < i; j++)
             if (q->objects[j].handle == e->handle) return TVK_E_INVALID;

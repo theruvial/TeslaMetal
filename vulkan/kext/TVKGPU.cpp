@@ -30,15 +30,17 @@
 extern "C" {
 extern kern_return_t _start(kmod_info_t *, void *);
 extern kern_return_t _stop(kmod_info_t *, void *);
-KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.35", _start, _stop);
+KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.38", _start, _stop);
 __private_extern__ kmod_start_func_t *_realmain = nullptr;
 __private_extern__ kmod_stop_func_t *_antimain = nullptr;
 __private_extern__ int _kext_apple_cc = __APPLE_CC__;
 }
 #endif
 #include "tvk_hw.h"
+#include "Wake.h"
 #include "display.h"
 #include "ConsoleProof.h"
+#include "video.h"
 
 static int arg(const char *key) {
     int v = 0;
@@ -251,10 +253,38 @@ class TVKGPU : public IOService, public Apertures {
     int controlFull(unsigned, tvk_full_reply *);
     IONotifier *power = nullptr, *displayMatch = nullptr, *displayPower = nullptr;
     bool sleeping = false, parked = false, dark = false;
+    // powered: macOS tells us the real power change. going: it has announced a sleep but not cut power yet.
+    bool powered = false, going = false;
+    TVKWake wakeState;
+    bool wakeSwitch = false, cold = false; // tvkwake=1 (Wake.h); cold from the restore until the chip is up again
+    void sleepNow();
     uint64_t resumeRef = 0;
     uint32_t deferredClose = 0, deferredApp = 0;
     size_t imageBytes = GPU_FULL_PT+0x4000;
     unsigned queued[2] = {}, streak = 0;
+    // tvkhold=1..8 (ms), off by default. quiet: when the desktop's last batch ended.
+    uint64_t grace = 0, longest = 0, quiet = 0, held = 0, forced = 0;
+    bool holds(uint32_t client, uint64_t asked) {
+        const bool busy = __atomic_load_n(&queued[GPU_DESKTOP],__ATOMIC_SEQ_CST) || (g->pending && !gpu_app(g));
+        // An app that has the turn only makes way for a desktop batch already waiting.
+        return gpu_hold_app(mach_absolute_time(),asked,client==g->s.active ? 0 : quiet,busy,grace,longest);
+    }
+    // Under the device lock, which the sleep gives up. A signal must not end it.
+    bool makeWay(const uint32_t &client) {
+        const uint64_t asked=mach_absolute_time();
+        bool waited=false;
+        while (online && client && holds(client,asked)) {
+            uint64_t delta;
+            nanoseconds_to_absolutetime(500000,&delta);
+            waited=true;
+            IOLockSleepDeadline(lock,g,mach_absolute_time()+delta,THREAD_UNINT);
+        }
+        if (waited) {
+            ++held;
+            if (mach_absolute_time()-asked>=longest) ++forced;
+        }
+        return waited;
+    }
     bool choose(uint32_t client) {
         if (!g->share.mode || client==g->s.active) return true;
         finish(true);
@@ -315,6 +345,7 @@ class TVKGPU : public IOService, public Apertures {
     bool start(IOService *) override;
     void stop(IOService *) override;
     void free() override;
+    IOReturn setPowerState(unsigned long, IOService *) override;
     IOReturn newUserClient(task_t, void *, UInt32, IOUserClient **) override;
 };
 OSDefineMetaClassAndStructors(TVKGPU, IOService)
@@ -328,10 +359,17 @@ class TVKGPUClient : public IOUserClient {
     bool direct = false, app = false;
     // A name narrows rollout. Task identity and console membership are checked on every call.
     static bool named(task_t task) {
-        if (!task || task!=current_task() ||
-            clientHasPrivilege(task,kIOClientPrivilegeLocalUser)!=kIOReturnSuccess) return false;
+        if (!task || task!=current_task()) return false;
         char name[33]={};
         proc_selfname(name,sizeof name);
+        // Root has no console session, and only root may load the video firmware: that one program, only with tvkvideo=1.
+        if (!kauth_cred_getuid(kauth_cred_get())) {
+            const char loader[]="tvk-metal-video";
+            unsigned i=0;
+            while (loader[i] && loader[i]==name[i]) ++i;
+            return !loader[i] && !name[i] && arg("tvkvideo")==1 && privileged(task,false,false);
+        }
+        if (clientHasPrivilege(task,kIOClientPrivilegeLocalUser)!=kIOReturnSuccess) return false;
         const char *exact[]={"firefox","tvkaccelprobe"};
         for (auto word : exact) {
             unsigned i=0;
@@ -356,6 +394,7 @@ class TVKGPUClient : public IOUserClient {
         return console && clientHasPrivilege(task, kIOClientPrivilegeLocalUser) == kIOReturnSuccess;
     }
     int request(const tvk_hdr *, size_t, void *, size_t);
+    IOReturn video(IOExternalMethodArguments *);
     bool admitted() {
         return app ? named(owner) :
             privileged(owner, dev->allowConsole && !direct, dev->allowDesktop && !direct);
@@ -564,6 +603,9 @@ int TVKGPU::safe(void *ctx) {
     gpu *d = s->g;
     if (s->level < 2 || !s->identity() || !s->alone() || rd(d,0) != 0x0af000a2 ||
         !scanout::boundsOK(d)) return refuse("identity, peers or memory bounds", s->alone());
+    // After a real sleep the display is dead and its registers are noise. Nothing scans out of the arena, and the
+    // mappings from before are still there.
+    if (s->cold && s->front && s->arena) return 0;
     uint32_t bus = rd(d, 0x1100);
     if (!s->front) s->front = physical(0, 0x650000, false);
     // Every wider activation starts with a read-only mapping. Do not
@@ -886,6 +928,7 @@ void TVKGPU::finish(bool wait) {
     unsigned before = g->resets;
     if (wait) gpu_sync(g);
     else gpu_poll(g);
+    if (!g->pending && !gpu_app(g)) quiet=mach_absolute_time();
     if (before != g->resets)
         IOLog("TVKGPU: reset %u failed batch %llu trap %x\n", g->resets, g->s.completed, g->s.value[21]);
     else if (!g->pending && !g->s.lost && !(gpu_app(g) && g->share.owner[GPU_APP].failed)) {
@@ -1016,6 +1059,8 @@ void TVKGPU::closeID(uint32_t client) {
     if (g->share.mode) {
         unsigned role=client==g->share.owner[GPU_APP].id ? GPU_APP : GPU_DESKTOP;
         if (!client || client!=g->share.owner[role].id) return;
+        if (role==GPU_APP && grace)
+            IOLog("TVKGPU: app made way %llu times, %llu to the limit\n",held,forced);
         if (parked && !g->s.lost) {
             (role==GPU_APP ? deferredApp : deferredClose)=client;
             if (!sleeping) resume();
@@ -1103,8 +1148,35 @@ void TVKGPU::park() {
     IOLog("TVKGPU: quiesced, active %u\n", g->s.active);
 }
 
+// The chip side only, through the same reads and writes as everything else.
+struct TVKWakeIo {
+    gpu *d;
+    uint32_t rd(uint32_t a) const { return ::rd(d, a); }
+    void wr(uint32_t a, uint32_t v) { ::wr(d, a, v); }
+    void delay(unsigned us) { IODelay(us); }
+};
+
+void TVKGPU::sleepNow() {
+    if (wakeSwitch) {
+        TVKWakeIo io{g};
+        wakeState.save(io); // while everything is still on
+        IOLog("TVKGPU wake: saved the registers\n");
+    }
+    sleeping = true;
+    park();
+}
+
 void TVKGPU::resume() {
     if (sleeping) return;
+    TVKWakeIo io{g};
+    if (wakeSwitch && wakeState.saved && wakeState.cold(io)) {
+        IOLog("TVKGPU wake: the chip is cold, putting registers back\n");
+        pci->configWrite16(kIOPCIConfigCommand, pci->configRead16(kIOPCIConfigCommand) | 6); // memory and bus master
+        wakeState.restore(io, [](const char *name, uint32_t at, uint32_t was, uint32_t found, uint32_t now) {
+            IOLog("TVKGPU wake: %s %06x before %08x cold %08x now %08x\n", name, at, was, found, now);
+        });
+        cold = true;
+    }
     if (!parked) {
         wakeFull();
         return;
@@ -1112,18 +1184,24 @@ void TVKGPU::resume() {
     parked = false;
     // No access through a stale mapping after an ownership refusal.
     bool ok = !g->s.lost && identity() && alone() && rd(g,0)==g->s.boot0 &&
-              scanout::boundsOK(g) && !scanout::display(g, observed) &&
+              scanout::boundsOK(g) && (cold || !scanout::display(g, observed)) && // cold: nothing is scanned out
               (!g->system || (mapperAbsent() && (pci->configRead16(kIOPCIConfigCommand)&4)));
     for (auto p = g->system; ok && p; p = p->next)
         ok = checkPages(static_cast<Wired *>(p), p->size, true);
     if (g->share.mode) {
-        if (!ok || gpu_power(g,vmImage,1)) { g->s.lost=1; keepLost(); return; }
+        const bool up = ok && !gpu_power(g,vmImage,1);
+        if (cold) IOLog("TVKGPU wake: checks %d, chip %s, reason 0x%x\n", ok, up ? "up" : "not up", g->s.reason);
+        cold = false;
+        if (!up) { g->s.lost=1; keepLost(); return; }
         wakeFull();
         if (deferredApp) { uint32_t id=deferredApp; deferredApp=0; closeID(id); }
         if (deferredClose) { uint32_t id=deferredClose; deferredClose=0; closeID(id); }
         return;
     }
-    if (!ok || !checkVM(true) || gpu_preflight(g) || gpu_restart(g,resumeRef)) {
+    const bool failed = !ok || !checkVM(true) || gpu_preflight(g) || gpu_restart(g,resumeRef);
+    if (cold) IOLog("TVKGPU wake: checks %d, chip %s, reason 0x%x\n", ok, failed ? "not up" : "up", g->s.reason);
+    cold = false;
+    if (failed) {
         if (!g->s.lost) g->s.reason = 0xd012;
         g->s.lost = 1;
         keepLost();
@@ -1214,18 +1292,42 @@ IOReturn TVKGPU::interest(void *target, void *, UInt32 msg, IOService *, void *,
         d->halt();
     } else if (d->g->recover) {
         IOLockLock(d->lock);
+        // This message comes long before the machine sleeps (90 s on the test Mac, 2026-12-31), and parking here made
+        // WindowServer wait, time out and lose its device. setPowerState parks, when the power really goes.
         if (d->online && msg == kIOMessageSystemWillSleep && !d->sleeping) {
-            d->sleeping = true;
-            d->park();
-        } else if (d->online && d->sleeping &&
-                   (msg == kIOMessageSystemHasPoweredOn || msg == kIOMessageSystemWillNotSleep)) {
-            d->sleeping = false;
-            d->resume();
-            IOLockWakeup(d->lock,d->g,false);
+            d->going = true;
+            IOLog("TVKGPU: sleep announced, %s\n", d->powered ? "serving until power goes" : "no power changes, parking now");
+            if (!d->powered) d->sleepNow();
+        } else if (d->online && (msg == kIOMessageSystemHasPoweredOn || msg == kIOMessageSystemWillNotSleep)) {
+            d->going = false;
+            if (d->sleeping) {
+                d->sleeping = false;
+                d->resume();
+                IOLockWakeup(d->lock,d->g,false);
+            }
         }
         IOLockUnlock(d->lock);
     }
     return kIOReturnSuccess;
+}
+
+// State 0 is power off. Only an announced sleep parks: macOS may lower a driver's state for other reasons.
+IOReturn TVKGPU::setPowerState(unsigned long state, IOService *) {
+    IOLockLock(lock);
+    if (online && g->recover) {
+        if (!state && going && !sleeping) {
+            IOLog("TVKGPU: power going, parking\n");
+            sleepNow();
+        } else if (state && sleeping) {
+            IOLog("TVKGPU: power back\n");
+            going = false;
+            sleeping = false;
+            resume();
+            IOLockWakeup(lock,g,false);
+        }
+    }
+    IOLockUnlock(lock);
+    return kIOPMAckImplied;
 }
 
 IOService *TVKGPU::probe(IOService *provider, SInt32 *score) {
@@ -1328,6 +1430,12 @@ bool TVKGPU::start(IOService *provider) {
             enabled = true;
             IOLog("TVKGPU: the chip copies finished pictures for the screen, %u places\n", g->show_slots);
         }
+        if (ok && sharing && arg("tvkhold")>0) {
+            const int ms=arg("tvkhold")<8 ? arg("tvkhold") : 8;
+            nanoseconds_to_absolutetime(ms*1000000ull,&grace);
+            nanoseconds_to_absolutetime(20000000,&longest);
+            IOLog("TVKGPU: desktop first, an app waits %d ms after its last batch\n",ms);
+        }
         if (ok && sharing) {
             if (gpu_share_enable(g,sharing)) {
                 IOLog("TVKGPU: sharing needs wired DMA and full tables\n");
@@ -1356,6 +1464,26 @@ bool TVKGPU::start(IOService *provider) {
                     if (match) displayMatch = addMatchingNotification(gIOFirstMatchNotification,
                         match,foundDisplay,this,nullptr);
                     if (!displayMatch) IOLog("TVKGPU: display power match failed\n");
+                    static IOPMPowerState states[2] = {
+                        { 1, 0, 0, 0, {} },
+                        { 1, kIOPMPowerOn | kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, {} },
+                    };
+                    PMinit();
+                    provider->joinPMtree(this);
+                    powered = registerPowerDriver(this, states, 2) == 0;
+                    wakeSwitch = arg("tvkwake") == 1;
+                    if (wakeSwitch) {
+                        // For the next step: ioreg -rn TVKGPU -k TVKVBIOS
+                        auto image = static_cast<uint32_t *>(IOMalloc(TVKWake::Bios));
+                        IOLockLock(lock);
+                        TVKWakeIo io{g};
+                        const unsigned got = image ? TVKWake::bios(io, image) : 0;
+                        IOLockUnlock(lock);
+                        if (got) setProperty("TVKVBIOS", image, got);
+                        IOLog("TVKGPU wake: on, video BIOS %u bytes\n", got);
+                        if (image) IOFree(image, TVKWake::Bios);
+                    }
+                    if (powered) changePowerStateTo(1);
                 }
                 const int full = arg("tvkfull");
                 if (level == 3 && (full == 1 || full == 3)) {
@@ -1372,6 +1500,7 @@ bool TVKGPU::start(IOService *provider) {
                     IOLockUnlock(lock);
                 }
                 if (g->share.mode) setProperty("TVKShare",true);
+                setProperty("TVKColourTable",true); // display.h lets the screen's colour table be on
                 registerService();
                 IOLog("TVKGPU: started, level %d, exclusive claim %d\n", int(level), opened);
                 return true;
@@ -1392,6 +1521,8 @@ void TVKGPU::cleanup() {
     if (displayMatch) displayMatch->remove();
     if (displayPower) displayPower->remove();
     if (power) power->remove();
+    if (powered) PMstop();
+    powered = false;
     if (vmImage) IOFree(vmImage,imageBytes);
     if (heatAttached) {
         heatTimer->cancelTimeout();
@@ -1644,9 +1775,64 @@ int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
     return rc;
 }
 
+// Selector 3: load the video engines' firmware (the three images back to back), or with no
+// input turn them off. The images are code that runs on the GPU with access to memory, so
+// only root may send them, and only on a Mac booted with tvkvideo=1.
+IOReturn TVKGPUClient::video(IOExternalMethodArguments *a) {
+    static const uint32_t size[3] = {66048, 50688, 16128};
+    const size_t total = 66048 + 50688 + 16128;
+    if (arg("tvkvideo") != 1 || kauth_cred_getuid(kauth_cred_get()) || !privileged(owner, false, false))
+        return kIOReturnNotPrivileged;
+    auto desc = a->structureInputDescriptor;
+    if (a->asyncWakePort || a->scalarInputCount || a->structureInputSize || a->structureOutputSize ||
+        a->structureOutputDescriptor || a->scalarOutputCount != 1 || !a->scalarOutput ||
+        (desc && desc->getLength() != total))
+        return kIOReturnBadArgument;
+    uint32_t *images = nullptr;
+    if (desc) {
+        images = static_cast<uint32_t *>(IOMalloc(total));
+        if (!images) return kIOReturnNoMemory;
+        bool copied = desc->prepare(kIODirectionOut) == kIOReturnSuccess;
+        if (copied) {
+            copied = desc->readBytes(0, images, total) == total;
+            if (desc->complete(kIODirectionOut) != kIOReturnSuccess) copied = false;
+        }
+        if (!copied) {
+            IOFree(images, total);
+            return kIOReturnBadArgument;
+        }
+    }
+    IOReturn result = kIOReturnNotOpen;
+    IOLockLock(dev->lock);
+    if (dev->available() && id && !isInactive() && !dev->isInactive()) {
+        int rc;
+        if (images) {
+            gpu_video_fw fw[3];
+            const uint32_t *next = images;
+            for (unsigned e = 0; e < 3; e++) {
+                fw[e].image = next;
+                fw[e].bytes = size[e];
+                next += size[e] / 4;
+            }
+            rc = gpu_video_start(dev->g, fw);
+        } else
+            rc = gpu_video_stop(dev->g);
+        IOLog("TVKGPU: video %s rc=%d\n", images ? "start" : "stop", rc);
+        for (unsigned e = 0; images && e < 3; e++)
+            IOLog("TVKGPU: video engine %u caps %08x limits %08x intr %08x fault %08x\n", e,
+                  dev->g->video_seen[e][0], dev->g->video_seen[e][1], dev->g->video_seen[e][2], dev->g->video_seen[e][3]);
+        a->scalarOutput[0] = static_cast<uint64_t>(static_cast<int64_t>(rc));
+        result = kIOReturnSuccess;
+    }
+    IOLockUnlock(dev->lock);
+    if (images) IOFree(images, total);
+    return result;
+}
+
 IOReturn TVKGPUClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
                                    IOExternalMethodDispatch *, OSObject *, void *) {
     if (!dev || !admitted()) return kIOReturnNotPrivileged;
+    if (a && selector == 3) return video(a);
     if (!a || selector > 2 || a->asyncWakePort || a->structureOutputDescriptor ||
         (a->scalarOutputCount && !a->scalarOutput)) return kIOReturnBadArgument;
     auto desc = a->structureInputDescriptor;
@@ -1658,7 +1844,8 @@ IOReturn TVKGPUClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
         uint64_t key = a->scalarInput[0];
         if (key > UINT32_MAX) return kIOReturnBadArgument;
         IOLockLock(dev->lock);
-        if (dev->available() && id && !isInactive() && !dev->isInactive() &&
+        const bool waited=app && dev->makeWay(id);
+        if (dev->available() && id && !isInactive() && !dev->isInactive() && (!waited || admitted()) &&
             !(app && dev->g->share.owner[GPU_APP].failed) && dev->choose(id))
             result = selector == 1 ? dev->addMap(id, key, owner, a->scalarOutput, direct)
                                    : dev->dropMap(id, key, true);
@@ -1690,7 +1877,7 @@ IOReturn TVKGPUClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
         bool batch=dev->g->share.mode && desc, waited=false;
         if (batch) __atomic_add_fetch(&dev->queued[app],1,__ATOMIC_SEQ_CST);
         IOLockLock(dev->lock);
-        if (batch) {
+        if (batch && !dev->grace) {
             // Yield to the desktop except once per eight contended desktop turns.
             // The rival is already on its way to the lock, so the wait is short. A signal must not
             // end it: an abortable sleep would return at once each time and spin.
@@ -1701,6 +1888,12 @@ IOReturn TVKGPUClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
                 waited=true;
                 IOLockSleepDeadline(dev->lock,dev->g,mach_absolute_time()+delta,THREAD_UNINT);
             }
+        }
+        // With tvkhold the desktop never yields; the app's wait has its own limit.
+        // A look, and a WAIT, take no turn away from anyone.
+        if (app && q->op!=TVK_OP_WAIT && q->op!=TVK_OP_GET_INFO && q->op!=TVK_OP_SYSTEM)
+            waited|=dev->makeWay(id);
+        if (batch) {
             __atomic_sub_fetch(&dev->queued[app],1,__ATOMIC_SEQ_CST);
             dev->streak=app || !__atomic_load_n(&dev->queued[1],__ATOMIC_SEQ_CST) ? 0 : dev->streak+1;
             IOLockWakeup(dev->lock,dev->g,false);

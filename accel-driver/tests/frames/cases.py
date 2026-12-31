@@ -110,6 +110,7 @@ a_late_copy_that_fails_lets_go_and_off_means_copy_first
 a_late_copy_never_covers_a_swap_made_after_the_answer
 a_failing_late_copy_gives_way_to_the_next_picture
 a_failed_late_copy_is_tried_again
+the_light_goes_off_with_a_black_picture_and_comes_back
 """.split(),101):
         lib=load()
         result=lib.test(n)

@@ -187,6 +187,12 @@ public:
     // kIOReturnNotReady for screen transactions. NullMoth delivers the mode change by hand (nvrm-accel.cpp:597).
     TVKFlip flip;
     IOReturn pokeMachine(unsigned step) {
+        if (step == 10) { // the panel's light off for ten seconds, then on again whatever happens
+            tvkPanelPower(false);
+            IOSleep(10000);
+            tvkPanelPower(true);
+            return kIOReturnSuccess;
+        }
         if (step >= 20 && step < 25) return flip.step(step, OSDynamicCast(IOPCIDevice, card));
         if (!machine || !machine->getFramebufferCount()) return kIOReturnNotReady;
         IOLog("TVKAccel poke %u\n", step);

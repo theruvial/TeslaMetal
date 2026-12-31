@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // A stencil-only pass uses the low byte of D24/S8. Depth stays disabled.
 - (void)setStencilStoreAction:(MTLStoreAction)a{
-    VALIDATE((unresolved&512)&&a<=MTLStoreActionStore);
+    VALIDATE((unresolved&512)&&a<=(resolving&512?MTLStoreActionStoreAndMultisampleResolve:MTLStoreActionStore));
     unresolved&=~512u;
 }
 - (void)setStencilReferenceValue:(uint32_t)v{

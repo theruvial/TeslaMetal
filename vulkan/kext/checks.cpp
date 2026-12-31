@@ -31,6 +31,17 @@ static int signalled(int how) {
     if (logout) consoleOK=0;
     return THREAD_AWAKENED;
 }
+// Each sleep is one millisecond. The second one keeps the desktop drawing.
+static int oneLater(int) {
+    if (++spins>1000) __builtin_trap();
+    clockExtra+=1000000;
+    return THREAD_AWAKENED;
+}
+static int oneLaterDesktopBusy(int how) {
+    oneLater(how);
+    turnOf->quiet=mach_absolute_time();
+    return THREAD_AWAKENED;
+}
 int gpu_vm(gpu*){return 0;}
 int gpu_up(gpu*g){device=g;up++;return 0;}
 static unsigned resumed;
@@ -73,10 +84,23 @@ int gpu_sync(gpu*g){
 }
 int gpu_poll(gpu*g){return gpu_sync(g);}
 int gpu_fault(gpu*g,uint32_t){g->s.lost=1;return -1;}
+static int videoStarts, videoStops;
+static uint32_t videoSeen[3];
+int gpu_video_start(struct gpu*,const struct gpu_video_fw fw[3]){
+    ++videoStarts;
+    for(int i=0;i<3;i++) videoSeen[i]=fw[i].image[0]^fw[i].bytes;
+    return GPU_VIDEO_OK;
+}
+int gpu_video_stop(struct gpu*){++videoStops;return 0;}
 
 #define CHECK(c) do{if(!(c))return __LINE__;}while(0)
 #define HEADER(op,T) {TVK_MAGIC,TVK_ABI_VERSION,TVK_OP_##op,sizeof(T),0}
 static tvk_submit_req submit={HEADER(SUBMIT,tvk_submit_req)};
+// Sleep as macOS does it (2026-12-31): the message comes early, the power change when the machine really goes down.
+static void goSleep(TVKGPU *s){
+    sleepAction(s,nullptr,kIOMessageSystemWillSleep,s,nullptr,0);
+    s->setPowerState(0,nullptr);
+}
 extern "C" __declspec(dllexport) int check(){
     // Clean halves must not overwrite a newer device value. Dirty pairs
     // count both words, and a second scan sees only subsequent edits.
@@ -122,6 +146,22 @@ extern "C" __declspec(dllexport) int check(){
     uint64_t out[2]={};
     auto call=[&](unsigned sel=0){return c->externalMethod(sel,&a,nullptr,nullptr,nullptr);};
     tvk_buffer_create_req create={HEADER(BUFFER_CREATE,tvk_buffer_create_req),4096,4096,2};
+    {   // Video firmware: off without tvkvideo=1, exact size only, and nothing runs on a bad copy.
+        static uint32_t blob[(66048+50688+16128)/4];
+        blob[0]=1; blob[66048/4]=2; blob[(66048+50688)/4]=3;
+        Descriptor d={blob,sizeof blob,0,0,0};
+        auto load=[&](){a={}; a.scalarOutput=out; a.scalarOutputCount=1; a.structureInputDescriptor=&d;
+                        return c->externalMethod(3,&a,nullptr,nullptr,nullptr);};
+        CHECK(load()==kIOReturnNotPrivileged && !videoStarts);
+        videoArg=1;
+        d.n-=4; CHECK(load()==kIOReturnBadArgument && !videoStarts); d.n+=4;
+        d.shortRead=4; CHECK(load()==kIOReturnBadArgument && !videoStarts); d.shortRead=0;
+        out[0]=9; CHECK(!load() && videoStarts==1 && out[0]==GPU_VIDEO_OK);
+        CHECK(videoSeen[0]==(1u^66048) && videoSeen[1]==(2u^50688) && videoSeen[2]==(3u^16128));
+        a={}; a.scalarOutput=out; a.scalarOutputCount=1; out[0]=9;
+        CHECK(!c->externalMethod(3,&a,nullptr,nullptr,nullptr) && videoStops==1 && !out[0]);
+        videoArg=0; a={};
+    }
     tvk_buffer_reply bo={};
     a.structureInput=&create; a.structureInputSize=sizeof(create);
     a.structureOutput=&bo; a.structureOutputSize=sizeof(bo);
@@ -206,7 +246,7 @@ extern "C" __declspec(dllexport) int check(){
     CHECK(permit() && !mapping());
     CHECK(!c->clientDied() && !c->clientClose() && unmaps==2 && releases==1 && down==1);
     c->release();
-    sleepAction(s,nullptr,kIOMessageSystemWillSleep,s,nullptr,0);
+    goSleep(s);
     CHECK(s->newUserClient(task,nullptr,0,&c));
     s->stop(&pci);s->release();
     CHECK(!opens && !tasks && !allocated);
@@ -227,7 +267,11 @@ extern "C" __declspec(dllexport) int check(){
     auto client=device->s.active;
     panelAction(s,nullptr,kIOMessageDeviceWillPowerOff,s,nullptr,0);
     CHECK(!device->s.up && client);
+    // The message alone must not stop the chip: on the test Mac WindowServer drew for 90 more seconds and lost its device.
     sleepAction(s,nullptr,kIOMessageSystemWillSleep,s,nullptr,0);
+    CHECK(!device->s.up && !s->sleeping);
+    s->setPowerState(0,nullptr);
+    CHECK(s->sleeping);
     panelAction(s,nullptr,kIOMessageDeviceHasPoweredOn,s,nullptr,0);
     CHECK(!device->s.up && !resumed);
     sleepAction(s,nullptr,kIOMessageSystemHasPoweredOn,s,nullptr,0);
@@ -279,7 +323,7 @@ extern "C" __declspec(dllexport) int check(){
     CHECK(control(TVK_FULL_BACK,0,2) && thermalWrites==3);
     // Sleep puts it back and waking does not release it.
     CHECK(control(TVK_FULL_HALF,0,1));
-    sleepAction(s,nullptr,kIOMessageSystemWillSleep,s,nullptr,0);
+    goSleep(s);
     CHECK(divider==0x40400002);
     sleepAction(s,nullptr,kIOMessageSystemHasPoweredOn,s,nullptr,0);
     CHECK(control(TVK_FULL_STATE,0,2));
@@ -343,7 +387,7 @@ extern "C" __declspec(dllexport) int check(){
     look(4);
     CHECK(control(TVK_FULL_STATE,0,0));
     // Sleep puts it back, waking lifts it again only after new cool looks.
-    sleepAction(s,nullptr,kIOMessageSystemWillSleep,s,nullptr,0);
+    goSleep(s);
     look(20);
     CHECK(divider==0x40400002);
     sleepAction(s,nullptr,kIOMessageSystemHasPoweredOn,s,nullptr,0);
@@ -701,6 +745,21 @@ extern "C" __declspec(dllexport) int check(){
     regs[0x610a84/4]=1;
     CHECK(starts(false));
     regs[0x610a84/4]=0x100;
+    // The colour table may be on: only ours, on the first head, in one of its two places.
+    const auto lut=[&](uint32_t head,uint32_t on,uint32_t at,uint32_t memory){
+        regs[(0x610a28+head)/4]=regs[(0x610a24+head)/4]=on;
+        regs[(0x610a30+head)/4]=regs[(0x610a2c+head)/4]=at;
+        regs[(0x610c60+head)/4]=regs[(0x610c5c+head)/4]=memory;
+    };
+    lut(0,0xc0000000u,0x29000,0x636f7265); CHECK(starts(true));
+    lut(0,0xc0000000u,0x29010,0x636f7265); CHECK(starts(true));
+    lut(0,0xc0000000u,0x40000,0x636f7265); CHECK(starts(false)); // inside the arena
+    lut(0,0xc0000000u,0x29000,0x12345678); CHECK(starts(false)); // another memory object
+    lut(0,0x80000000u,0x29000,0x636f7265); CHECK(starts(false)); // another mode
+    lut(0,0,0x29000,0x636f7265); CHECK(starts(false));           // off, but the memory still named
+    lut(0,0,0,0);
+    lut(0x540,0xc0000000u,0x29000,0x636f7265); CHECK(starts(false)); // the second head stays off
+    lut(0x540,0,0,0);
     // Only the measured console at a known place, also behind BAR3, and only where the window is long enough.
     const char *why;
     TVKConsole seen={0xaf010000,1280,800,8192,32,{0xd0000000,0xce000000},{0x10000000,0x2000000}};
@@ -767,6 +826,7 @@ extern "C" __declspec(dllexport) int check(){
     for (int mode=1;mode<=2;mode++) {
         recoveryArg=1; shareArg=mode; desktopArg=consoleOK=showArg=1; sysArg=16;
         mbArg=64; uid=88;
+        holdArg=mode==2 ? 2 : 0;
         s=new TVKGPU;
         CHECK(s->start(&pci));
         IOUserClient *ws=nullptr,*other=nullptr;
@@ -783,6 +843,15 @@ extern "C" __declspec(dllexport) int check(){
         CHECK(s->newUserClient(task,nullptr,0,&other)==kIOReturnNotPrivileged);
         processName="Firefox GPU Helper"; // not on the list in this copy
         CHECK(s->newUserClient(task,nullptr,0,&other)==kIOReturnNotPrivileged);
+        // With sharing on, root is let in only as the video firmware loader, and only with tvkvideo=1.
+        uid=0; consoleOK=0; processName="tvk-metal-video";
+        CHECK(s->newUserClient(task,nullptr,0,&other)==kIOReturnNotPrivileged);
+        videoArg=1; processName="tvk-metal-videos";
+        CHECK(s->newUserClient(task,nullptr,0,&other)==kIOReturnNotPrivileged);
+        processName="tvk-metal-video";
+        CHECK(!s->newUserClient(task,nullptr,0,&other));
+        CHECK(!other->clientClose()); other->release();
+        videoArg=0; uid=501; consoleOK=1;
         processName="firefox";
         CHECK(s->newUserClient(task,nullptr,1,&other)==kIOReturnNotPrivileged);
         CHECK(!s->newUserClient(task,nullptr,0,&c));
@@ -812,6 +881,44 @@ extern "C" __declspec(dllexport) int check(){
             CHECK(c->externalMethod(0,&a,nullptr,nullptr,nullptr)==(gone?kIOReturnNotPrivileged:kIOReturnSuccess) && spins==1);
             sleepHook=nullptr; consoleOK=1;
         }
+        // tvkhold: the app stays off the chip while the desktop is between
+        // two batches of one picture, but never longer than 20 ms.
+        CHECK(s->grace==(holdArg ? 2000000u : 0u)); // off unless the boot argument asks
+        turnOf=s; s->grace=0; s->longest=20000000;
+        auto desktop=[&](){ uid=88; auto rc=invoke(ws,&create,sizeof create); uid=501; return rc==kIOReturnSuccess && !out[0]; };
+        auto held=[&](unsigned long long grace,int (*hook)(int)){
+            s->grace=0;
+            if (!desktop()) return 1000000u; // the desktop has the chip
+            s->grace=grace; s->quiet=mach_absolute_time();
+            spins=0; sleepHook=hook;
+            auto rc=invoke(c,&create,sizeof create);
+            sleepHook=nullptr;
+            return rc || out[0] ? 1000000u : spins;
+        };
+        // Only the end of the desktop's own batch starts a grace period.
+        CHECK(desktop()); s->quiet=0; device->pending=1; s->finish(true);
+        CHECK(s->quiet);
+        CHECK(!invoke(c,&create,sizeof create) && !out[0]);
+        s->quiet=0; device->pending=1; s->finish(true);
+        CHECK(!s->quiet);
+        CHECK(held(0,oneLater)==0);
+        unsigned waited=held(2000000,oneLater);
+        CHECK(waited>=2 && waited<=3); // one grace period
+        // A look asks the chip nothing, so it does not wait even while the desktop holds the turn.
+        CHECK(desktop()); s->grace=2000000; s->quiet=mach_absolute_time(); spins=0; sleepHook=oneLater;
+        a={}; a.scalarOutput=out; a.scalarOutputCount=1;
+        a.structureInput=&look; a.structureInputSize=sizeof look;
+        a.structureOutput=&info; a.structureOutputSize=sizeof info;
+        CHECK(!c->externalMethod(0,&a,nullptr,nullptr,nullptr) && !out[0] && !spins && !gpu_app(device));
+        sleepHook=nullptr;
+        waited=held(2000000,oneLaterDesktopBusy);
+        CHECK(waited>=19 && waited<=21); // a busy desktop cannot starve the app
+        spins=0; sleepHook=oneLaterDesktopBusy;
+        s->quiet=mach_absolute_time();
+        CHECK(!invoke(c,&create,sizeof create) && !out[0] && !spins); // the app has the turn already
+        CHECK(desktop() && !spins); // the desktop is never held
+        sleepHook=nullptr; s->grace=0;
+        CHECK(!invoke(c,&create,sizeof create) && !out[0]); // the app ends with the turn, as before
         consoleOK=0;
         CHECK(invoke(c,&create,sizeof create)==kIOReturnNotPrivileged);
         consoleOK=1;
@@ -833,7 +940,7 @@ extern "C" __declspec(dllexport) int check(){
         CHECK(tell(TVK_PRESENT_CPU)==kIOReturnError); // the switch failed, nothing is settled
         tlbFails=0;
         CHECK(!invoke(ws,&create,sizeof create) && !out[0] && !gpu_app(device));
-        sleepAction(s,nullptr,kIOMessageSystemWillSleep,s,nullptr,0);
+        goSleep(s);
         CHECK(!device->s.up);
         CHECK(!c->clientDied()); c->release();
         sleepAction(s,nullptr,kIOMessageSystemHasPoweredOn,s,nullptr,0);
@@ -848,6 +955,47 @@ extern "C" __declspec(dllexport) int check(){
         CHECK(!opens && !tasks && !allocated);
     }
     uid=shareArg=desktopArg=consoleOK=showArg=sysArg=mbArg=0;
+    // A real sleep leaves the chip cold (Wake.h). With tvkwake=1 it is put back and the chip side goes on.
+    {
+        static uint32_t before[0x400000];
+        for (unsigned i=0;i<0x400000;++i) before[i]=regs[i];
+        recoveryArg=1; wakeArg=1; regs[0x1540/4]=0xf7030003;
+        s=new TVKGPU;
+        CHECK(s->start(&pci) && !s->newUserClient(task,nullptr,0,&c));
+        a={}; a.structureInput=&create; a.structureInputSize=sizeof(create);
+        a.structureOutput=&bo; a.structureOutputSize=sizeof(bo);
+        a.scalarOutputCount=1; a.scalarOutput=out;
+        CHECK(!call() && !out[0]);
+        regs[0x61c080/4]=0xb98; regs[0x61c084/4]=0x5e8; regs[0x61c004/4]=1; regs[0x614104/4]=0x000d0125;
+        goSleep(s);
+        CHECK(!device->s.up);
+        const uint32_t units=regs[0x200/4];
+        regs[0x100e10/4]=regs[0x100e14/4]=0; regs[0x200/4]=0x40030000; regs[0x32f4/4]=0; regs[0x2604/4]=0x0f7b96f9;
+        regs[0x61c080/4]=regs[0x61c084/4]=0; regs[0x614104/4]=0x0007073a; regs[0x610a3c/4]=0xdae46fba;
+        regs[0x610b1c/4]=0xa8936614;
+        s->setPowerState(1,nullptr);
+        CHECK(!device->s.lost && device->s.up);
+        CHECK(regs[0x100e10/4]==GPU_PHYS>>12 && regs[0x614104/4]==0x000d0125 && regs[0x61c080/4]==0xb98);
+        CHECK((regs[0x200/4]&~(1u<<12))==(units&~(1u<<12)) && regs[0x61c084/4]==(0x5e8|1u<<31));
+        regs[0x610a3c/4]=0x636f7265; regs[0x610b1c/4]=0x03200500; regs[0x100e10/4]=GPU_PHYS>>12; regs[0x100e14/4]=0x10000;
+        c->clientClose(); c->release(); s->stop(&pci); s->release();
+        wakeArg=0;
+        for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
+    }
+    { // Nothing is written back unless it was saved going down, and only a cold chip counts as cold.
+        static struct Fake { uint32_t v=5; unsigned writes=0; uint32_t rd(uint32_t){return v;}
+            void wr(uint32_t,uint32_t){++writes;} void delay(unsigned){} } io;
+        TVKWake w;
+        CHECK(!w.cold(io));
+        w.save(io); CHECK(!w.cold(io) && !io.writes);
+        io.v=0; CHECK(w.cold(io));
+        static struct Rom { uint32_t where=0x00bf0009, window=7; uint32_t rd(uint32_t a){
+                return a==0x619f04?where:a==0x001700?window:a==0x700000?0x1234aa55:a; }
+            void wr(uint32_t a,uint32_t v){if(a==0x001700)window=v;} } rom;
+        static uint32_t image[TVKWake::Bios/4];
+        CHECK(TVKWake::bios(rom,image)==TVKWake::Bios && image[1]==0x700004 && rom.window==7);
+        rom.where=0x00bf0000; CHECK(!TVKWake::bios(rom,image)); // not enabled: nothing is touched
+    }
     // Last case deliberately pins the fake arena after a changed PTE.
     recoveryArg=1;
     s=new TVKGPU;
@@ -857,8 +1005,12 @@ extern "C" __declspec(dllexport) int check(){
     a.scalarOutputCount=1; a.scalarOutput=out;
     CHECK(!call() && !out[0]);
     sleepAction(s,nullptr,kIOMessageSystemWillSleep,s,nullptr,0);
+    CHECK(device->s.up && !s->parked && !call() && !out[0]); // the desktop goes on drawing until the power goes
+    a={}; a.structureInput=&create; a.structureInputSize=sizeof(create);
+    goSleep(s);
+    CHECK(!device->s.up);
     arenaWords[(GPU_PT-GPU_BASE)/4]^=1;
     sleepAction(s,nullptr,kIOMessageSystemHasPoweredOn,s,nullptr,0);
-    CHECK(device->s.lost && !device->s.up && resumed==2);
+    CHECK(device->s.lost && !device->s.up && resumed==3);
     return 0;
 }

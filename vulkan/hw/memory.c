@@ -123,6 +123,13 @@ int gpu_tlb(struct gpu *g)
     wr(g, CTRL, ctrl);
     if (rd(g, CTRL) != ctrl || unhealthy(g))
         return gpu_fault(g, CTRL);
+    /* nv50_vmm_flush: MSPDEC, MSPPP and MSVLD translate for themselves. */
+    static const uint32_t video[] = { 0x01, 0x08, 0x09 };
+    for (size_t i = 0; g->video_mc && i < sizeof(video) / sizeof(*video); i++) {
+        wr(g, INV, video[i] << 16 | 1);
+        if (gpu_wait(g, INV, 1, 0) || unhealthy(g))
+            return gpu_fault(g, INV);
+    }
     return 0;
 }
 

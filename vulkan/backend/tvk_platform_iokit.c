@@ -176,6 +176,43 @@ describe(tvk_dev_t dev, struct tvk_bo *bo, const struct tvk_buffer_reply *r)
    bo->tile_flags = r->kind << 8;
 }
 
+/* TVK_COUNT=1: once a second, and at a refusal, what this program holds in the kernel. A second program is refused at
+ * 256 objects or at its share of memory, and both come back as the same error (Firefox quit that way, 2026-12-31). */
+static void
+count_bo(const struct tvk_bo *bo, int by, int refused, uint64_t size)
+{
+   static int on = -1;
+   static _Atomic int n[3];
+   static _Atomic int64_t bytes[3];
+   static _Atomic uint64_t last;
+#if defined(TVK_FAKE_IOKIT) || defined(TVK_SYNTAX_ONLY)
+   on = 0;
+#else
+   if (on < 0) {
+      const char *v = getenv("TVK_COUNT");
+      on = v && !strcmp(v, "1");
+   }
+#endif
+   if (!on)
+      return;
+   int k = 0;
+   if (by) {
+      k = bo->domain == TVK_DOMAIN_SYSTEM ? 2 : bo->tile_flags ? 1 : 0;
+      n[k] += by;
+      bytes[k] += by * (int64_t)bo->size;
+   }
+   uint64_t now = tvk_io_now();
+   if (now - last < 1000000000ull && !refused)
+      return;
+   static _Atomic int told;
+   if (refused && told++ > 20)
+      return;
+   last = now;
+   fprintf(stderr, "TVKcount %s%d size %llu: linear %d %lld KiB, tiled %d %lld KiB, system %d %lld KiB\n",
+           refused ? "REFUSED " : "", refused, (unsigned long long)size, n[0], (long long)bytes[0] >> 10,
+           n[1], (long long)bytes[1] >> 10, n[2], (long long)bytes[2] >> 10);
+}
+
 int
 tvk_bo_new(tvk_dev_t dev, uint64_t size, uint32_t align, uint32_t domain,
            uint32_t tile_mode, uint32_t tile_flags, struct tvk_bo *bo)
@@ -194,6 +231,7 @@ tvk_bo_new(tvk_dev_t dev, uint64_t size, uint32_t align, uint32_t domain,
    int ret = request(dev, &q.hdr, &r, sizeof(r));
    if (!ret)
       describe(dev, bo, &r);
+   count_bo(bo, !ret, ret, size);
    return ret;
 }
 
@@ -323,8 +361,10 @@ tvk_bo_free(tvk_dev_t dev, struct tvk_bo *bo)
    int ret = request(dev, &q.hdr, NULL, 0);
    if (ret)
       fprintf(stderr, "tesla: buffer close failed (%d)\n", ret);
-   else
+   else {
+      count_bo(bo, -1, 0, 0);
       *bo = (struct tvk_bo){0};
+   }
 }
 
 int

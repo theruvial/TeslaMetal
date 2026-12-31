@@ -237,6 +237,10 @@ static void pointerStart() {
     pointerReady = panelLock && imageLock && spot && pointerCall && pointerPixels && shown;
     IOLog("TVKAccel pointer: %s\n", pointerReady ? "ready" : "no memory for it");
 }
+// ---- the panel's light (Panel.inc) ----
+static bool laterIdle();
+#include "Panel.inc"
+#include "Colour.inc"
 // With the desktop on the processor again, macOS draws the pointer itself.
 void tvkPointerConnect(bool on) {
     static TVKPointerSink sink = { pointerImage, pointerMove };
@@ -246,6 +250,21 @@ void tvkPointerConnect(bool on) {
     const IOReturn r = tvkScreen->callPlatformFunction(name, false, on && pointerReady ? &sink : nullptr, nullptr, nullptr, nullptr);
     name->release();
     IOLog("TVKAccel pointer: ours %d (0x%x)\n", on && pointerReady, r);
+    colourConnect(tvkScreen, on);
+    // The same for the panel's light. An older screen driver answers "unsupported", and the light then stays on.
+    if (!panelCall) panelCall = thread_call_allocate(panelWork, nullptr);
+    const OSSymbol *light = OSSymbol::withCString("TVKPanelPower");
+    if (!light) return;
+    if (!on) tvkPanelPower(true); // nobody could turn it on again later
+    const IOReturn p = tvkScreen->callPlatformFunction(light, false, on && panelCall ? reinterpret_cast<void *>(&tvkPanelPower) : nullptr, nullptr, nullptr, nullptr);
+    light->release();
+    // And its brightness (2026-12-31). A screen driver without tvkbright=1 answers "unsupported".
+    if (const OSSymbol *level = OSSymbol::withCString("TVKPanelLevel")) {
+        tvkScreen->callPlatformFunction(level, false, on && panelCall ? reinterpret_cast<void *>(&tvkPanelBrightness) : nullptr,
+                                        nullptr, nullptr, nullptr);
+        level->release();
+    }
+    IOLog("TVKAccel panel: light follows macOS %d (0x%x)\n", on && panelCall, p);
 }
 // The processor's own picture is going to the panel: there is no clean copy to repaint the pointer from.
 static void panelTaken() {

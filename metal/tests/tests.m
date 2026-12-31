@@ -5,6 +5,7 @@
 #include <unistd.h>
 #import <dispatch/dispatch.h>
 #include "reference.h"
+#include "imports.h"
 #import <IOSurface/IOSurface.h>
 extern id<MTLDevice> TVKMetalCreateDevice(void);
 
@@ -509,7 +510,8 @@ static int clear_shared(id<MTLCommandQueue> q,id<MTLTexture> t,int imported)
         if (memcmp(p+y*row+x*4,(uint8_t[]){255,0,0,255},4)) ok=0;
     if (IOSurfaceUnlock(s,kIOSurfaceLockReadOnly,NULL)) ok=0;
     [cmd waitUntilCompleted];
-    return ok&&!cmd.error&&[(id<TVImportProbe>)t hasSurfaceImport]==imported;
+    // imported<0 checks the pixels only and leaves the import to the caller.
+    return ok&&!cmd.error&&(imported<0||[(id<TVImportProbe>)t hasSurfaceImport]==imported);
 }
 static int readback_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
 {
@@ -519,6 +521,11 @@ static int readback_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
     for (int i=0;i<9;i++) {
         if (i==8&&!clear_shared(q,t[0],direct)) return 0;
         t[i]=store_target(d,256);
+        if (!i) {
+            if (!clear_shared(q,t[0],-1)) return 0;
+            direct=expect_import(!direct,geteuid(),[(id<TVImportProbe>)t[0] hasSurfaceImport]);
+            if (!direct) fprintf(stderr,"readback: no surface import here, checking the copy path\n");
+        }
         if (!clear_shared(q,t[i],direct)) return 0;
     }
     // Touching zero should evict one when the ninth import arrives.
@@ -769,6 +776,13 @@ static int resume_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
 static int small_buffers_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
 {
     enum { COUNT=1500, WORDS=25 };
+    // A buffer says the storage it was asked for. Apple's OpenGL never used its private ones twice when ours all said
+    // shared, and Firefox ran out of kernel buffers (2026-12-31).
+    id<MTLBuffer> hidden=[d newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> managed=[d newBufferWithLength:4096 options:MTLResourceStorageModeManaged];
+    id<MTLBuffer> plain=[d newBufferWithLength:8192 options:0];
+    if(hidden.storageMode!=MTLStorageModePrivate||hidden.contents||managed.storageMode!=MTLStorageModeManaged||
+       !managed.contents||plain.storageMode!=MTLStorageModeShared||!plain.contents)return 0;
     for(unsigned round=0;round<2;round++)@autoreleasepool{
         NSMutableArray *all=[NSMutableArray array];
         id<MTLBuffer> out=[d newBufferWithLength:COUNT*WORDS*4 options:0];
@@ -811,7 +825,7 @@ int main(int argc,char **argv)
             {"constants",constants_probe},{"handoff",handoff_probe},{"heaps",heaps_probe},{"events",events_probe},{"commands",commands_probe},
             {"passes",passes_probe},{"blits",blits_probe},
             {"views",views_probe},{"faces",faces_probe},{"alpha",alpha_probe},
-            {"stencil",stencil_probe},{"samplers",samplers_probe},{"formats",formats_probe}
+            {"stencil",stencil_probe},{"samplers",samplers_probe},{"formats",formats_probe},{"bc",bc_probe},{"msaa",msaa_probe},{"more_formats",more_formats_probe}
         };
         for(unsigned i=0;argc==2&&i<sizeof extra/sizeof *extra;i++)if(!strcmp(argv[1],extra[i].name)){
             id<MTLDevice> d=TVKMetalCreateDevice();

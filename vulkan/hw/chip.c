@@ -7,6 +7,7 @@
  * Source hashes and notices accompany the generated data below.
  */
 #include "tvk_hw.h"
+#include "video.h"
 #include "chip-nvaf.inc"
 
 #define COUNT(a) (sizeof(a)/sizeof((a)[0]))
@@ -173,6 +174,7 @@ int gpu_context(struct gpu *g)
 int gpu_down(struct gpu *g)
 {
     if (!g->s.up || g->s.lost || g->s.bound || g->pending) return -1;
+    if (gpu_video_stop(g)) return gpu_fault(g,0x133);
     if ((rd(g,MC)&GR)!=GR || rd(g,0x2600) || rd(g,0x2604) || rd(g,0x32ec) ||
         (rd(g,0x40032c)&0x80000000) || (rd(g,0x400330)&0x80000000) ||
         idle(g) || !gr_ok(g,1)) return gpu_fault(g,0x130);
@@ -196,6 +198,8 @@ int gpu_restart(struct gpu *g, uint64_t ref)
     uint64_t cookie;
     if (g->shutdown || !g->recover || g->s.level != 3 || !g->s.active)
         return -1;
+    /* The checks below want the power register without the video engines. */
+    if (gpu_video_stop(g)) return -1;
     if (g->s.bound) {
         if (!g->s.up || !ref || ref != g->ref || rd(g,0)!=0x0af000a2 ||
             rd(g,MC)!=(0xc0912111u|GR) || rd(g,0x1540)!=UNITS ||

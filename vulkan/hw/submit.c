@@ -5,7 +5,7 @@
  * regsnv04.h, cl006c.h and cl826f.h.
  * SPDX-License-Identifier: MIT
  */
-#include "tvk_hw.h"
+#include "video.h"
 
 enum {
     IB_GET = 0xc02088, IB_PUT = 0xc0208c, IB_COUNT = 1024,
@@ -159,6 +159,17 @@ static uint32_t prefix(struct gpu *g, uint32_t slot)
         const struct tvk_engine_object *o = g->bindings + i;
         const uint32_t *more = 0;
         uint32_t sub = 3, n = 0;
+        const int e = gpu_video_unit(o->oclass);
+        if (e >= 0) {
+            /* nv98_video.c: bind, then every memory handle is the VM object. */
+            const struct gpu_video_unit *u = gpu_video_units + e;
+            st(g, at, SET(u->sub, 0u, 1u));
+            st(g, at + 4, o->handle);
+            st(g, at + 8, SET(u->sub, 0x180u, u->dmas));
+            for (uint32_t j = 0; j < u->dmas; ++j) st(g, at + 12 + 4 * j, 0xbeef0201u);
+            at += 12 + 4 * u->dmas;
+            continue;
+        }
         if (o->oclass == TVK_CLASS_2D) sub = 4, more = flat, n = sizeof flat / 4;
         else if (o->oclass == TVK_CLASS_M2MF) sub = 5, more = copy, n = sizeof copy / 4;
         else if (o->oclass == TVK_CLASS_COMPUTE) sub = 6, more = compute, n = sizeof compute / 4;
@@ -183,6 +194,7 @@ int gpu_submit(void *ctx, uint64_t cookie, uint64_t seq,
         !buffers || !count || count > TVK_MAX_SUBMIT_BUFFERS ||
         !push || !n || n > TVK_MAX_PUSHES)
         return -1;
+    if (gpu_video_bound(g) && !g->video_mc) return -1; /* the engines are off */
     /* Core resolved the client's handles, access flags and buffer bounds.
      * Enforce hardware limits again before touching even an unpublished IB. */
     for (uint32_t i = 0; i < n; ++i) {
@@ -220,6 +232,10 @@ static uint32_t waiting_for(struct gpu *g)
     if (rd(g, 0x3210) != rd(g, 0x3270)) return 0x3270;
     for (unsigned i = 0; i < sizeof idle / sizeof idle[0]; ++i)
         if (rd(g, idle[i])) return idle[i];
+    /* The marker passes once the queue has taken the methods; a video engine may still be at work. */
+    for (uint32_t e = 0, held = g->video_mc ? gpu_video_bound(g) : 0; e < 3; ++e)
+        if (held & 1u << e && rd(g, gpu_video_units[e].base + 0x04c) != g->video_idle[e])
+            return gpu_video_units[e].base + 0x04c;
     return wrong ? GPU_SEM : 0;
 }
 
@@ -248,6 +264,15 @@ static int sample(struct gpu *g)
         if (gpu_app(g) && reason==GPU_SEM) {
             g->share.owner[GPU_APP].failed=1;
             return 0;
+        }
+        /* A hung video engine: switch the engines off and fail only the app that used them.
+         * A stalled queue still needs the channel reset, which gpu_poll does for these. */
+        if (gpu_app(g) && g->video_mc && gpu_video_bound(g)) {
+            gpu_video_kill(g);
+            if (reason != IB_GET && reason != 0x3270) {
+                g->share.owner[GPU_APP].failed=1;
+                return 0;
+            }
         }
         return gpu_fault(g, reason);
     }

@@ -5,9 +5,45 @@ ROOT = Path(__file__).resolve().parents[1]
 CC = Path(os.environ.get("CLANG_BIN", "C:/Program Files/LLVM/bin")) / "clang++.exe"
 SOURCE = r'''
 #include "Places.h"
+#include "Panel.h"
+#include <map>
 #include <assert.h>
 #include <vector>
+struct Chip { std::map<uint32_t, uint32_t> r; unsigned writes = 0;
+    uint32_t rd(uint32_t a) { return r.count(a) ? r[a] : 0; }
+    void wr(uint32_t a, uint32_t v) { r[a] = v; ++writes; } };
+void light() {
+    Chip c; TVKPanelLight l;
+    // nothing_is_written_when_no_output_drives_a_light
+    assert(!l.off(c) && !l.on(c) && !c.writes);
+    // the_light_goes_off_and_comes_back_at_the_same_level
+    c.r[0x61c880] = 0x5000; c.r[0x61c884] = 0x40002000;
+    assert(l.off(c) == 1 && c.r[0x61c884] == 0xc0000000u && c.writes == 1);
+    assert(!l.off(c) && c.writes == 1); // off_twice_does_not_forget_the_level
+    assert(l.on(c) == 1 && c.r[0x61c884] == 0xc0002000u && !l.on(c) && c.writes == 2);
+    // a_chip_that_does_not_answer_or_a_strange_level_is_left_alone
+    c.r[0x61c884] = 0x6000; assert(!l.off(c)); c.r[0x61c884] = ~0u; assert(!l.off(c) && c.writes == 2);
+}
+void brightness() {
+    // the_slider_follows_the_duty_squared_and_never_goes_black_above_zero
+    assert(tvkDuty(0, 0xb98) == 0 && tvkDuty(1, 0xb98) == (0xb98 >> 7) && tvkDuty(128, 0xb98) == 747);
+    // macOS_restores_at_most_255_so_that_has_to_be_full_light
+    assert(tvkDuty(255, 0xb98) == 0xb98 && tvkDuty(9999, 0xb98) == 0xb98);
+    for (uint32_t s = 32; s <= 255; ++s) assert(tvkSlider(tvkDuty(s, 0xb98), 0xb98) + 1 >= s && tvkSlider(tvkDuty(s, 0xb98), 0xb98) <= s);
+    assert(tvkSlider(0, 0xb98) == 0 && tvkSlider(0xb98, 0xb98) == 255 && tvkSlider(5, 0) == 255);
+    Chip c; TVKPanelLight l;
+    assert(!l.set(c, 128) && !c.writes); // no_light_there_nothing_written
+    c.r[0x61c080] = 0xb98; c.r[0x61c084] = 0x5e8;
+    assert(l.set(c, 128) && c.r[0x61c084] == (0x80000000u | 747));
+    // a_brightness_chosen_while_the_display_sleeps_comes_with_the_wake
+    l.off(c); assert((c.r[0x61c084] & 0xffffff) == 0);
+    const unsigned writes = c.writes;
+    assert(l.set(c, 255) && c.writes == writes);
+    assert(l.on(c) == 1 && c.r[0x61c084] == (0x80000000u | 0xb98));
+}
 int main() {
+    brightness();
+    light();
     // every_pixel_has_its_own_place_inside_the_picture
     std::vector<bool> used(0x640000 / 4);
     for (unsigned y = 0; y < 800; ++y) for (unsigned x = 0; x < 1280; ++x) {
