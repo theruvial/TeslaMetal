@@ -352,6 +352,60 @@ static void test_a_desktop_page_fault_fails_its_batch_and_leaves_the_app(void) {
     hw.inject=NONE; draw(1);
     CHECK(!gpu_sync(&dev) && hw.draws==1);
 }
+static void fault_and_recover(unsigned role) {
+    page_fault_by(role);
+    draw(role);
+    CHECK(!gpu_sync(&dev) && !dev.s.lost);
+    hw.inject=NONE;
+}
+static void test_a_fourth_page_fault_within_a_minute_is_fatal(void) {
+    setup(1); dev.recover=1;
+    prepare(0); prepare(1);
+    fault_and_recover(1); /* one count for both owners */
+    fault_and_recover(0);
+    fault_and_recover(0);
+    CHECK(dev.resets==3);
+    page_fault_by(0); draw(0);
+    CHECK(gpu_sync(&dev)<0 && dev.s.lost && dev.s.reason==0x100c90 && dev.resets==3);
+}
+static void test_the_reset_limit_is_a_sliding_minute(void) {
+    setup(1); dev.recover=1;
+    prepare(0); prepare(1);
+    fault_and_recover(0);
+    hw.ns+=30000000000ull;
+    fault_and_recover(0);
+    fault_and_recover(0);
+    hw.ns+=30000000000ull; /* the first is now a minute old, the other two are not */
+    fault_and_recover(0);
+    CHECK(dev.resets==4);
+    page_fault_by(0); draw(0);
+    CHECK(gpu_sync(&dev)<0 && dev.s.lost && dev.resets==4);
+}
+static void test_sleep_and_wake_after_a_reset(void) {
+    for (unsigned role=0; role<2; ++role) {
+        setup(1); dev.recover=1;
+        prepare(0); prepare(1);
+        draw(1-role); CHECK(!gpu_sync(&dev));
+        fault_and_recover(role);
+        CHECK(!power(&dev,&d,image,0) && !hw.bind && !dev.pending);
+        CHECK(!power(&dev,&d,image,1) && !dev.s.lost);
+        draw(0); CHECK(!gpu_sync(&dev));
+        CHECK(d.owner[1].failed==(role==1));
+        if (!role) { draw(1); CHECK(!gpu_sync(&dev)); }
+        CHECK(!dev.s.lost && dev.resets==1);
+    }
+}
+static void test_sleep_while_the_faulting_batch_is_still_running(void) {
+    setup(1); dev.recover=1;
+    prepare(0); prepare(1);
+    page_fault_by(1);
+    draw(1);
+    CHECK(!power(&dev,&d,image,0) && !dev.s.lost && dev.resets==1 && d.owner[1].failed);
+    hw.inject=NONE;
+    CHECK(!power(&dev,&d,image,1));
+    draw(0);
+    CHECK(!gpu_sync(&dev) && !dev.s.lost);
+}
 static void test_only_the_desktop_maps_show_pages(void) {
     setup(1); dev.show_slots=1;
     prepare(0); prepare(1);
@@ -478,6 +532,10 @@ int main(void) {
     test_a_page_fault_from_another_channel_stays_fatal();
     test_a_trap_outside_memory_stays_fatal();
     test_a_desktop_page_fault_fails_its_batch_and_leaves_the_app();
+    test_a_fourth_page_fault_within_a_minute_is_fatal();
+    test_the_reset_limit_is_a_sliding_minute();
+    test_sleep_and_wake_after_a_reset();
+    test_sleep_while_the_faulting_batch_is_still_running();
     test_late_unmap_reaps_only_the_original_clients_page();
     test_scatter_padding_counts_and_system_quota_is_separate();
     test_sleep_preserves_both_owners_or_rejects_a_changed_table();
