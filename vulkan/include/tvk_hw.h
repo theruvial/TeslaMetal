@@ -96,6 +96,7 @@ struct gpu {
  uint32_t private_offset, restoring;
  struct gpu_io io;
  struct gpu_status s;
+ uint32_t vm_fault[6]; /* the chip's page fault record at the last loss, zero without one */
  struct tvk_core core;
  struct tvk_client clients[4];
  struct tvk_object objects[1024];
@@ -190,6 +191,7 @@ int gpu_flush(struct gpu*);
 int gpu_preflight(struct gpu*);
 int gpu_sync(struct gpu*);
 int gpu_restart(struct gpu *, uint64_t);
+void gpu_vm_record(struct gpu *);
 int gpu_up(struct gpu*);
 int gpu_down(struct gpu*);
 int gpu_context(struct gpu*);

@@ -296,6 +296,62 @@ static void test_app_hang_resets_before_the_desktop_returns(void) {
     hw.inject=NONE; draw(0);
     CHECK(!gpu_sync(&dev) && hw.draws==1);
 }
+/* The fault record as the chip fills it: the channel's instance in words 1 and 2. */
+static void page_fault_by(unsigned role) {
+    uint32_t inst=(GPU_INST+role*BANK_BYTES)>>12;
+    hw.record[1]=inst&0xffff; hw.record[2]=inst>>16;
+    hw.record[3]=0x5000; hw.record[4]=0x3000; hw.record[5]=0;
+    hw.inject=MMU;
+}
+static void test_an_app_page_fault_costs_only_the_app(void) {
+    setup(1); dev.recover=1;
+    prepare(0); prepare(1);
+    page_fault_by(1);
+    draw(1);
+    CHECK(!gpu_sync(&dev) && !dev.s.lost && dev.resets==1);
+    CHECK(d.owner[1].failed && d.owner[1].resets==1 && !d.owner[0].resets);
+    CHECK(dev.vm_fault[3]==0x5000 && !(hw.regs[0x100c90/4]&0x80000000u));
+    hw.inject=NONE; draw(0);
+    CHECK(!gpu_sync(&dev) && hw.draws==1 && !dev.s.lost);
+}
+static void test_a_page_fault_with_unit_traps_is_acknowledged_whole(void) {
+    setup(1); dev.recover=1;
+    prepare(0); prepare(1);
+    page_fault_by(1);
+    draw(1);
+    hw.regs[0x400100/4]=0x200000; hw.regs[0x400108/4]=0x002|0x100;
+    hw.regs[0x406800/4]=0x80000002;
+    CHECK(!gpu_sync(&dev) && !dev.s.lost && dev.resets==1 && d.owner[1].failed);
+    CHECK(!hw.regs[0x400108/4] && !(hw.regs[0x406800/4]&0x7fffffff));
+    hw.inject=NONE; draw(0);
+    CHECK(!gpu_sync(&dev) && hw.draws==1);
+}
+static void test_a_page_fault_from_another_channel_stays_fatal(void) {
+    setup(1); dev.recover=1;
+    prepare(0); prepare(1);
+    page_fault_by(0); /* the desktop's channel, while the app's is running */
+    draw(1);
+    CHECK(gpu_sync(&dev)<0 && dev.s.lost && dev.s.reason==0x100c90 && !dev.resets);
+    CHECK(hw.regs[0x100c90/4]&0x80000000u);
+}
+static void test_a_trap_outside_memory_stays_fatal(void) {
+    setup(1); dev.recover=1;
+    prepare(0); prepare(1);
+    page_fault_by(1);
+    draw(1);
+    hw.regs[0x400100/4]=0x200000; hw.regs[0x400108/4]=0x001; /* DISPATCH */
+    CHECK(gpu_sync(&dev)<0 && dev.s.lost && !dev.resets);
+}
+static void test_a_desktop_page_fault_fails_its_batch_and_leaves_the_app(void) {
+    setup(1); dev.recover=1;
+    prepare(0); prepare(1);
+    page_fault_by(0);
+    draw(0);
+    CHECK(!gpu_sync(&dev) && !dev.s.lost && dev.resets==1);
+    CHECK(d.owner[0].resets==1 && !d.owner[1].failed);
+    hw.inject=NONE; draw(1);
+    CHECK(!gpu_sync(&dev) && hw.draws==1);
+}
 static void test_only_the_desktop_maps_show_pages(void) {
     setup(1); dev.show_slots=1;
     prepare(0); prepare(1);
@@ -417,6 +473,11 @@ int main(void) {
     test_an_early_fence_cannot_release_the_ring();
     test_app_hang_resets_before_the_desktop_returns();
     test_an_app_mmu_fault_is_reported_before_desktop_rebind();
+    test_an_app_page_fault_costs_only_the_app();
+    test_a_page_fault_with_unit_traps_is_acknowledged_whole();
+    test_a_page_fault_from_another_channel_stays_fatal();
+    test_a_trap_outside_memory_stays_fatal();
+    test_a_desktop_page_fault_fails_its_batch_and_leaves_the_app();
     test_late_unmap_reaps_only_the_original_clients_page();
     test_scatter_padding_counts_and_system_quota_is_separate();
     test_sleep_preserves_both_owners_or_rejects_a_changed_table();

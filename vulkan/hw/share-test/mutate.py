@@ -28,6 +28,11 @@ mutants=[
  ('priority inversion','include/tvk_hw.h','app ? streak<8 : streak>=8','app ? streak>=8 : streak<8'),
  ('import in mode one',dispatch,'d->mode != 2) return TVK_E_PERM;', 'd->mode == 0) return TVK_E_PERM;'),
  ('wake ignores second table',dispatch,'i<2*d->stride/4','i<d->stride/4'),
+ ('page faults stay fatal','hw/submit.c','if (g->s.reason == 0x100c90) {','if (0) {'),
+ ('any channel is ours','hw/submit.c','return inst == gpu_private(g, GPU_INST) >> 12;','return inst != 1 + gpu_private(g, GPU_INST);'),
+ ('any trap is memory','hw/submit.c','(trap & ~(uint32_t)MEMORY_TRAPS)','0'),
+ ('page fault left unacknowledged','hw/chip.c','if (vm&0x80000000) wr(g,0x100c90,vm);','(void)vm;'),
+ ('traps left standing','hw/chip.c','        trap_ack(g);','        (void)trap_ack;'),
  ('watchdog doubled','hw/submit.c','WATCHDOG_NS = 1000000000','WATCHDOG_NS = 2000000000'),
 ]
 run(root)

@@ -20,6 +20,7 @@ struct chip {
  uint64_t ns;
  FILE *trace;
  enum injection inject;
+ uint32_t record[8]; /* the page fault words behind 0x100c94 */
 };
 extern struct chip hw;
 extern struct gpu dev;

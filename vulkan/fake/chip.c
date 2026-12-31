@@ -15,6 +15,7 @@ static uint32_t read_reg(void *p,uint32_t a) {
  extern unsigned reads;
  ++reads;
 #endif
+ if (a==0x100c94) return hw.record[R(FAULT)>>24&7];
  return R(a);
 }
 
@@ -71,6 +72,8 @@ static void write_reg(void *p,uint32_t a,uint32_t v) {
    assert(v<=1 && R(0x32f4)==0x4062);
    if (v) assert(hw.bind && *phys(R(0x32f4)<<12)==1);
    break;
+ case 0x100c90: /* bit 31 stays until a 1 is written to it */
+   v=(v&0x7fffffff)|(v>>31 ? 0 : R(a)&0x80000000); break;
  case 0x1100: case 0x2100: case 0x400100: case 0x400108:
    R(a)&=~v; return;
  case 0x400324: hw.uploads=v; break;
