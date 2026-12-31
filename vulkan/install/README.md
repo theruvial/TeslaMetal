@@ -1,4 +1,4 @@
-# TVKGPU 1.3.28 on MacBook7,1
+# TVKGPU 1.3.32 on MacBook7,1
 
 Use a spare MacBook7,1 with macOS 12.7.6. A bug can crash the Mac.
 The driver accepts unchecked GPU commands. A program with access could
@@ -9,6 +9,16 @@ Keep a separate way to boot with `tvkoff=1` and a way to reach the disk
 from recovery. That boot argument stops the driver from starting. The
 extension may still be loaded. After a device loss, restart with the driver
 disabled before changing anything.
+
+## Experimental sharing in 1.3.32
+
+Leave tvkshare absent for the original single-client behavior. With tvkgpu=3,
+tvkdesktop=1 and a working tvksys allocation, tvkshare=1 reserves a second
+VM for one named console app. Mode 2 also permits caller-task imports.
+Do not combine with tvkconsole. Type 1 is disabled while sharing. The
+matching accelerator and plug-in check TVKShare before admitting firefox.
+Keep this off until hardware isolation and power transitions are verified.
+Remove tvkshare and reboot to revert.
 
 ## Normal install or upgrade
 
@@ -21,8 +31,8 @@ bash vulkan/install/manage.sh upgrade
 
 The preview just prints the plan. For a first install use `install` in
 place of `upgrade` in both commands that run `manage.sh`. First install
-requires no installed or loaded TVKGPU. Upgrade requires **1.3.21** on
-disk. If TVKGPU is loaded, it must also be 1.3.21.
+requires no installed or loaded TVKGPU. Upgrade requires **1.3.28** on
+disk. If TVKGPU is loaded, it must also be 1.3.28.
 
 ```bash
 sudo bash vulkan/install/manage.sh upgrade --apply
@@ -31,12 +41,12 @@ sudo bash vulkan/install/manage.sh upgrade --apply
 Apply checks the Mac model, OS, bundle ID, signature and staged version.
 The build uses an ad hoc signature. This check can't tell you who made it.
 The script stages a root-owned copy under `/Library`. For upgrades it moves
-the old bundle to a new `/Library/TVKGPU-backup-1.3.21.XXXXXXXX/` directory.
+the old bundle to a new `/Library/TVKGPU-backup-1.3.28.XXXXXXXX/` directory.
 **Save the printed path.** If the replacement rename fails, the script
 tries to put the old bundle back.
 
-With 1.3.21 running, the script changes files on disk only. Otherwise it
-requests a load. A failed load can leave 1.3.28 installed. Check the files
+With 1.3.28 running, the script changes files on disk only. Otherwise it
+requests a load. A failed load can leave 1.3.32 installed. Check the files
 before trying again. The scripts never unload the running driver, change
 boot settings or restart the Mac.
 
@@ -48,7 +58,7 @@ install have not been verified with these public scripts.
 ## Test machine only
 
 `swap-kext.sh` is a separate way to replace an installed 1.2.0, 1.3.0,
-1.3.1, 1.3.2, 1.3.3, 1.3.4, 1.3.5, 1.3.6, 1.3.7, 1.3.8, 1.3.9, 1.3.13 or 1.3.21 on a dedicated test Mac. **SIP bit `0x200` turns off user
+1.3.1, 1.3.2, 1.3.3, 1.3.4, 1.3.5, 1.3.6, 1.3.7, 1.3.8, 1.3.9, 1.3.13, 1.3.21, 1.3.27 or 1.3.28 on a dedicated test Mac. **SIP bit `0x200` turns off user
 approval for kernel extensions across the machine.** Software with install
 privileges could load a malicious extension without an approval prompt.
 That code could read or change any memory and take control of the Mac.
@@ -66,7 +76,7 @@ sudo bash vulkan/install/swap-kext.sh --apply
 The first command previews the plan. Apply saves the old bundle and
 `AuxiliaryKernelExtensions.kc` in the printed backup directory. It replaces
 the bundle and uses `kmutil` to build a new auxiliary collection. It requests
-only `org.thea.TVKGPU` and checks for one entry with version 1.3.28.
+only `org.thea.TVKGPU` and checks for one entry with version 1.3.32.
 Other third-party extensions may be absent from the new collection.
 Do not use it if you need them to boot. It attempts to restore the old
 files on failure. Power loss can interrupt either script.
@@ -80,7 +90,7 @@ before running the [driver tests](../../README.md#running).
 kmutil showloaded | grep -F org.thea.TVKGPU
 ```
 
-Expect one match with `(1.3.28)`. If it is missing or different, stop.
+Expect one match with `(1.3.32)`. If it is missing or different, stop.
 Keep the backup. Use the disabled boot entry or recovery to inspect the
 installed files. To move a bundle aside when TVKGPU is **unloaded**, run
 

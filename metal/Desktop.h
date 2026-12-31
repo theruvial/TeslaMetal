@@ -22,9 +22,11 @@ static inline void tvRows(void *dst,size_t dstPitch,const void *src,size_t srcPi
 // Metal uses a top-left origin. Vulkan receives the lower edge and negative height.
 static inline int tvViewport(double x,double y,double w,double h,double nearZ,double farZ,
                              double low,double high,double maxW,double maxH){
-    return w>0 && h>0 && w<=maxW && h<=maxH && x>=low && y>=low &&
-        x+w<=high && y+h<=high && nearZ>=0 && nearZ<=1 && farZ>=0 && farZ<=1 &&
-        (float)w>0 && (float)h>0;
+    // A negative height turns the picture over. Apple's OpenGL sets (0, 720, 1280, -720), 2026-12-30.
+    double top=h<0?y+h:y,tall=h<0?-h:h;
+    return w>0 && tall>0 && w<=maxW && tall<=maxH && x>=low && top>=low &&
+        x+w<=high && top+tall<=high && nearZ>=0 && nearZ<=1 && farZ>=0 && farZ<=1 &&
+        (float)w>0 && (float)tall>0;
 }
 
 // Import whole caller-owned pages only. Keep oversized pitches on the row path.

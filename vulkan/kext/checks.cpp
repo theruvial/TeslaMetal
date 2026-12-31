@@ -16,6 +16,21 @@ int gpu_show(gpu *g,uint64_t va,uint32_t mode,uint32_t slot) {
     return 0;
 }
 int gpu_preflight(gpu*){return 0;}
+int gpu_build_directory(gpu*){return 0;}
+int gpu_fifo_clean(gpu*){return 0;}
+static int tlbFails;
+int gpu_tlb(gpu*){return tlbFails;}
+static TVKGPU *turnOf;
+static unsigned spins;
+static bool logout;
+// The desktop is queued ahead, and a signal ends every sleep that allows it.
+static int signalled(int how) {
+    if (++spins>1000) __builtin_trap();
+    if (how==THREAD_ABORTSAFE) return THREAD_INTERRUPTED;
+    turnOf->queued[GPU_DESKTOP]=0;
+    if (logout) consoleOK=0;
+    return THREAD_AWAKENED;
+}
 int gpu_vm(gpu*){return 0;}
 int gpu_up(gpu*g){device=g;up++;return 0;}
 static unsigned resumed;
@@ -524,7 +539,10 @@ extern "C" __declspec(dllexport) int check(){
     frontWords[1]=0x80<<10;
     frontWords[0x80/4]=0x10002;
     frontWords[0x84/4]=0xfffffff;
-    for(unsigned death=0;death<3;++death) {
+    // Rounds 3 to 5 again with chip sharing on: the desktop must not notice.
+    for(unsigned round=0;round<6;++round) {
+        const unsigned death=round%3;
+        shareArg=recoveryArg=round/3;
         uid=88;
         s=new TVKGPU;
         CHECK(s->start(&pci) && !s->newUserClient(task,nullptr,0,&c));
@@ -596,7 +614,13 @@ extern "C" __declspec(dllexport) int check(){
         CHECK(!send(ready));
         ++begin.generation;++publish.generation;
         CHECK(!send(begin) && send(ready)==TVK_E_NOENT && draw());
+        // An app hung and was reset meanwhile. The desktop's picture is whole.
+        if (shareArg) {
+            ++device->resets;
+            ++device->share.owner[GPU_APP].resets;
+        }
         CHECK(pipe()==kIOReturnBusy && !send(publish));
+        if (shareArg) CHECK(pipe()==kIOReturnSuccess && shows==written+2);
         src[0]=0x44332211;
         if (death==2) {
             ++begin.generation;
@@ -611,6 +635,7 @@ extern "C" __declspec(dllexport) int check(){
         s->stop(&pci);s->release();
         CHECK(!opens && !tasks && !allocated && !pinned);
     }
+    shareArg=recoveryArg=0;
     showArg=desktopArg=mbArg=sysArg=importArg=0;
     frontWords[0]=frontWords[1]=0;
     // tvkboot=1: the firmware's console is the proof while the picture stands still.
@@ -736,6 +761,90 @@ extern "C" __declspec(dllexport) int check(){
     CHECK(startsWithMemory(false));
     registryCase=0;
     sysArg=sysBefore;
+    // Both clients use the real externalMethod dispatch. Test admission
+    // again on an open connection, and keep import tied to the caller.
+    for (int mode=1;mode<=2;mode++) {
+        recoveryArg=1; shareArg=mode; desktopArg=consoleOK=showArg=1; sysArg=16;
+        mbArg=64; uid=88;
+        s=new TVKGPU;
+        CHECK(s->start(&pci));
+        IOUserClient *ws=nullptr,*other=nullptr;
+        CHECK(!s->newUserClient(task,nullptr,0,&ws));
+        auto invoke=[&](IOUserClient *client,void *q,unsigned bytes){
+            a={}; a.scalarOutput=out; a.scalarOutputCount=1;
+            a.structureInput=q; a.structureInputSize=bytes;
+            a.structureOutput=&bo; a.structureOutputSize=sizeof bo;
+            return client->externalMethod(0,&a,nullptr,nullptr,nullptr);
+        };
+        CHECK(!invoke(ws,&create,sizeof create) && !out[0]);
+        uid=501;
+        processName="plugin-container";
+        CHECK(s->newUserClient(task,nullptr,0,&other)==kIOReturnNotPrivileged);
+        processName="firefox";
+        CHECK(s->newUserClient(task,nullptr,1,&other)==kIOReturnNotPrivileged);
+        CHECK(!s->newUserClient(task,nullptr,0,&c));
+        CHECK(s->newUserClient(task,nullptr,0,&other)==kIOReturnBusy);
+        tvk_hdr look=create.hdr;
+        look.op=TVK_OP_GET_INFO; look.size=sizeof look;
+        alignas(8) tvk_info_reply info;
+        a={}; a.scalarOutput=out; a.scalarOutputCount=1;
+        a.structureInput=&look; a.structureInputSize=sizeof look;
+        a.structureOutput=&info; a.structureOutputSize=sizeof info;
+        CHECK(!c->externalMethod(0,&a,nullptr,nullptr,nullptr) && !out[0] && info.chipset==0xaf);
+        CHECK(!gpu_app(device) && !device->share.owner[GPU_APP].initialized); // a look takes no turn
+        CHECK(!invoke(c,&create,sizeof create) && !out[0] && gpu_app(device));
+        tvk_channel_create_req line={HEADER(CHANNEL_CREATE,tvk_channel_create_req),1};
+        line.objects[0]={1,TVK_CLASS_2D};
+        tvk_channel_reply lined={};
+        a={}; a.scalarOutput=out; a.scalarOutputCount=1;
+        a.structureInput=&line; a.structureInputSize=sizeof line;
+        a.structureOutput=&lined; a.structureOutputSize=sizeof lined;
+        CHECK(!c->externalMethod(0,&a,nullptr,nullptr,nullptr) && !out[0]);
+        for (int gone=0;gone<2;gone++) {
+            submit.channel=lined.channel; submit.buffer_count=0; submit.push_count=0;
+            turnOf=s; spins=0; logout=gone; sleepHook=signalled;
+            s->queued[GPU_DESKTOP]=1; s->streak=0;
+            a={}; a.structureInputDescriptor=&desc; a.scalarOutput=out; a.scalarOutputCount=1;
+            a.structureOutput=&reply; a.structureOutputSize=sizeof reply;
+            CHECK(c->externalMethod(0,&a,nullptr,nullptr,nullptr)==(gone?kIOReturnNotPrivileged:kIOReturnSuccess) && spins==1);
+            sleepHook=nullptr; consoleOK=1;
+        }
+        consoleOK=0;
+        CHECK(invoke(c,&create,sizeof create)==kIOReturnNotPrivileged);
+        consoleOK=1;
+        tvk_import_req own={HEADER(IMPORT,tvk_import_req),userBase,4096};
+        CHECK(!invoke(c,&own,sizeof own) && out[0]==(mode==1?TVK_E_PERM:TVK_OK));
+        for (unsigned op=0;op<3;op++) {
+            tvk_hdr forbidden=own.hdr;
+            forbidden.op=op==0?TVK_OP_FULL:op==1?TVK_OP_SHOW:TVK_OP_CYCLE;
+            CHECK(!invoke(c,&forbidden,sizeof forbidden) && out[0]==TVK_E_PERM);
+        }
+        uid=88;
+        OSSymbol show={"TVKPresentV1"};
+        TVKPresent shown={sizeof(TVKPresent),TVK_PRESENT_CLOSE,50,42,8192,2,nullptr};
+        auto tell=[&](unsigned action){
+            shown.action=action;
+            return s->callPlatformFunction(&show,false,&shown,nullptr,nullptr,nullptr);
+        };
+        tlbFails=-1;
+        CHECK(tell(TVK_PRESENT_CPU)==kIOReturnError); // the switch failed, nothing is settled
+        tlbFails=0;
+        CHECK(!invoke(ws,&create,sizeof create) && !out[0] && !gpu_app(device));
+        sleepAction(s,nullptr,kIOMessageSystemWillSleep,s,nullptr,0);
+        CHECK(!device->s.up);
+        CHECK(!c->clientDied()); c->release();
+        sleepAction(s,nullptr,kIOMessageSystemHasPoweredOn,s,nullptr,0);
+        CHECK(!device->share.owner[GPU_APP].id && device->s.up);
+        CHECK(!invoke(ws,&create,sizeof create) && !out[0]);
+        CHECK(!ws->clientClose()); ws->release();
+        uid=501; // an app alone has the chip, the desktop isn't there yet
+        CHECK(!s->newUserClient(task,nullptr,0,&c) && !invoke(c,&create,sizeof create) && !out[0] && gpu_app(device));
+        CHECK(!tell(TVK_PRESENT_CLOSE) && !tell(TVK_PRESENT_CPU) && tell(TVK_PRESENT_SHOW)==kIOReturnUnsupported);
+        CHECK(!c->clientDied()); c->release();
+        s->stop(&pci); s->release();
+        CHECK(!opens && !tasks && !allocated);
+    }
+    uid=shareArg=desktopArg=consoleOK=showArg=sysArg=mbArg=0;
     // Last case deliberately pins the fake arena after a changed PTE.
     recoveryArg=1;
     s=new TVKGPU;

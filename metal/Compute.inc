@@ -75,6 +75,7 @@ static NSUInteger dataType(NSString *type){
 @end
 @implementation TVArgument
 - (NSString *)name{return row[@"name"];}
+- (NSString *)description{return [NSString stringWithFormat:@"%@:%lu:%lu",row[@"name"],(unsigned long)kind,(unsigned long)[self index]];}
 - (NSUInteger)index{return [row[@"index"] unsignedIntValue];}
 - (NSUInteger)type{return kind;}
 - (NSUInteger)access{return [row[@"access"] isEqual:@"ReadWrite"]?1:[row[@"access"] isEqual:@"WriteOnly"]?2:0;}
@@ -90,16 +91,25 @@ static NSUInteger dataType(NSString *type){
 - (BOOL)isDepthTexture{return [detail[@"is_depth_texture"] unsignedIntValue]!=0;}
 @end
 @interface TVReflection:TVObject{
-@public NSArray *args;
+@public NSArray *args,*fragment;
+    NSData *vertexData,*fragmentData; // what Apple's GL converter wants back
 }
 @end
 @implementation TVReflection
 - (NSArray *)arguments{return args;}
+- (NSArray *)vertexArguments{return args;}
+- (NSArray *)fragmentArguments{return fragment;}
+- (NSArray *)tileArguments{return @[];}
+- (NSData *)vertexPluginReturnData{return vertexData;}
+- (NSData *)fragmentPluginReturnData{return fragmentData;}
+- (uint64_t)usageFlags{return 0;}
+- (NSDictionary *)performanceStatistics{return @{};}
 @end
 static TVReflection *reflectKernel(TVFunction *f){
     const char *json=tvk_m2v_function(f->library->lib,f->index)->reflection;
     NSDictionary *meta=[NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:strlen(json)] options:0 error:NULL];
-    if(!meta[@"bindings"])return nil;
+    // A shader with nothing bound describes itself as the bare word null (Firefox's clear, 2026-12-30).
+    if(!meta&&strcmp(json,"null"))return nil;
     NSMutableArray *all=[NSMutableArray array];
     for(NSDictionary *r in meta[@"bindings"]){
         if(![r[@"argument"] unsignedIntValue])continue;
@@ -107,8 +117,9 @@ static TVReflection *reflectKernel(TVFunction *f){
         NSString *type=r[@"binding_type"];
         a->kind=[type isEqual:@"Buffer"]?0:[type isEqual:@"ThreadgroupMemory"]?1:
                 [type isEqual:@"Texture"]?2:[type isEqual:@"Sampler"]?3:NSNotFound;
-        if(a->kind==NSNotFound)return nil;
-        a->detail=r[@"kind"][type];
+        if(a->kind==NSNotFound){NSLog(@"TVKMetal reflection: unknown binding %@",r);return nil;}
+        // A sampler's kind is the bare word, with nothing under it (crash on Apple's GL shaders, 2026-12-30).
+        id k=r[@"kind"];a->detail=[k isKindOfClass:[NSDictionary class]]?k[type]:nil;
         [all addObject:a];
     }
     TVReflection *result=[TVReflection new];result->args=all;return result;
@@ -207,7 +218,7 @@ SLOTS(,vertex)
     barrier(cmd->cb);
     vkCmdBindPipeline(cmd->cb,VK_PIPELINE_BIND_POINT_COMPUTE,v->handle);
     VALIDATE(bindResources(self,NULL,nil));
-    if(b)vkCmdDispatchIndirect(cmd->cb,b->buf,offset);
+    if(b)vkCmdDispatchIndirect(cmd->cb,b->buf,b->shift+offset);
     else vkCmdDispatch(cmd->cb,g.width,g.height,g.depth);
 }
 - (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)l{

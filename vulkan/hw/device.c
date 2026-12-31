@@ -8,6 +8,10 @@ static void wipe(void *p, size_t n) {
 }
 
 int gpu_wait(struct gpu *g, uint32_t reg, uint32_t mask, uint32_t expected) {
+#ifdef TVK_SHARE_TEST
+    extern unsigned waits;
+    ++waits;
+#endif
     uint64_t start = now_ns(g);
     for (unsigned n = 0; n < 10000 && !g->s.lost; ++n) {
         if ((rd(g, reg) & mask) == expected) return 0;
@@ -50,10 +54,22 @@ static int stop(struct gpu *g) {
     return 0;
 }
 
+#include "share.inc"
+
 /* Only fully validated create requests may trigger activation. */
 static int alloc_cb(void *p, uint32_t client, uint64_t n, uint32_t align,
                     uint32_t domain, uint32_t kind, uint32_t flags,
                     uint64_t *cookie, uint64_t *va) {
+    struct gpu *g=p;
+    /* Promotion may have consumed room after the initial quota check. */
+    if (gpu_app(g) && !(flags & TVK_BUF_SYSTEM)) {
+        uint64_t charge=kind ? (n+GPU_CHUNK-1)&~(uint64_t)(GPU_CHUNK-1) : n;
+        if (charge+app_bytes(g,(client&65535u)-1)>app_arena(g)) return TVK_ALLOC_FULL;
+    }
+    if (gpu_app(g) && (flags & TVK_BUF_SYSTEM)) {
+        struct tvk_client *c=&g->clients[(client&65535u)-1];
+        if (n>app_system(g)-c->system_used) return -1;
+    }
     if (start(p, client)) return -1;
     return gpu_alloc(p, client, n, align, domain, kind, flags, cookie, va);
 }
@@ -66,6 +82,14 @@ static int channel_cb(void *p, uint32_t client, uint64_t ref,
 static int relocate_cb(void *p, uint32_t client, uint64_t cookie, int to_system,
                        uint64_t *new_cookie, uint64_t *new_va) {
     if (start(p, client)) return -1;
+    struct gpu *g=p;
+    if (gpu_app(g)) {
+        if (cookie<GPU_MOVE_BASE || cookie>=GPU_MOVE_END) return -1;
+        unsigned index=(client&65535u)-1;
+        uint64_t bytes=(uint64_t)g->move[(cookie-GPU_MOVE_BASE)/GPU_CHUNK].pages*TVK_PAGE_SIZE;
+        if (to_system ? bytes+g->clients[index].moved_used>g->core.move_limit/4 :
+            ((bytes+65535)&~65535ull)+app_bytes(g,index)>app_arena(g)) return -1;
+    }
     return gpu_relocate(p, client, cookie, to_system, new_cookie, new_va);
 }
 
@@ -213,7 +237,7 @@ int gpu_request(struct gpu *g, uint32_t client, const void *in, size_t n,
         }
     }
     int rc = tvk_request(&g->core, client, in, n, out, m);
-    if (g->rebind == 2) {
+    if (g->rebind == 2 && (!g->share.mode || client == g->s.active)) {
         g->rebind = 0;
         return TVK_E_REBIND;
     }

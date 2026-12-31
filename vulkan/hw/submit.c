@@ -67,7 +67,7 @@ int gpu_fault(struct gpu *g, uint32_t reason)
         if (i && mc == UINT32_MAX) break;
         if (a >= GPU_BASE) {
             if (!g->s.bound) continue;
-            g->s.value[i] = ld(g, a);
+            g->s.value[i] = ld(g, gpu_private(g, a));
         } else {
             if (((a >= 0x2000 && a < 0x4000) || a >= 0xc00000) && !(mc & FIFO_ON))
                 continue;
@@ -78,6 +78,11 @@ int gpu_fault(struct gpu *g, uint32_t reason)
         g->s.reg[i] = a;
     }
     if (mc != UINT32_MAX && (mc & GR_ON) == GR_ON) mp_trap(g);
+    /* Bit 1 of 0x400108: M2MF. nv50_gr_trap_handler prints these four. */
+    for (unsigned i = 0; (g->s.value[21] & 2) && i < 4; ++i) {
+        g->s.reg[12 + i] = 0x406804 + 4 * i;
+        g->s.value[12 + i] = rd(g, 0x406804 + 4 * i);
+    }
     return -1;
 }
 
@@ -91,7 +96,7 @@ static int healthy(struct gpu *g)
     if (rd(g, 0x100c90) & 0x80000000u) return gpu_fault(g, 0x100c90);
     if (rd(g, 0x2100)) return gpu_fault(g, 0x2100);
     if (rd(g, 0x3228) & 0xe0000000u) return gpu_fault(g, 0x3228);
-    if (rd(g, 0x2604) != (0x80000000u | ((GPU_INST + 0x4200) >> 8)))
+    if (rd(g, 0x2604) != (0x80000000u | ((gpu_private(g, GPU_INST) + 0x4200) >> 8)))
         return gpu_fault(g, 0x2604);
     if (rd(g, 0x400100)) return gpu_fault(g, 0x400100);
     if (rd(g, 0x400108)) return gpu_fault(g, 0x400108);
@@ -104,8 +109,8 @@ static int healthy(struct gpu *g)
  * NO_PREFETCH, and the IB cursor counts 8-byte entries, not dwords. */
 static uint32_t descriptor(struct gpu *g, uint32_t slot, uint32_t va, uint32_t bytes)
 {
-    st(g, GPU_IB + 8 * slot, va);
-    st(g, GPU_IB + 8 * slot + 4, bytes << 8);
+    st(g, gpu_private(g, GPU_IB) + 8 * slot, va);
+    st(g, gpu_private(g, GPU_IB) + 8 * slot + 4, bytes << 8);
     return (slot + 1) & (IB_COUNT - 1);
 }
 
@@ -118,12 +123,12 @@ static int kick(struct gpu *g, uint32_t slot, uint64_t seq)
      * of the low word. Host subchannel 0, VM DMA object 1, RELEASE, no IRQ. */
     uint32_t fence = g->fence == UINT32_MAX ? 1 : g->fence + 1;
     const uint32_t release[] = { (1u << 18) | 0x60, 1, (4u << 18) | 0x10,
-                                 0, GPU_SEM, fence, 2 };
+                                 0, gpu_private(g,GPU_SEM), fence, 2 };
     for (unsigned i = 0; i < sizeof release / sizeof release[0]; ++i)
-        st(g, SUFFIX + i * 4, release[i]);
-    slot = descriptor(g, slot, SUFFIX, sizeof release);
+        st(g, gpu_private(g, SUFFIX) + i * 4, release[i]);
+    slot = descriptor(g, slot, gpu_private(g,SUFFIX), sizeof release);
     if (gpu_flush(g)) return gpu_fault(g, 0x70000);
-    if (ld(g, SUFFIX + 20) != fence) return gpu_fault(g, SUFFIX + 20);
+    if (ld(g, gpu_private(g, SUFFIX) + 20) != fence) return gpu_fault(g, SUFFIX + 20);
     if (healthy(g)) return -1;
 
     g->first = 0;
@@ -134,6 +139,38 @@ static int kick(struct gpu *g, uint32_t slot, uint64_t seq)
     g->looked = 0;
     wr(g, IB_PUT, slot);
     return 0;
+}
+
+/* Commands ahead of the first batch on a new channel. A switch builds the
+ * channel anew (2). That forgets the engine on each subchannel, and attaching
+ * M2MF again left it without its memory objects (on the test Mac, 2026-12-31: 0x2100,
+ * then a page fault in M2MF). The driver sets both once, when it starts, so
+ * repeat what it set there. Numbers from tvk_private.h and tvk_device.c. */
+static uint32_t prefix(struct gpu *g, uint32_t slot)
+{
+#define SET(sub, method, count) (((count) << 18) | ((sub) << 13) | (method))
+    static const uint32_t copy[] = { SET(5u,0x180u,3u), 2, 1, 1, SET(5u,0x200u,1u), 1, SET(5u,0x21cu,1u), 1 },
+        flat[] = { SET(4u,0x180u,4u), 2, 1, 1, 1 },
+        compute[] = { SET(6u,0x1a0u,1u), 1, SET(6u,0x1b8u,6u), 1, 1, 1, 1, 1, 1 };
+    _Static_assert(4 * 8 + sizeof copy + sizeof flat + sizeof compute <= SKIP, "fits ahead of the fence");
+    uint32_t at = gpu_private(g, GPU_PUSH), seen = 0;
+    zero_mem(g, at, SKIP);
+    for (unsigned i = 0; g->first == 2 && i < g->binding_count; ++i) {
+        const struct tvk_engine_object *o = g->bindings + i;
+        const uint32_t *more = 0;
+        uint32_t sub = 3, n = 0;
+        if (o->oclass == TVK_CLASS_2D) sub = 4, more = flat, n = sizeof flat / 4;
+        else if (o->oclass == TVK_CLASS_M2MF) sub = 5, more = copy, n = sizeof copy / 4;
+        else if (o->oclass == TVK_CLASS_COMPUTE) sub = 6, more = compute, n = sizeof compute / 4;
+        if (seen & 1u << sub) continue; /* a second name for the same engine */
+        seen |= 1u << sub;
+        st(g, at, SET(sub, 0u, 1u));
+        st(g, at + 4, o->handle);
+        at += 8;
+        for (uint32_t j = 0; j < n; ++j, at += 4) st(g, at, more[j]);
+    }
+#undef SET
+    return descriptor(g, slot, gpu_private(g, GPU_PUSH), SKIP);
 }
 
 int gpu_submit(void *ctx, uint64_t cookie, uint64_t seq,
@@ -158,12 +195,13 @@ int gpu_submit(void *ctx, uint64_t cookie, uint64_t seq,
     if (healthy(g)) return -1;
     uint32_t slot = g->s.put;
     if (slot >= IB_COUNT || rd(g, IB_GET) != slot) return gpu_fault(g, IB_GET);
-    if (ld(g, GPU_SEM) != g->fence) return gpu_fault(g, GPU_SEM);
-
-    if (g->first) {
-        zero_mem(g, GPU_PUSH, SKIP);
-        slot = descriptor(g, slot, GPU_PUSH, SKIP);
+    if (ld(g, gpu_private(g, GPU_SEM)) != g->fence) {
+        if (!gpu_app(g)) return gpu_fault(g,GPU_SEM);
+        g->share.owner[GPU_APP].failed=1;
+        return -1;
     }
+
+    if (g->first) slot = prefix(g, slot);
     for (uint32_t i = 0; i < n; ++i)
         slot = descriptor(g, slot, (uint32_t)push[i].gpu_va, push[i].length);
 
@@ -177,11 +215,12 @@ static uint32_t waiting_for(struct gpu *g)
 {
     static const uint32_t idle[] = { 0x400380, 0x400384, 0x400388, 0x400700 };
     if (rd(g, IB_GET) != g->s.put) return IB_GET;
-    if (ld(g, GPU_SEM) != g->fence) return GPU_SEM;
+    int wrong = ld(g, gpu_private(g, GPU_SEM)) != g->fence;
+    if (wrong && !gpu_app(g)) return GPU_SEM;
     if (rd(g, 0x3210) != rd(g, 0x3270)) return 0x3270;
     for (unsigned i = 0; i < sizeof idle / sizeof idle[0]; ++i)
         if (rd(g, idle[i])) return idle[i];
-    return 0;
+    return wrong ? GPU_SEM : 0;
 }
 
 /* Return 1 if still busy, 0 when quiescent, -1 on loss. The watchdog starts
@@ -194,7 +233,7 @@ static int sample(struct gpu *g)
     /* Without its fence a batch is not done, and one word of memory says so.
      * Faults and the watchdog are looked at once a millisecond, as when the
      * timer ran at that rate. With the fence, everything below decides. */
-    if (g->pending && ld(g, GPU_SEM) != g->fence) {
+    if (g->pending && ld(g, gpu_private(g, GPU_SEM)) != g->fence) {
         uint64_t now = now_ns(g);
         if (g->looked && now - g->looked < LOOK_NS) return 1;
         g->looked = now;
@@ -204,8 +243,14 @@ static int sample(struct gpu *g)
     uint32_t reason = waiting_for(g);
     if (!reason) return healthy(g);
     /* Unsigned subtraction tolerates rollover of the monotonic clock. */
-    if (now_ns(g) - (g->deadline - WATCHDOG_NS) >= WATCHDOG_NS)
+    if (now_ns(g) - (g->deadline - WATCHDOG_NS) >= WATCHDOG_NS) {
+        /* Only the client's payload is missing. GET, CACHE1 and GR are idle. */
+        if (gpu_app(g) && reason==GPU_SEM) {
+            g->share.owner[GPU_APP].failed=1;
+            return 0;
+        }
         return gpu_fault(g, reason);
+    }
     return 1;
 }
 
@@ -234,10 +279,14 @@ int gpu_poll(struct gpu *g)
     if (rc < 0) {
         uint64_t seq = g->pending, now = now_ns(g);
         unsigned slot = g->resets % 3;
+        int app=gpu_app(g);
+        int hang=app && (g->s.reason==IB_GET || g->s.reason==0x3270 ||
+            g->s.reason==0x400380 || g->s.reason==0x400384 ||
+            g->s.reason==0x400388 || g->s.reason==0x400700);
         if (!g->recover || g->reset_failed || !seq || !g->s.bound ||
-            (g->s.reason != 0x400100 && g->s.reason != 0x400108) ||
+            (!hang && ((g->s.reason != 0x400100 && g->s.reason != 0x400108) ||
             /* nv50_gr_intr: only TRAP and only TP/MP. Mixed faults stay fatal. */
-            (g->s.value[20] & ~0x00200000u) || g->s.value[21] != 0x80 ||
+            (g->s.value[20] & ~0x00200000u) || g->s.value[21] != 0x80)) ||
             (g->resets >= 3 && now - g->reset_time[slot] < 60000000000ull))
             return -1;
         if (gpu_restart(g, g->ref)) {
@@ -246,8 +295,10 @@ int gpu_poll(struct gpu *g)
             g->s.lost = 1;
             return -1;
         }
+        if (app) g->share.owner[GPU_APP].failed=1;
         g->reset_time[slot] = now;
         ++g->resets;
+        ++g->share.owner[app ? GPU_APP : GPU_DESKTOP].resets;
         g->s.completed = seq;
         if (tvk_failed(&g->core, g->ref, seq)) return gpu_fault(g, IB_GET);
         return g->s.lost ? -1 : 0;
@@ -256,7 +307,7 @@ int gpu_poll(struct gpu *g)
         uint64_t seq = g->pending;
         g->pending = 0;
         g->s.completed = seq;
-        if (tvk_completed(&g->core, g->ref, seq)) return gpu_fault(g, IB_GET);
+        if ((gpu_app(g) && g->share.owner[GPU_APP].failed ? tvk_failed : tvk_completed)(&g->core, g->ref, seq)) return gpu_fault(g, IB_GET);
     }
     return g->s.lost ? -1 : 0;
 }
@@ -325,8 +376,8 @@ int gpu_show(struct gpu *g, uint64_t src, uint32_t tile, uint32_t slot)
     };
     _Static_assert(SHOW_PUSH + sizeof setup + 512 <= GPU_PUSH + TVK_PAGE_SIZE,
                    "display commands fit read-only private page");
-    if (g->shutdown || g->s.lost || !g->s.up || !g->s.bound || !g->ref ||
-        g->s.level != 3 || g->first || g->pending || g->rebind ||
+    if (gpu_app(g) || g->shutdown || g->s.lost || !g->s.up || !g->s.bound || !g->ref ||
+        g->s.level != 3 || (g->first && !g->share.mode) || g->pending || g->rebind ||
         slot >= g->show_slots ||
         !show_source(g, src, tile)) return -1;
     unsigned bound = 0;
@@ -340,7 +391,10 @@ int gpu_show(struct gpu *g, uint64_t src, uint32_t tile, uint32_t slot)
     /* Panel: tiles of 32 rows, 8192 bytes a row (0x610b24 = 0x8003 on the test Mac). */
     uint32_t end = show_copy(g, SHOW_PUSH + sizeof setup, (uint32_t)src, tile, 1280,
                              GPU_SHOW_BASE + slot * GPU_SHOW_BYTES, 0x30);
-    if (kick(g, descriptor(g, g->s.put, SHOW_PUSH, end - SHOW_PUSH), 0)) return -1;
+    /* A display copy can be the first PUT after rebinding WindowServer. */
+    uint32_t put=g->s.put;
+    if (g->first) put = prefix(g, put);
+    if (kick(g, descriptor(g, put, SHOW_PUSH, end - SHOW_PUSH), 0)) return -1;
 
     /* Synchronous CHID 1. Hardware makes progress without the timer.
      */

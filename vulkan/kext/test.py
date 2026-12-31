@@ -17,12 +17,16 @@ with tempfile.TemporaryDirectory(dir=root) as tmp:
     def run(tool, *args):
         subprocess.run([tools / (tool + ".exe"), *args], cwd=tmp, check=True,
                        env=dict(os.environ, TMP=tmp, TEMP=tmp))
+    # The fixture itself has large local arrays. Check the driver separately.
+    run("clang", "-O2", "-DTVK_OFFLINE", "-Werror", "-Wframe-larger-than=1024",
+        "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-I",root/"../core",
+        "-I",root/"../include","-c",root/"TVKGPU.cpp","-o","frame.obj")
     objects = []
     for src in ("../core/tvk_core.c", "../hw/device.c", "checks.cpp"):
         obj = Path(src).stem + ".obj"
         objects.append(obj)
         run("clang", "-O2", "-ffreestanding", "-fno-builtin", "-Wall", "-Werror",
-            "-fno-exceptions", "-fno-rtti", "-I", root / "../core", "-I", root / "../include",
+            "-fno-exceptions", "-fno-rtti", "-fno-access-control", "-I", root / "../core", "-I", root / "../include",
             "-c", root / src, "-o", obj)
     run("lld-link", "/dll", "/noentry", "/nodefaultlib", "/out:check.dll", *objects)
     dll = ctypes.CDLL(str(Path(tmp) / "check.dll"))

@@ -82,11 +82,13 @@ typedef struct { NSUInteger location,length; } NSRange;
 - (void)addObject:(T)o;
 @end
 @interface NSDictionary<K,V> : NSObject <NSFastEnumeration>
+@property(readonly) NSUInteger count;
 + (instancetype)dictionaryWithObjects:(const id [])objects forKeys:(const id [])keys count:(NSUInteger)n;
 - (V)objectForKeyedSubscript:(K)k;
 @property(readonly) NSArray<K> *allKeys;
 @end
 @interface NSMutableDictionary<K,V> : NSDictionary<K,V>
+- (void)removeAllObjects;
 + (instancetype)dictionary;
 - (void)setObject:(V)o forKeyedSubscript:(K)k;
 @end
@@ -118,6 +120,7 @@ typedef struct { NSUInteger location,length; } NSRange;
 @property(readonly) const char *fileSystemRepresentation;
 @end
 @interface NSData : NSObject
+- (BOOL)writeToFile:(NSString *)path atomically:(BOOL)a;
 + (instancetype)dataWithContentsOfURL:(NSURL *)url;
 + (instancetype)dataWithContentsOfURL:(NSURL *)url options:(NSUInteger)opts error:(NSError **)err;
 enum { NSDataReadingMappedIfSafe = 1 };
@@ -127,6 +130,7 @@ enum { NSDataReadingMappedIfSafe = 1 };
 @property(readonly) NSUInteger length;
 @end
 @interface NSMutableData : NSData
++ (instancetype)dataWithData:(NSData *)d; - (void)appendData:(NSData *)d;
 + (instancetype)dataWithLength:(NSUInteger)n;
 @property(readonly) void *mutableBytes;
 - (void)appendBytes:(const void *)p length:(NSUInteger)n;
@@ -143,6 +147,9 @@ enum { NSDataReadingMappedIfSafe = 1 };
 @interface NSDate : NSObject
 + (instancetype)dateWithTimeIntervalSinceNow:(double)t;
 @property(readonly,class) NSDate *distantPast;
+@end
+@interface NSLock : NSObject
+- (void)lock; - (void)unlock;
 @end
 @interface NSCondition : NSObject
 - (void)lock;

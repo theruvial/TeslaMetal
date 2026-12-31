@@ -1,0 +1,47 @@
+"""Each mutant must compile and then fail a runtime check in its own copy."""
+import shutil
+from pathlib import Path
+import tempfile
+from test import root, run
+
+dispatch='hw/share.inc'
+mutants=[
+ ('engines stay detached',dispatch,'g->first = 2;','/* missing */'),
+ ('wrong subchannel','hw/submit.c','sub = 5, more','sub = 6, more'),
+ ('copy without memory objects','hw/submit.c','more = copy, n = sizeof copy / 4','more = copy, n = 0'),
+ ('no death reset',dispatch,'if (gpu_fifo_clean(g)) return TVK_E_DEVICE;', '/* missing */'),
+ ('desktop exposed','hw/memory.c','!gpu_app(g) && i < g->show_slots','i < g->show_slots'),
+ ('early completion','hw/submit.c','if (rd(g, IB_GET) != g->s.put) return IB_GET;', '/* missing */'),
+ ('bad fence loses desktop','hw/submit.c','if (!gpu_app(g)) return gpu_fault(g,GPU_SEM);','return gpu_fault(g,GPU_SEM);'),
+ ('no hang recovery','hw/submit.c','int hang=app &&','int hang=0 &&'),
+ ('shared ring','hw/channel.c','0x50, gpu_private(g,GPU_IB)','0x50, GPU_IB'),
+ ('undercharge scatter',dispatch,'o->kind ? (o->size','0 ? (o->size'),
+ ('lost context','hw/chip.c','if (g->restoring) return 0;', '/* reinitialize */'),
+ ('missed invalidation',dispatch,'if (gpu_tlb(g)) return TVK_E_DEVICE;', '/* missing */'),
+ ('wrong leaves','hw/memory.c','gpu_private(g, g->core.system_limit ? GPU_USER : GPU_PT)','GPU_USER'),
+ ('dirty page','hw/memory.c','zero_mem(g, addr, (uint32_t)size);','/* missing */'),
+ ('wrong generation',dispatch,'!id || next->id != id','!id'),
+ ('wrong RAMFC','hw/channel.c','gpu_private(g, FC) >> 8','FC >> 8'),
+ ('missing reservation',dispatch,'i = (d->stride-(1u<<20))>>18','i = 5'),
+ ('shared semaphore','hw/memory.c','gpu_private(g, GPU_SEM)','GPU_SEM'),
+ ('object starvation',dispatch,'count >= APP_OBJECTS','count > APP_OBJECTS'),
+ ('priority inversion','include/tvk_hw.h','app ? streak<8 : streak>=8','app ? streak>=8 : streak<8'),
+ ('import in mode one',dispatch,'d->mode != 2) return TVK_E_PERM;', 'd->mode == 0) return TVK_E_PERM;'),
+ ('wake ignores second table',dispatch,'i<2*d->stride/4','i<d->stride/4'),
+ ('watchdog doubled','hw/submit.c','WATCHDOG_NS = 1000000000','WATCHDOG_NS = 2000000000'),
+]
+run(root)
+with tempfile.TemporaryDirectory() as tmp:
+    v=Path(tmp)
+    for folder in ('hw','include','core','raw','fake','backend'):
+        shutil.copytree(root/folder,v/folder)
+    for label,rel,old,new in mutants:
+        path=v/rel
+        original=path.read_bytes()
+        assert old.encode() in original,label
+        path.write_bytes(original.replace(old.encode(),new.encode(),1))
+        try:
+            run(v,mutant=True)
+        finally:
+            path.write_bytes(original)
+        print('caught',label,flush=True)

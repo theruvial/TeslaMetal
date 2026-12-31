@@ -31,11 +31,18 @@ enum {
     kIOMessageDeviceWillPowerOff,kIOMessageDeviceHasPoweredOn,
     gIOFirstMatchNotification,gIOGeneralInterest,
     kIOMessageSystemWillSleep,kIOMessageSystemWillRestart,kIOMessageSystemWillPowerOff,
-    THREAD_ABORTSAFE,THREAD_AWAKENED,kIODirectionOut,kIODirectionInOut,
+    THREAD_ABORTSAFE,THREAD_AWAKENED,THREAD_UNINT,THREAD_INTERRUPTED,kIODirectionOut,kIODirectionInOut,
     kIOMapUnique=1,kIOMapInhibitCache=2,kIOMapAnywhere=4,kIOMapReadOnly=8,kIOMemoryKernelUserShared=32,kIOMapWriteCombineCache=64
 };
 static int recoveryArg,showArg,fullArg,thermalWrites;
 static int tvkbootArg,scriptArg;
+static int shareArg;
+static const char *processName="firefox";
+static void proc_selfname(char *out,unsigned n){
+    unsigned i=0;
+    while(i+1<n && processName[i]){out[i]=processName[i];++i;}
+    out[i]=0;
+}
 static int directArg,consoleArg,consoleOK,directFlags,desktopArg;
 static int mbArg,mutateTail,wideReads,wideWrites;
 static int combined,failCombined,mixedTypes; // write-combining maps: made, refused on request, asked for wrongly
@@ -44,7 +51,7 @@ static int sysArg,importArg,pciCommand=6;
 static int boot,off,denyOpen,uid,unmaps,failMapping,opens,tasks,allocated;
 static task_t kernel_task=&boot,task=&uid;
 static unsigned pos;
-alignas(16) static char pool[96000000] /* bump-only fixture includes extra devices and larger page arrays; round 9: the move window slot table grows struct gpu by ~152 KiB per device (128 KiB of window slot records, ~24 KiB of per-object move fields) */;
+alignas(16) static char pool[120000000] /* bump-only fixture includes extra devices and larger page arrays; round 9: the move window slot table grows struct gpu by ~152 KiB per device (128 KiB of window slot records, ~24 KiB of per-object move fields) */;
 static uint64_t snapshot[184u<<17];
 static bool failSnapshot;
 static void *IOMalloc(size_t n){
@@ -63,6 +70,7 @@ void *operator new(size_t n){return IOMalloc(n);}
 void operator delete(void *p) noexcept {IOFree(p,0);}
 // "tvkdirect" and "tvkdesktop" share k[3]=='d'; k[4] separates them.
 static bool PE_parse_boot_argn(const char *k,int *v,unsigned){
+    if(k[3]=='s' && k[4]=='h') { *v=shareArg; return true; }
     if(k[3]=='f' && k[4]=='u') { *v=fullArg; return fullArg!=0; }
     if(k[3]=='f') { *v=showArg; return true; }
     if(k[3]=='b') { *v=tvkbootArg; return true; }
@@ -100,7 +108,8 @@ static void IOLockFree(IOLock*l){delete l;}
 static void IOLockLock(IOLock*l){if(l->held)__builtin_trap();l->held=true;}
 static void IOLockUnlock(IOLock*l){if(!l->held)__builtin_trap();l->held=false;}
 static int sleeps;
-static int IOLockSleepDeadline(IOLock*,void*,uint64_t,int){++sleeps;return 0;}
+static int (*sleepHook)(int);
+static int IOLockSleepDeadline(IOLock*,void*,uint64_t,int how){++sleeps;return sleepHook?sleepHook(how):0;}
 static void IOLockWakeup(IOLock*,void*,bool){}
 struct OSObject {
     int refs=1;
@@ -369,6 +378,7 @@ struct IOService:OSObject {
     virtual int newUserClient(task_t,void*,UInt32,IOUserClient**){return -1;}
     void registerService(){}
     bool isInactive(){return inactive;}
+    bool setProperty(const char*,bool){return true;}
     bool setProperty(const char*,void*,int n){return n==9;}
     void terminate(){inactive=true;}
 };

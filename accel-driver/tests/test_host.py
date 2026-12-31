@@ -218,6 +218,7 @@ extern "C" __declspec(dllexport) int link(unsigned w, unsigned h, int screen, un
 extern "C" __declspec(dllexport) int gate(int e,int m,int o,int a,int b,int c,const char *s) {
     return tvkMode(e,m,o,a,b,c,s);
 }
+extern "C" __declspec(dllexport) int shareProbe(const char *s, int d) { return tvkProbeShared(s, 0, d); }
 extern "C" __declspec(dllexport) int probe(const char *s, int d) { return tvkProbe(s, d); }
 extern "C" __declspec(dllexport) int pipe(int m, int a, int ok) { return tvkPipe((TVKMode)m, a, ok); }
 extern "C" void *memset(void *p, int v, __SIZE_TYPE__ n) { for (__SIZE_TYPE__ i = 0; i < n; ++i) ((volatile char *)p)[i] = (char)v; return p; }
@@ -409,6 +410,12 @@ extern "C" __declspec(dllexport) int frame(unsigned f, const unsigned long long 
                        dict(pitch=5116), dict(dpitch=5116), dict(bytes=4095999),
                        dict(dbytes=4095999), dict(pitch=1 << 40)):
             self.assertFalse(fits(**change), change)
+
+    def test_firefox_requires_an_explicit_share_property_and_helpers_stay_out(self):
+        self.assertFalse(self.dll.shareProbe(b"firefox",0))
+        self.assertTrue(self.dll.shareProbe(b"firefox",1))
+        for name in (b"plugin-container",b"Firefox",b"firefox-helper",b"WindowServer"):
+            self.assertFalse(self.dll.shareProbe(name,1))
 
     def test_only_our_own_program_names_are_accepted(self):
         self.assertTrue(self.dll.probe(b"tvkaccelprobe", 0))

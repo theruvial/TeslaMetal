@@ -1,0 +1,230 @@
+/* Two programs fill the full 184 MiB arena and the wired window at once, at
+ * the test Mac's own sizes, with pictures moving out and back (2026-12-30).
+ * Every page carries a tag that says whose it is. Tags are read back through
+ * an independent walk of each program's page table. No real MMIO or wiring. */
+#include "fake.h"
+#include <stdlib.h>
+enum { M=1<<20, PAGE=4096, ARENA=64*M+184*M, BANK=3*M, TABLE=65*M,
+       DMA_PAGES=(128+384+64)*M/PAGE, LIVE=300, OWNED=GPU_MOVE_END/PAGE };
+#define DMA_BASE 0x200000000ull
+#define HEADER(q,op) {TVK_MAGIC,TVK_ABI_VERSION,TVK_OP_##op,sizeof(q),0}
+#define CHECK(c) do {if(!(c)){fprintf(stderr,"failed: %s, line %d step %u lost %x\n",#c,__LINE__,step,dev.s.reason);exit(1);}}while(0)
+#define CALL(role,q,r) gpu_shared_request(&dev,dev.share.owner[role].id,&(q),sizeof(q),&(r),sizeof(r))
+static unsigned step,rng=1,serial,pins;
+/* What the shared chip simulator asks a sharing test for. */
+unsigned waits,reads,regWrites,fifoResets,invalidations,deathAt,deathQueued;
+static uint32_t upper[(ARENA-LIMIT)/4];
+static uint32_t dmaWord[DMA_PAGES],freeDma[DMA_PAGES],dmaFree;
+static uint8_t dmaUsed[DMA_PAGES];
+struct item { struct tvk_buffer_reply r; uint32_t tag; };
+static struct item live[2][LIVE],ring[2];
+static unsigned count[2],line[2];
+static struct tvk_submit_req batch;
+
+static uint32_t *ram(uint32_t a) {
+    CHECK(a>=BASE && a<ARENA && !(a&3));
+    return a<LIMIT ? phys(a) : upper+(a-LIMIT)/4;
+}
+static uint32_t load(void *c,uint32_t a) { (void)c; return *ram(a); }
+static void store(void *c,uint32_t a,uint32_t v) { (void)c; *ram(a)=v; }
+static void clear(void *c,uint32_t a,uint32_t n) { (void)c; for (;n;n-=4,a+=4) *ram(a)=0; }
+static unsigned pick(unsigned n) { rng=rng*1664525u+1013904223u; return (rng>>8)%n; }
+
+static struct gpu_system *wire(void *c,uint32_t n) {
+    (void)c;
+    if (dmaFree<n/PAGE) return NULL;
+    struct gpu_system *s=calloc(1,sizeof *s+8*(n/PAGE));
+    CHECK(s);
+    s->dma=(uint64_t *)(s+1); s->size=n;
+    for (unsigned i=0;i<n/PAGE;i++) {
+        unsigned k=freeDma[--dmaFree];
+        CHECK(!dmaUsed[k]);
+        dmaUsed[k]=1; dmaWord[k]=0;
+        s->dma[i]=DMA_BASE+(uint64_t)PAGE*k;
+    }
+    ++pins;
+    return s;
+}
+static uint32_t *dma(uint64_t a) {
+    CHECK(a>=DMA_BASE && a<DMA_BASE+(uint64_t)PAGE*DMA_PAGES);
+    unsigned k=(unsigned)((a-DMA_BASE)/PAGE);
+    CHECK(dmaUsed[k]);
+    return dmaWord+k;
+}
+static int unwire(struct gpu_system *s) {
+    CHECK(pins && !dev.pending);
+    for (unsigned i=0;i<s->size/PAGE;i++) {
+        unsigned k=(unsigned)(dma(s->dma[i])-dmaWord);
+        dmaUsed[k]=0; freeDma[dmaFree++]=k;
+    }
+    --pins; free(s);
+    return 0;
+}
+static int copy(void *c,uint32_t a,struct gpu_system *s,uint32_t off,int out) {
+    (void)c;
+    CHECK(a>=70*M && off<s->size && !dev.pending);
+    uint32_t *w=dma(s->dma[off/PAGE]);
+    if (out) *w=*ram(a); else *ram(a)=*w;
+    return 0;
+}
+static unsigned now_role(void) { return dev.s.active==dev.share.owner[GPU_APP].id; }
+/* The word at an address as that program's own page table sees it. */
+static uint32_t *see(unsigned role,uint64_t va) {
+    uint32_t e=TABLE+role*BANK+(uint32_t)(va/PAGE)*8;
+    uint32_t low=*ram(e),high=*ram(e+4);
+    if (!(low&1)) return NULL;
+    uint64_t a=((uint64_t)(high&255)<<32)|(low&~4095u);
+    return a>=DMA_BASE ? dma(a) : ram((uint32_t)(a-GPU_PHYS));
+}
+void execute(void) {
+    unsigned off=now_role()*BANK, slot=(R(PUT)-1)&1023;
+    uint32_t suffix=*ram(GPU_IB+off+slot*8);
+    CHECK(suffix>=GPU_PUSH+off && suffix<GPU_PUSH+off+2*PAGE && *ram(suffix+16)==GPU_SEM+off);
+    *ram(GPU_SEM+off)=*ram(suffix+20);
+    R(GET)=R(PUT);
+}
+
+static void verify(unsigned role,const struct item *i) {
+    for (uint64_t p=0;p<i->r.size;p+=PAGE) {
+        uint32_t *w=see(role,i->r.gpu_va+p);
+        CHECK(w && *w==i->tag);
+    }
+}
+static int create(unsigned role,uint32_t size,uint32_t kind,uint32_t flags) {
+    struct tvk_buffer_create_req q={.hdr=HEADER(q,BUFFER_CREATE),.size=size,.align=kind?65536:4096,
+        .domain=flags?TVK_DOMAIN_GART:TVK_DOMAIN_VRAM,.kind=kind,.flags=flags};
+    struct item *i=&live[role][count[role]];
+    if (count[role]==LIVE) return TVK_E_QUOTA;
+    int rc=CALL(role,q,i->r);
+    CHECK(!dev.s.lost && (!rc || rc==TVK_E_QUOTA || rc==TVK_E_NOMEM));
+    if (rc) return rc;
+    i->tag=(role+1)<<28|++serial;
+    for (uint64_t p=0;p<i->r.size;p+=PAGE) {
+        uint32_t *w=see(role,i->r.gpu_va+p);
+        CHECK(w && !*w); /* mapped, and nothing left from an earlier owner */
+        *w=i->tag;
+    }
+    count[role]++;
+    return 0;
+}
+static void destroy(unsigned role,unsigned n) {
+    struct item *i=&live[role][n];
+    uint64_t va=i->r.gpu_va;
+    struct tvk_handle_req q={.hdr=HEADER(q,BUFFER_CLOSE),.handle=i->r.handle};
+    CHECK(!gpu_shared_request(&dev,dev.share.owner[role].id,&q,sizeof q,NULL,0));
+    CHECK(!see(role,va));
+    *i=live[role][--count[role]];
+}
+static void submit(unsigned role) {
+    memset(&batch,0,sizeof batch);
+    batch.hdr=(struct tvk_hdr)HEADER(batch,SUBMIT);
+    batch.channel=line[role]; batch.push_count=1;
+    batch.buffers[0]=(struct tvk_submit_buffer){ring[role].r.handle,1};
+    batch.pushes[0].length=64;
+    unsigned n=1,start=pick(count[role]+1);
+    for (unsigned i=start;i<count[role] && n<9;i++,n++)
+        batch.buffers[n]=(struct tvk_submit_buffer){live[role][i].r.handle,3};
+    batch.buffer_count=n;
+    struct tvk_submit_reply r;
+    int rc=CALL(role,batch,r);
+    CHECK(!rc && dev.pending);
+    for (unsigned i=0;i+1<n;i++) verify(role,&live[role][start+i]);
+}
+static void join(unsigned role) {
+    CHECK(!gpu_enroll(&dev,role));
+    CHECK(!create(role,PAGE,0,0));
+    ring[role]=live[role][0]; count[role]=0;
+    struct tvk_channel_create_req q={.hdr=HEADER(q,CHANNEL_CREATE),.object_count=1,.objects={{0xbeef5097,TVK_CLASS_3D}}};
+    struct tvk_channel_reply r;
+    int rc=CALL(role,q,r);
+    if (rc) fprintf(stderr,"channel rc %d\n",rc);
+    CHECK(!rc);
+    line[role]=r.channel;
+}
+/* No page belongs to both tables, whatever moved where. */
+static void apart(void) {
+    static uint8_t seen[(ARENA-BASE)/PAGE],bus[DMA_PAGES];
+    memset(seen,0,sizeof seen); memset(bus,0,sizeof bus);
+    for (unsigned role=0;role<2;role++) {
+        for (unsigned p=70*M/PAGE;p<OWNED;p++) {
+            uint32_t *w=see(role,(uint64_t)p*PAGE);
+            if (!w) continue;
+            uint8_t *mark;
+            if (w>=dmaWord && w<dmaWord+DMA_PAGES) mark=bus+(w-dmaWord);
+            else mark=seen+(w>=upper && w<upper+ARRAY_N(upper) ? (LIMIT-BASE)/PAGE+(w-upper)/1024 : (w-hw.ram)/1024);
+            CHECK(!*mark || *mark==role+1);
+            *mark=(uint8_t)(role+1);
+        }
+        verify(role,&ring[role]);
+        for (unsigned i=0;i<count[role];i++) verify(role,&live[role][i]);
+    }
+}
+static uint64_t fill(unsigned role,unsigned kind,uint32_t flags) {
+    uint64_t bytes=0;
+    uint32_t size=2*M;
+    while (size>=65536) {
+        if (create(role,size,kind,flags)) size/=2;
+        else bytes+=size;
+    }
+    return bytes;
+}
+int main(int argc,char **argv) {
+    unsigned steps=argc>1?(unsigned)atoi(argv[1]):6000;
+    boot(3);
+    struct gpu_io io=dev.io;
+    io.load=load; io.store=store; io.zero=clear;
+    memset(upper,0xcd,sizeof upper);
+    CHECK(!gpu_init_limit(&dev,&io,3,ARENA));
+    for (dmaFree=0;dmaFree<DMA_PAGES;dmaFree++) freeDma[dmaFree]=dmaFree;
+    dev.recover=1; dev.scatter_mode=1;
+    dev.core.spill_images=dev.core.move_images=1;
+    dev.core.move_limit=384ull*M;
+    gpu_enable_system(&dev,128,wire,unwire);
+    dev.move_copy=copy;
+    CHECK(!gpu_show_enable(&dev) && !gpu_share_enable(&dev,1) && dev.limit==ARENA);
+    join(0); join(1);
+    /* The app takes all it can first. The desktop must still get its share. */
+    uint64_t app=fill(1,0,0);
+    uint64_t desk=fill(0,0,0);
+    printf("linear, app first: app %llu MiB, then desktop %llu MiB\n",app/M,desk/M);
+    CHECK(app>=56*M && app<=60*M && desk>=110*M);
+    apart();
+    for (unsigned r=0;r<2;r++) while (count[r]) destroy(r,count[r]-1);
+    app=fill(1,0,TVK_BUF_SYSTEM); desk=fill(0,0,TVK_BUF_SYSTEM);
+    printf("wired, app first: app %llu MiB, then desktop %llu MiB\n",app/M,desk/M);
+    CHECK(app<=64*M && desk>=60*M);
+    apart();
+    for (unsigned r=0;r<2;r++) while (count[r]) destroy(r,count[r]-1);
+    app=fill(1,0x70,0); submit(1);
+    desk=fill(0,0x70,0);
+    printf("pictures, app first: app %llu MiB, then desktop %llu MiB\n",app/M,desk/M);
+    CHECK(desk>=110*M);
+    apart();
+    unsigned refused[2]={0},batches=0,deaths=0;
+    for (step=1;step<=steps;step++) {
+        unsigned role=pick(2),what=pick(100);
+        if (what<45) {
+            uint32_t size=PAGE<<pick(11),kind=pick(3)?0x70:0;
+            if (kind && size<65536) size=65536;
+            refused[role]+=!!create(role,size,kind,!kind && pick(2)?TVK_BUF_SYSTEM:0);
+        } else if (what<60) {
+            if (count[role]) destroy(role,pick(count[role]));
+        } else if (what<99) { submit(role); ++batches; }
+        else if (!pick(4)) {
+            /* The app dies in the middle, with a batch still running. */
+            submit(1); ++batches;
+            CHECK(!gpu_depart(&dev,GPU_APP));
+            count[1]=0; join(1); ++deaths;
+        }
+        CHECK(!dev.s.lost);
+        if (!(step%100)) apart();
+    }
+    apart();
+    printf("%u steps, %u batches, %u app deaths, refused desktop %u app %u, moves out %llu back %llu\n",
+           steps,batches,deaths,refused[0],refused[1],
+           (unsigned long long)dev.core.moves_out,(unsigned long long)dev.core.moves_back);
+    CHECK(dev.core.moves_out && dev.core.moves_back && deaths);
+    CHECK(!gpu_depart(&dev,1) && !gpu_depart(&dev,0));
+    CHECK(!pins && dmaFree==DMA_PAGES);
+    puts("passed two programs under memory pressure");
+}

@@ -17,8 +17,8 @@
     TVDepth *d=(TVDepth *)state;
     VALIDATE(!d||[d isKindOfClass:[TVDepth class]]);
     BOOL test=d&&(d->write||d->compare!=VK_COMPARE_OP_ALWAYS);
-    VALIDATE(!test||(z&&z->aspect==VK_IMAGE_ASPECT_DEPTH_BIT));
-    VALIDATE(!d||!d->stencil||(z&&z->aspect==VK_IMAGE_ASPECT_STENCIL_BIT));
+    VALIDATE(!test||(z&&(z->aspect&VK_IMAGE_ASPECT_DEPTH_BIT)));
+    VALIDATE(!d||!d->stencil||(z&&(z->aspect&VK_IMAGE_ASPECT_STENCIL_BIT)));
     vkCmdSetDepthTestEnable(cmd->cb,test);
     vkCmdSetDepthWriteEnable(cmd->cb,d&&d->write);
     vkCmdSetDepthCompareOp(cmd->cb,d?d->compare:VK_COMPARE_OP_ALWAYS);

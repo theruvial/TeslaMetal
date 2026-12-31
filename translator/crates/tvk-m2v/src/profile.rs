@@ -100,9 +100,17 @@ pub fn device() -> Result<Device, metal2vulkan::error::Error> {
         F::R16G16B16A16_SFLOAT,
         F::R32G32B32A32_SFLOAT,
         F::D32_SFLOAT,
+        // Depth and stencil in one picture, and whole numbers (Apple's OpenGL, Firefox).
+        F::D24_UNORM_S8_UINT,
+        F::R8_UINT, F::R8_SINT, F::R8G8_UINT, F::R8G8_SINT, F::R8G8B8A8_UINT, F::R8G8B8A8_SINT,
+        F::R16_UINT, F::R16_SINT, F::R16G16_UINT, F::R16G16_SINT, F::R16G16B16A16_UINT, F::R16G16B16A16_SINT,
+        F::R32_UINT, F::R32_SINT, F::R32G32_UINT, F::R32G32_SINT, F::R32G32B32A32_UINT, F::R32G32B32A32_SINT,
     ] {
-        let mut flags = if f == F::D32_SFLOAT {
+        let whole = format!("{f:?}").ends_with("INT") && f != F::D24_UNORM_S8_UINT;
+        let mut flags = if matches!(f, F::D32_SFLOAT | F::D24_UNORM_S8_UINT) {
             B::DEPTH_STENCIL_ATTACHMENT
+        } else if whole {
+            B::COLOR_ATTACHMENT | B::SAMPLED_IMAGE
         } else {
             B::COLOR_ATTACHMENT
                 | B::COLOR_ATTACHMENT_BLEND

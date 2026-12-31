@@ -12,12 +12,18 @@ static jmp_buf fault;
 
 /* MCP77 512 MiB directory index, 128 MiB short table, 4 KiB leaves.
  * Validate the entire translation before using any guest pointer. */
+/* Decode the expected bank independently from the driver offset. */
+#ifdef TVK_SHARE_TEST
+#define BANK ((dev.s.active & 0xffffu) == 2 ? 0x200000u : 0u)
+#else
+#define BANK 0u
+#endif
 enum use { USER, WRITE, RING, SUFFIX, RELEASE };
 static uint32_t *word(uint64_t va,enum use use) {
  if (va>=0x10000000) {
    REQUIRE(hw.enabled && (use==USER || use==WRITE) && !(va&3) && va-0x10000000<hw.wired);
-   REQUIRE(MEM(hw.inst+0x200)==0x4100003);
-   unsigned leaf=0x4100000+8*(unsigned)(va>>12);
+   REQUIRE(MEM(hw.inst+0x200)==(0x4100003+BANK));
+   unsigned leaf=(0x4100000+BANK)+8*(unsigned)(va>>12);
    uint64_t entry=MEM(leaf)|((uint64_t)MEM(leaf+4)<<32);
    REQUIRE((entry&4095)==0x21 && entry>=0x201000000ull);
    uint64_t offset=(entry&~4095ull)-0x201000000ull;
@@ -26,13 +32,13 @@ static uint32_t *word(uint64_t va,enum use use) {
  }
  REQUIRE(!(va&3) && va<LIMIT);
  uint32_t page=(uint32_t)va&~4095u;
- if (use==RING) REQUIRE(page==0x4064000 || page==0x4065000);
- else if (use==SUFFIX) REQUIRE(page==0x4066000);
- else if (use==RELEASE) REQUIRE(va==0x4068000);
+ if (use==RING) REQUIRE(page==(0x4064000+BANK) || page==(0x4065000+BANK));
+ else if (use==SUFFIX) REQUIRE(page==(0x4066000+BANK));
+ else if (use==RELEASE) REQUIRE(va==(0x4068000+BANK));
  else REQUIRE(page>=CLIENT && hw.owner[(page-CLIENT)/4096]==dev.s.active && dev.s.active);
  unsigned dir=hw.inst+0x200+8*(unsigned)(va>>29);
  uint32_t pde=MEM(dir);
- REQUIRE(pde==(hw.enabled?0x4100003:0x4021023) && !MEM(dir+4));
+ REQUIRE(pde==(hw.enabled?(0x4100003+BANK):0x4021023) && !MEM(dir+4));
  unsigned leaf=(pde&~4095u)+8*(page>>12);
  uint32_t pte=MEM(leaf);
  REQUIRE(!MEM(leaf+4) && (pte&~8u)==((page+0xaf000000)|0x31u));
@@ -56,7 +62,7 @@ static unsigned object(unsigned key) {
    if (ctx>>16==16) return MEM(a);
    REQUIRE(!(ctx>>16));
    if (MEM(a)==0x19003d) {
-     REQUIRE(MEM(a+8)==0x406e000 && MEM(a+4)==0x406e01f);
+     REQUIRE(MEM(a+8)==(0x406e000+BANK) && MEM(a+4)==(0x406e01f+BANK));
      return 2;
    }
    REQUIRE(MEM(a)==0x7fc0003d && MEM(a+4)==(hw.enabled?0x10100000:LIMIT)-1 && !MEM(a+8));
@@ -164,21 +170,25 @@ static void stream(unsigned start,unsigned bytes,enum use use) {
  unsigned index=0,payload=0;
  for (unsigned pc=start;pc<end;) {
    unsigned h=fetch(pc,use); pc+=4;
-   if (!h) { REQUIRE(start!=0x4066080); continue; }
+   if (!h) { REQUIRE(start!=(0x4066080+BANK)); continue; }
    unsigned sub=(h>>13)&7, n=h>>18,m=h&8191;
    REQUIRE(!(h&0xe0030003) && n && n<=(end-pc)/4 && m+n*4<=8192);
    for (unsigned i=0;i<n;i++,m+=4,pc+=4) {
      unsigned v=fetch(pc,use);
-     if (use==SUFFIX) {
+     if (use==SUFFIX && start==(0x4066000+BANK)) {
+       if (!m) hw.sub[sub]=object(v); /* engines attached again after a switch */
+       else if (hw.sub[sub]==0x5039) copy_method(m,v);
+       else REQUIRE(hw.sub[sub]==0x8697);
+     } else if (use==SUFFIX) {
        REQUIRE(!sub && index<ARRAY_N(release) && m==release[index++]);
        switch (m) {
        case NV826F_SET_CONTEXT_DMA_SEMAPHORE: REQUIRE(object(v)==1); break;
        case NV826F_SEMAPHOREA: REQUIRE(!v); break;
-       case NV826F_SEMAPHOREB: REQUIRE(v==0x4068000); break;
+       case NV826F_SEMAPHOREB: REQUIRE(v==(0x4068000+BANK)); break;
        case NV826F_SEMAPHOREC: REQUIRE(v); payload=v; break;
        case NV826F_SEMAPHORED:
          REQUIRE(v==NV826F_SEMAPHORED_OPERATION_RELEASE);
-         if (hw.inject!=MISS) *word(0x4068000,RELEASE)=payload;
+         if (hw.inject!=MISS) *word((0x4068000+BANK),RELEASE)=payload;
        }
      } else {
        if (!m) hw.sub[sub]=object(v);
@@ -187,17 +197,17 @@ static void stream(unsigned start,unsigned bytes,enum use use) {
      }
    }
  }
- if (start==0x4066080) REQUIRE(index==ARRAY_N(release));
+ if (start==(0x4066080+BANK)) REQUIRE(index==ARRAY_N(release));
 }
 void execute(void) {
  if (setjmp(fault)) { R(FAULT)|=1u<<31; hw.denied++; return; }
  hw.fc=R(SLOT)<<8;
- REQUIRE(hw.fc==0x4014200);
+ REQUIRE(hw.fc==(0x4014200+BANK));
  hw.inst=MEM(hw.fc+0x98)<<12;
- REQUIRE(hw.inst==0x4010000 && MEM(hw.fc+0x48)==0xe00);
+ REQUIRE(hw.inst==(0x4010000+BANK) && MEM(hw.fc+0x48)==0xe00);
  REQUIRE(MEM(hw.inst+0xe000)==0x7fc00002 && MEM(hw.inst+0xe004)==LIMIT-1);
  unsigned base=MEM(hw.fc+0x50),cfg=MEM(hw.fc+0x54);
- REQUIRE(cfg==(10u<<16) && base==0x4064000 && R(PUT)<1024 && R(GET)<1024);
+ REQUIRE(cfg==(10u<<16) && base==(0x4064000+BANK) && R(PUT)<1024 && R(GET)<1024);
  unsigned mask=(1u<<(cfg>>16))-1;
  while (R(GET)!=R(PUT)) {
    unsigned addr=base+8*R(GET), start=*word(addr,RING), hi=*word(addr+4,RING);
@@ -216,8 +226,8 @@ void execute(void) {
      }
    }
    unsigned next=(R(GET)+1)&mask;
-   if (next==R(PUT)) REQUIRE(start==0x4066080 && hi==28*256);
-   else if (start<CLIENT) REQUIRE(start==0x4066000 && hi==128*256 && !R(GET));
+   if (next==R(PUT)) REQUIRE(start==(0x4066080+BANK) && hi==28*256);
+   else if (start<CLIENT+BANK) REQUIRE(start==(0x4066000+BANK) && hi==128*256 && !R(GET));
    /* Long index packets span descriptors. Compare every fetched word
     * with the unfragmented stream, retaining real suffix/fence handling. */
    extern const uint32_t *expected_stream, *expected_end;
@@ -226,7 +236,7 @@ void execute(void) {
        REQUIRE(expected_stream<expected_end);
        REQUIRE(fetch(start+i,USER)==*expected_stream++);
      }
-   } else stream(start,hi>>8,start<CLIENT?SUFFIX:USER);
+   } else stream(start,hi>>8,start<CLIENT+BANK?SUFFIX:USER);
    R(GET)=next; hw.decoded++;
  }
 }

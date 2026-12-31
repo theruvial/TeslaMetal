@@ -605,3 +605,22 @@ fn a_shader_without_a_fetch_has_no_snapshot_field() {
         tvk_m2v_free(p);
     }
 }
+
+/// Opens every shader in $TVK_AIR_DIR, to see what the translator still refuses.
+#[test]
+fn shaders_in_a_folder_open() {
+    let Ok(dir) = std::env::var("TVK_AIR_DIR") else { return };
+    let mut refused = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let data = std::fs::read(&path).unwrap();
+        match super::Library::parse(&data).map_err(|e| e.to_string()).and_then(|l| super::opened(l).map_err(|e| e.to_string())) {
+            Ok(_) => {}
+            Err(e) => {
+                refused += 1;
+                println!("{}: {e}", path.display());
+            }
+        }
+    }
+    assert_eq!(refused, 0);
+}

@@ -2,11 +2,14 @@
 // Unknown stores are recorded conservatively as STORE. Discard permits
 // preserved contents. Resolve and custom samples require multisample images.
 static BOOL beginPass(TVCommand *c,TVRender *e,MTLRenderPassDescriptor *d){
-    VkRenderingAttachmentInfo colors[8]={0},depth;
+    VkRenderingAttachmentInfo colors[8]={0},depth,stencil;
     uint32_t count=0;
     e->passCount=0;e->passKind=0;e->cutSet=NO;
     for(unsigned i=0;i<8;i++)e->fetch[i]=nil;
-    if(d.stencilAttachment.texture&&d.depthAttachment.texture)return NO;
+    // Both at once only as one picture holding the two (Apple's OpenGL, Firefox's canvas).
+    BOOL both=d.stencilAttachment.texture&&d.depthAttachment.texture;
+    if(both&&(d.stencilAttachment.texture!=d.depthAttachment.texture||
+              d.stencilAttachment.level!=d.depthAttachment.level||d.stencilAttachment.slice!=d.depthAttachment.slice))return NO;
     for(unsigned i=0;i<8;i++){
         MTLRenderPassColorAttachmentDescriptor *a=d.colorAttachments[i];
         colors[i].sType=VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -38,34 +41,38 @@ static BOOL beginPass(TVCommand *c,TVRender *e,MTLRenderPassDescriptor *d){
         e->attached[i]=t;
         MTLClearColor v=a.clearColor;
         if(t->pixel==MTLPixelFormatA8Unorm){v.red=v.alpha;e->alphaMask|=1u<<i;}
-        colors[i].clearValue.color=(VkClearColorValue){.float32={v.red,v.green,v.blue,v.alpha}};
+        colors[i].clearValue.color=signedPixel(t->pixel)?
+            (VkClearColorValue){.int32={v.red,v.green,v.blue,v.alpha}}:unsignedPixel(t->pixel)?
+            (VkClearColorValue){.uint32={v.red,v.green,v.blue,v.alpha}}:
+            (VkClearColorValue){.float32={v.red,v.green,v.blue,v.alpha}};
     }
     e->passCount=count;memcpy(e->passColors,colors,sizeof(colors));
     if(d.depthAttachment.texture){
         e->z=attachment(d.depthAttachment,&depth);
-        if(!e->z||e->z->aspect!=VK_IMAGE_ASPECT_DEPTH_BIT)return NO;
+        if(!e->z||!(e->z->aspect&VK_IMAGE_ASPECT_DEPTH_BIT))return NO;
         if(!e->target)e->target=e->z;
         if(e->z->w!=e->target->w||e->z->h!=e->target->h)return NO;
         [(c->inlineData?:c->keep) addObject:e->z];name(c,e->z);
         if(d.depthAttachment.storeAction==MTLStoreActionUnknown)e->unresolved|=256;
         depth.clearValue.depthStencil.depth=d.depthAttachment.clearDepth;
-        e->passDepth=depth;e->passKind=1;
+        e->passDepth=depth;e->passKind|=1;
     }
     if(d.stencilAttachment.texture){
-        e->z=attachment(d.stencilAttachment,&depth);
-        if(!e->z||e->z->aspect!=VK_IMAGE_ASPECT_STENCIL_BIT)return NO;
+        e->z=attachment(d.stencilAttachment,&stencil);
+        if(!e->z||!(e->z->aspect&VK_IMAGE_ASPECT_STENCIL_BIT))return NO;
         if(!e->target)e->target=e->z;
         if(e->z->w!=e->target->w||e->z->h!=e->target->h)return NO;
         [(c->inlineData?:c->keep) addObject:e->z];name(c,e->z);
         if(d.stencilAttachment.storeAction==MTLStoreActionUnknown)e->unresolved|=512;
-        depth.clearValue.depthStencil.stencil=d.stencilAttachment.clearStencil&255;
-        e->passDepth=depth;e->passKind=2;
+        stencil.clearValue.depthStencil.stencil=d.stencilAttachment.clearStencil&255;
+        if(!both)e->passDepth=stencil;
+        e->passKind|=2;
     }
     if(!e->target)return NO;
     barrier(c->cb);
     vkCmdBeginRendering(c->cb,&(VkRenderingInfo){.sType=VK_STRUCTURE_TYPE_RENDERING_INFO,
         .renderArea={{0,0},{e->target->w,e->target->h}},.layerCount=1,.colorAttachmentCount=count,
         .pColorAttachments=colors,.pDepthAttachment=d.depthAttachment.texture?&depth:NULL,
-        .pStencilAttachment=d.stencilAttachment.texture?&depth:NULL});
+        .pStencilAttachment=d.stencilAttachment.texture?&stencil:NULL});
     return YES;
 }

@@ -27,7 +27,7 @@ static BOOL imageInfo(MTLTextureDescriptor *d,VkImageCreateInfo *ci){
        !((d.width|d.height)>>(d.mipmapLevelCount-1))||
        (d.usage&~(MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite|MTLTextureUsageRenderTarget|MTLTextureUsagePixelFormatView))||
        d.storageMode==MTLStorageModeMemoryless)return NO;
-    BOOL depth=f==VK_FORMAT_D32_SFLOAT||f==VK_FORMAT_D24_UNORM_S8_UINT;
+    BOOL depth=f==VK_FORMAT_D32_SFLOAT||f==VK_FORMAT_D24_UNORM_S8_UINT||f==VK_FORMAT_D32_SFLOAT_S8_UINT;
     unsigned layers=cube?6:d.arrayLength;
     // Reject impossible allocations before the ICD computes padded layer strides.
     if(d.width*d.height*layers*(depth?4:texelBytes(d.pixelFormat))>32u*1024*1024)return NO;
@@ -46,9 +46,22 @@ static BOOL createView(TVTexture *t,BOOL attachment){
     VkImageViewCreateInfo ci={.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,.image=t->image,
         .viewType=type,.format=format(t->pixel),
         .subresourceRange={t->aspect,t->level,t->levels,t->slice,t->slices}};
+    // Vulkan lets a shader read one part of a combined picture. Metal's depth_stencil format reads its depth.
+    if(!attachment&&(t->aspect&(t->aspect-1)))ci.subresourceRange.aspectMask=VK_IMAGE_ASPECT_DEPTH_BIT;
     if(!attachment&&t->pixel==MTLPixelFormatA8Unorm)
         ci.components=(VkComponentMapping){VK_COMPONENT_SWIZZLE_ZERO,VK_COMPONENT_SWIZZLE_ZERO,
             VK_COMPONENT_SWIZZLE_ZERO,VK_COMPONENT_SWIZZLE_R};
+    if(!attachment&&t->swizzled){
+        // Metal numbers zero, one, red.. from 0; Vulkan the same from 1. A channel picked from the
+        // picture goes through whatever the format already moved (alpha-only pictures).
+        VkComponentMapping in=ci.components;
+        VkComponentSwizzle held[4]={in.r?in.r:VK_COMPONENT_SWIZZLE_R,in.g?in.g:VK_COMPONENT_SWIZZLE_G,
+            in.b?in.b:VK_COMPONENT_SWIZZLE_B,in.a?in.a:VK_COMPONENT_SWIZZLE_A},out[4];
+        uint8_t want[4]={t->map.red,t->map.green,t->map.blue,t->map.alpha};
+        for(unsigned i=0;i<4;i++)
+            out[i]=want[i]>=MTLTextureSwizzleRed?held[want[i]-MTLTextureSwizzleRed]:(VkComponentSwizzle)(want[i]+1);
+        ci.components=(VkComponentMapping){out[0],out[1],out[2],out[3]};
+    }
     return !vkCreateImageView(gpu,&ci,NULL,&t->view);
 }
 static TVTexture *lend(TVTexture *b);
