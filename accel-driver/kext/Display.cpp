@@ -28,7 +28,7 @@ IOFramebuffer *tvkScreen = nullptr;
 void tvkStep(const char *what) {
     static unsigned step;
     IOLog("TVKAccel step %u: %s\n", __atomic_add_fetch(&step, 1u, __ATOMIC_RELAXED), what);
-    IOSleep(300);
+    if (!tvkDirect) IOSleep(300);
 }
 
 bool tvkBurst(TVKBurst *b, unsigned most) {

@@ -1377,7 +1377,7 @@ tvk_AllocateMemory(VkDevice device,
       const VkMemoryDedicatedAllocateInfo *dedicated =
          vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
       struct tvk_buffer *dst = dedicated ? tvk_buffer_from_handle(dedicated->buffer) : NULL;
-      bool readback = dst && dst->vk.usage == VK_BUFFER_USAGE_TRANSFER_DST_BIT &&
+      bool readback = dst && dst->vk.usage && !(dst->vk.usage & ~(VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) &&
                       dst->vk.size == bytes && host->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
       const VkMemoryAllocateFlagsInfo *flags =
          vk_find_struct_const(pAllocateInfo->pNext, MEMORY_ALLOCATE_FLAGS_INFO);

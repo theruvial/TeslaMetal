@@ -60,6 +60,8 @@ Restart once without either argument below, then add them one at a time.
 | `tvkscreen=1` | Let TVKScreen take the screen instead of the boot framebuffer. Build and install it with `screen/build.sh` and `screen/install.sh` |
 | `tvkgl=1` | Name the renderer of the OpenGL that Apple ships on top of Metal |
 | `tvklink=1` | Turn on linked functions and stitched libraries in the Metal layer. Core Image uses both |
+| `tvkboot=1` | Connect the screen before WindowServer starts, see [Starting directly](#starting-directly) |
+| `tvkscript=1` | Leave that to a start script of your own. Wins over `tvkboot=1` |
 | `tvkstartlog=1` | Log how WindowServer starts on the add-on |
 | `tvkoff=1` | Keep all drivers off |
 
@@ -92,6 +94,14 @@ Other commands. All need root.
 The plug-in also sets `CA_DISABLE_GENERIC_SHADERS` in WindowServer, because shapes went missing while Core Animation's stand-in shader was in use (the cause is inferred).
 
 WindowServer then has to be restarted, which **logs you out**. TVKGPU also needs `tvkdesktop=1`. Getting WindowServer to load the plug-in took more on our test Mac: library signature checks turned off (`amfi_get_out_of_my_way=1`) and a changed sandbox profile. Turning those checks off lets untrusted code load into system programs. The sandbox steps aren't in this repo.
+
+## Starting directly
+
+With `tvkboot=1`, `tvkaccelmetal=1` and `tvkaccelpipe=2` the kernel extension connects the screen itself, so WindowServer starts once and there is no second login. It turns the desktop on only after root has run `tvkacceldesktop rules`, which says that WindowServer's sandbox lets it reach TVKGPU. That has to happen before WindowServer starts, for example from `/etc/rc.server`. Without it the desktop stays off.
+
+- Every direct start is counted in the NVRAM variable `tvk-boot-starts`. A WindowServer that runs for a minute sets it back to 0. After two bad starts in a row the add-on doesn't connect, and macOS shows its plain desktop. `sudo nvram -d tvk-boot-starts` clears the count.
+- `ioreg -r -c TVKAccel -d 1 | grep TVKBoot` shows what happened: `direct`, `script`, or `fell back` with the reason.
+- The guard (`kext/TVKBoot.h`, `kext/TVKBootWay.h`) follows NullMoth's and is GPL-3.0-only. TVKGPU, which is MIT, doesn't contain it. It only reads the finished answer, the number `TVKBootWay` in the registry root. No answer counts as no.
 
 ## Tests on a PC
 

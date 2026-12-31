@@ -33,6 +33,7 @@ static inline bool tvkLive() {
 // A numbered log line before a family call, then a short wait so a log stream on
 // another computer receives it before a panic can stop this one.
 void tvkStep(const char *what);
+extern int tvkDirect; // tvkboot=1: no wait, WindowServer is about to come
 // The first four times at each place, so per-frame calls don't flood or stall.
 #define TVKSTEP(what) do { static unsigned times; \
     if (__atomic_fetch_add(&times, 1u, __ATOMIC_RELAXED) < 4) tvkStep(what); } while (0)

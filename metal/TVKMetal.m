@@ -83,6 +83,7 @@ static dispatch_queue_t submissions,completions;
 // or, for WindowServer whose environment cannot be set, the file lies next to this library. Read once, at start.
 static BOOL inlineSubmit; // TVK_INLINE_SUBMIT, inline-submit: a command that is alone is submitted on the thread that commits
 static BOOL earlyFinish;  // TVK_EARLY_FINISH, early-finish: waiters wake after the handlers, not after the recording is freed
+static BOOL chipReads;    // TVK_CHIP_READS, chip-reads: the chip fetches a changed shared picture itself (chipRead)
 static BOOL urgentQueues; // TVK_QUEUE_QOS, queue-qos: both queues ask for user-interactive priority
 static BOOL switchedOn(NSString *dir,const char *variable,NSString *file){
     const char *s=getenv(variable);
@@ -192,6 +193,7 @@ static BOOL start(void) {
 #endif
     inlineSubmit=switchedOn(dir,"TVK_INLINE_SUBMIT",@"inline-submit");
     earlyFinish=switchedOn(dir,"TVK_EARLY_FINISH",@"early-finish");
+    chipReads=switchedOn(dir,"TVK_CHIP_READS",@"chip-reads");
     urgentQueues=switchedOn(dir,"TVK_QUEUE_QOS",@"queue-qos");
     dispatch_queue_attr_t order=DISPATCH_QUEUE_SERIAL;
     if(urgentQueues)order=dispatch_queue_attr_make_with_qos_class(order,QOS_CLASS_USER_INTERACTIVE,0);
@@ -667,7 +669,7 @@ static VkBuffer importHost(const void *owner,void *address,size_t bytes,BOOL met
         VkExternalMemoryBufferCreateInfo external={.sType=VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
             .handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
         if(vkCreateBuffer(gpu,&(VkBufferCreateInfo){.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            .pNext=&external,.size=bytes,.usage=metal?TVBufferUsage:VK_BUFFER_USAGE_TRANSFER_DST_BIT},
+            .pNext=&external,.size=bytes,.usage=metal?TVBufferUsage:VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT},
             NULL,&slot->buffer))return NULL;
         VkMemoryRequirements r;
         vkGetBufferMemoryRequirements(gpu,slot->buffer,&r);
@@ -820,6 +822,40 @@ static BOOL stagePixels(TVTexture *t,void *ptr,NSUInteger row,MTLRegion r,NSUInt
     return ok;
 }
 
+// The caller holds the surface's lock until this returns, and the chip is done by then. The processor needed 60 ms for the
+// 4 MB of a browser window, so a 480p video showed 10 pictures a second (2026-12-30). NO: nothing was changed that the
+// processor's copy would not write again.
+#ifdef TVK_TIMELINE
+static _Thread_local double fetchImport; // seconds chipRead spent on making or finding the import
+#endif
+static BOOL chipRead(TVTexture *t,char *base,size_t start,size_t stride,size_t total){
+    const char *off=getenv("TVK_NO_SURFACE_IMPORT");
+    size_t lead=0,bytes=0;
+    if(!chipReads||t->scale||(off&&!strcmp(off,"1"))||((uintptr_t)base&4095)||
+       !(bytes=tvReadSpan(start,stride,t->w,t->h,t->texel,total,&lead)))return NO;
+#ifdef TVK_TIMELINE
+    double asked=CACurrentMediaTime();
+#endif
+    VkBuffer from=importHost((__bridge const void *)t,base+start-lead,bytes,NO);
+#ifdef TVK_TIMELINE
+    fetchImport=CACurrentMediaTime()-asked;
+#endif
+    if(!from)return NO;
+    BOOL ok=NO;
+    @autoreleasepool{
+        TVCommand *c=[TVCommand new];
+        if(c){
+            [c->keep addObject:t];name(c,t);
+            VkBufferImageCopy copy={.bufferOffset=lead,.bufferRowLength=(uint32_t)(stride/t->texel),.imageSubresource=plane(t,0,0),.imageExtent={t->w,t->h,1}};
+            barrier(c->cb);
+            vkCmdCopyBufferToImage(c->cb,from,t->image,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
+            [c commit];
+            ok=!c->failure;
+        }
+    }
+    releaseImport((__bridge const void *)t,NO);
+    return ok;
+}
 // The surface is authoritative between submissions. Never hold a surface lock
 // while invoking client callbacks. Only stored GPU destinations get written back.
 static BOOL surfacePixels(TVTexture *t,void *ptr,NSUInteger row,MTLRegion r,BOOL write){
@@ -846,7 +882,18 @@ static BOOL surfacePixels(TVTexture *t,void *ptr,NSUInteger row,MTLRegion r,BOOL
     }
     if(!ptr)t->seeded=NO;
     if(ok){
-        if(!ptr)ok=stagePixels(t,p,stride,r,0,0,!write);
+        if(!ptr){
+#ifdef TVK_TIMELINE
+            double from=CACurrentMediaTime();fetchImport=0;
+#endif
+            BOOL chip=!write&&chipRead(t,IOSurfaceGetBaseAddress(s),start,stride,bytes);
+            ok=chip||stagePixels(t,p,stride,r,0,0,!write);
+#ifdef TVK_TIMELINE
+            // Which shared pictures cost the time, and whether the chip or the processor moved them (2026-12-30).
+            if(!write&&stride*t->h>=(64u<<10))NSLog(@"TVKfetch %x %lux%lu texel %zu stride %zu start %zu %s %.1f ms, import %.1f",IOSurfaceGetID(s),
+                (unsigned long)t->w,(unsigned long)t->h,(size_t)t->texel,stride,start,chip?"chip":"processor",1000*(CACurrentMediaTime()-from),1000*fetchImport);
+#endif
+        }
         else{
             p+=stride*r.origin.y+t->texel*r.origin.x;
             if(write)tvRows(p,stride,ptr,row,t->texel*r.size.width,r.size.height);
@@ -865,7 +912,79 @@ static BOOL surfacePixels(TVTexture *t,void *ptr,NSUInteger row,MTLRegion r,BOOL
     return YES;
 }
 #include "Lazy.inc"
+// All changed pictures of one command in one submission, both planes of a video in one import. One by one, a video frame
+// waited for the chip three or four times and wired its pages as often: 13 of 30 ms (2026-12-30). Whatever does not fit
+// here keeps its old seed, so surfacePixels takes it afterwards.
+typedef struct { size_t from,to,start,stride; BOOL first; } TVFetch;
+static void fetchTogether(NSArray<TVTexture *> *list){
+    const char *off=getenv("TVK_NO_SURFACE_IMPORT");
+    NSUInteger n=list.count;
+    if(!chipReads||n<2||n>16||(off&&!strcmp(off,"1")))return;
+    TVFetch f[16]={0};uint32_t seeds[16]={0};BOOL locked[16]={0},copied[16]={0};
+#ifdef TVK_TIMELINE
+    double began=CACurrentMediaTime(),importing=0;unsigned made=0,planes=0;
+#endif
+    for(NSUInteger i=0;i<n;i++){
+        TVTexture *t=list[i];
+        IOSurfaceRef s=(__bridge IOSurfaceRef)t->backing;
+        if(t->scale||IOSurfaceLock(s,kIOSurfaceLockReadOnly,NULL))continue;
+        locked[i]=YES;seeds[i]=IOSurfaceGetSeed(s);
+        if(t->seeded&&t->seed==seeds[i])continue;
+        BOOL planar=IOSurfaceGetPlaneCount(s)>0;
+        char *base=IOSurfaceGetBaseAddress(s),*p=planar?IOSurfaceGetBaseAddressOfPlane(s,t->plane):base;
+        size_t stride=planar?IOSurfaceGetBytesPerRowOfPlane(s,t->plane):IOSurfaceGetBytesPerRow(s),total=IOSurfaceGetAllocSize(s),lead=0,bytes;
+        if(!base||((uintptr_t)base&4095)||p<base||!(bytes=tvReadSpan((size_t)(p-base),stride,t->w,t->h,t->texel,total,&lead)))continue;
+        f[i]=(TVFetch){.from=(size_t)(p-base)-lead,.to=(size_t)(p-base)-lead+bytes,.start=(size_t)(p-base),.stride=stride};
+    }
+    @autoreleasepool{
+        TVCommand *c=nil;
+        for(NSUInteger i=0;i<n;i++){
+            if(!f[i].to||copied[i])continue;
+            IOSurfaceRef s=(__bridge IOSurfaceRef)list[i]->backing;
+            size_t from=f[i].from,to=f[i].to;
+            BOOL with[16]={0};with[i]=YES;
+            for(NSUInteger j=i+1;j<n;j++)if(f[j].to&&!copied[j]&&list[j]->backing==list[i]->backing&&
+                MAX(to,f[j].to)-MIN(from,f[j].from)<=(8u<<20)){from=MIN(from,f[j].from);to=MAX(to,f[j].to);with[j]=YES;}
+            if(!c&&!(c=[TVCommand new]))break;
+#ifdef TVK_TIMELINE
+            double asked=CACurrentMediaTime();
+#endif
+            VkBuffer b=importHost((__bridge const void *)list[i],(char *)IOSurfaceGetBaseAddress(s)+from,to-from,NO);
+#ifdef TVK_TIMELINE
+            importing+=CACurrentMediaTime()-asked;made+=b!=VK_NULL_HANDLE;
+#endif
+            if(!b)continue;
+            f[i].first=YES;
+            for(NSUInteger j=i;j<n;j++)if(with[j]){
+                TVTexture *t=list[j];
+                [c->keep addObject:t];name(c,t);
+                VkBufferImageCopy copy={.bufferOffset=f[j].start-from,.bufferRowLength=(uint32_t)(f[j].stride/t->texel),
+                    .imageSubresource=plane(t,0,0),.imageExtent={t->w,t->h,1}};
+                barrier(c->cb);
+                vkCmdCopyBufferToImage(c->cb,b,t->image,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
+                t->seeded=NO;copied[j]=YES;
+#ifdef TVK_TIMELINE
+                planes++;
+#endif
+            }
+        }
+        BOOL any=NO;
+        for(NSUInteger i=0;i<n;i++)any|=copied[i];
+        if(any){
+            [c commit];
+            for(NSUInteger i=0;i<n;i++){
+                if(f[i].first)releaseImport((__bridge const void *)list[i],NO);
+                if(copied[i]&&!c->failure){list[i]->seeded=YES;list[i]->seed=seeds[i];}
+            }
+        }
+    }
+    for(NSUInteger i=0;i<n;i++)if(locked[i]&&IOSurfaceUnlock((__bridge IOSurfaceRef)list[i]->backing,kIOSurfaceLockReadOnly,NULL))list[i]->seeded=NO;
+#ifdef TVK_TIMELINE
+    if(planes)NSLog(@"TVKtogether %u planes %u imports %.1f ms, import %.1f",planes,made,1000*(CACurrentMediaTime()-began),1000*importing);
+#endif
+}
 static BOOL uploadSurfaces(NSArray *list){
+    fetchTogether(list);
     // Reclaim temporary transfers one surface at a time on the small arena.
     for(TVTexture *t in list)@autoreleasepool{
         if(!surfacePixels(t,NULL,0,MTLRegionMake2D(0,0,t->w,t->h),NO))return NO;

@@ -1,4 +1,4 @@
-# TVKGPU 1.3.27 on MacBook7,1
+# TVKGPU 1.3.28 on MacBook7,1
 
 Use a spare MacBook7,1 with macOS 12.7.6. A bug can crash the Mac.
 The driver accepts unchecked GPU commands. A program with access could
@@ -36,7 +36,7 @@ the old bundle to a new `/Library/TVKGPU-backup-1.3.21.XXXXXXXX/` directory.
 tries to put the old bundle back.
 
 With 1.3.21 running, the script changes files on disk only. Otherwise it
-requests a load. A failed load can leave 1.3.27 installed. Check the files
+requests a load. A failed load can leave 1.3.28 installed. Check the files
 before trying again. The scripts never unload the running driver, change
 boot settings or restart the Mac.
 
@@ -66,7 +66,7 @@ sudo bash vulkan/install/swap-kext.sh --apply
 The first command previews the plan. Apply saves the old bundle and
 `AuxiliaryKernelExtensions.kc` in the printed backup directory. It replaces
 the bundle and uses `kmutil` to build a new auxiliary collection. It requests
-only `org.thea.TVKGPU` and checks for one entry with version 1.3.27.
+only `org.thea.TVKGPU` and checks for one entry with version 1.3.28.
 Other third-party extensions may be absent from the new collection.
 Do not use it if you need them to boot. It attempts to restore the old
 files on failure. Power loss can interrupt either script.
@@ -80,7 +80,7 @@ before running the [driver tests](../../README.md#running).
 kmutil showloaded | grep -F org.thea.TVKGPU
 ```
 
-Expect one match with `(1.3.27)`. If it is missing or different, stop.
+Expect one match with `(1.3.28)`. If it is missing or different, stop.
 Keep the backup. Use the disabled boot entry or recovery to inspect the
 installed files. To move a bundle aside when TVKGPU is **unloaded**, run
 

@@ -33,6 +33,16 @@ static inline size_t tvImportSize(uintptr_t base,size_t stride,size_t h,size_t t
     size_t bytes=(stride*h+4095)&~(size_t)4095;
     return bytes<=available?bytes:0;
 }
+// The whole pages that hold a picture the chip only reads. `start` is where it begins in a mapping whose base lies on a
+// page and that has `total` bytes. 0: leave it to the processor. *lead is the picture's place in the first page.
+// Small pictures stay with the processor: wiring pages and one more submit cost more than copying them.
+static inline size_t tvReadSpan(size_t start,size_t stride,size_t w,size_t h,size_t texel,size_t total,size_t *lead){
+    if(!texel||!w||!h||stride%texel||stride>65535||w>stride/texel||start%texel||start>=total||h>(8u<<20)/stride)return 0;
+    if(stride*h<(256u<<10)||stride*h>total-start)return 0;
+    *lead=start&4095;
+    size_t bytes=(*lead+stride*h+4095)&~(size_t)4095;
+    return bytes<=(8u<<20)&&bytes<=total-(start-*lead)?bytes:0;
+}
 
 // Keep the final partial block on odd dimensions. Inputs are bounded by
 // tvPackedLayout. One output strip is written straight into upload memory.

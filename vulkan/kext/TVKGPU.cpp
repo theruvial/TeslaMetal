@@ -12,6 +12,8 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
@@ -27,7 +29,7 @@
 extern "C" {
 extern kern_return_t _start(kmod_info_t *, void *);
 extern kern_return_t _stop(kmod_info_t *, void *);
-KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.27", _start, _stop);
+KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.28", _start, _stop);
 __private_extern__ kmod_start_func_t *_realmain = nullptr;
 __private_extern__ kmod_stop_func_t *_antimain = nullptr;
 __private_extern__ int _kext_apple_cc = __APPLE_CC__;
@@ -35,6 +37,7 @@ __private_extern__ int _kext_apple_cc = __APPLE_CC__;
 #endif
 #include "tvk_hw.h"
 #include "display.h"
+#include "ConsoleProof.h"
 
 static int arg(const char *key) {
     int v = 0;
@@ -192,6 +195,18 @@ struct Picture {
     enum State { Empty, Pending, Published, Poisoned } state;
 };
 
+#include "Console.inc"
+
+// TVKAccel leaves its choice for this boot in the registry root: 2 is the direct start. No answer is a no.
+static bool directStart() {
+    auto root = IORegistryEntry::getRegistryRoot();
+    auto value = root ? root->copyProperty("TVKBootWay") : nullptr;
+    auto number = OSDynamicCast(OSNumber, value);
+    const bool direct = number && number->unsigned32BitValue() == 2;
+    if (value) value->release();
+    return direct;
+}
+
 class TVKGPUClient;
 // A retained service owns the quarantine for the rest of this boot.
 // Never start another allocator over pages that might still have aliases.
@@ -247,7 +262,7 @@ class TVKGPU : public IOService, public Apertures {
     bool pressure = false;
     gpu *g = nullptr;
     Shadow *shadows = nullptr;
-    bool opened = false, online = false, observed = false, armed = false, pinned = false;
+    bool opened = false, online = false, observed = false, proof = false, armed = false, pinned = false;
     bool allowConsole = false, allowDirect = false, allowDesktop = false, exposed = false;
     Picture pictures[16] = {};
     uint64_t latest = 0;
@@ -535,6 +550,9 @@ int TVKGPU::safe(void *ctx) {
     const bool combine = !s->allowDirect;
     if (!s->arena) s->arena = physical(GPU_BASE, bytes, !wide, !wide && combine);
     if (!s->front || !s->arena || bus == ~0u) return refuse("memory mapping or bus status", bus);
+    // The console counts only when the accelerator chose the direct start. Asked here and not in start(), where the other
+    // kext may not have decided yet (2026-12-30).
+    if (!s->observed && s->proof) s->observed = directStart();
     unsigned cause = scanout::display(d, s->observed);
     if (cause && cause != scanout::UnknownBase) {
         showDisplay(d);
@@ -1231,6 +1249,7 @@ bool TVKGPU::start(IOService *provider) {
             enabled = true;
             IOLog("TVKGPU: the chip copies finished pictures for the screen, %u places\n", g->show_slots);
         }
+        if (ok && arg("tvkboot") == 1 && arg("tvkscript") != 1) proof = consoleProof(pci, rd(g, 0x610b24));
         if (ok && arenaEnd != g->limit) {
             IOLog("TVKGPU: ERROR, tvkmb=%d needs the full tvksys table. NOT STARTING without the memory asked for\n", mb);
             ok = false;

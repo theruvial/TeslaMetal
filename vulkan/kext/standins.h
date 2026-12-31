@@ -26,7 +26,7 @@ extern "C" void *memcpy(void *p,const void *q,size_t n){
 enum {
     kIOReturnSuccess, kIOReturnBusy, kIOReturnUnsupported, kIOReturnError, kIOReturnNotPrivileged, kIOReturnNoMemory, kIOReturnNoResources,
     kIOReturnBadArgument, kIOReturnNotOpen,kIOClientPrivilegeAdministrator,kIOClientPrivilegeLocalUser,
-    kIOPCIConfigVendorID,kIOPCIConfigBaseAddress0,kIOPCIConfigCommand,gIOServicePlane,
+    kIOPCIConfigVendorID,kIOPCIConfigBaseAddress0,kIOPCIConfigBaseAddress1,kIOPCIConfigBaseAddress3,kIOPCIConfigCommand,gIOServicePlane,
     kIOMessageSystemHasPoweredOn,kIOMessageSystemWillNotSleep,
     kIOMessageDeviceWillPowerOff,kIOMessageDeviceHasPoweredOn,
     gIOFirstMatchNotification,gIOGeneralInterest,
@@ -35,6 +35,7 @@ enum {
     kIOMapUnique=1,kIOMapInhibitCache=2,kIOMapAnywhere=4,kIOMapReadOnly=8,kIOMemoryKernelUserShared=32,kIOMapWriteCombineCache=64
 };
 static int recoveryArg,showArg,fullArg,thermalWrites;
+static int tvkbootArg,scriptArg;
 static int directArg,consoleArg,consoleOK,directFlags,desktopArg;
 static int mbArg,mutateTail,wideReads,wideWrites;
 static int combined,failCombined,mixedTypes; // write-combining maps: made, refused on request, asked for wrongly
@@ -64,6 +65,8 @@ void operator delete(void *p) noexcept {IOFree(p,0);}
 static bool PE_parse_boot_argn(const char *k,int *v,unsigned){
     if(k[3]=='f' && k[4]=='u') { *v=fullArg; return fullArg!=0; }
     if(k[3]=='f') { *v=showArg; return true; }
+    if(k[3]=='b') { *v=tvkbootArg; return true; }
+    if(k[3]=='s' && k[4]=='c' && k[5]=='r') { *v=scriptArg; return true; }
     if(k[3]=='s' && k[4]=='c') {
         if(scatterArg<0) return false;
         *v=scatterArg;
@@ -85,8 +88,9 @@ static uint64_t mach_absolute_time(){static uint64_t t; return (t+=73)+clockExtr
 static void absolutetime_to_nanoseconds(uint64_t v,uint64_t *p){*p=v;}
 static void nanoseconds_to_absolutetime(uint64_t v,uint64_t *p){*p=v;}
 alignas(8) static uint32_t regs[0x400000],frontWords[0x650000/4],arenaWords[184u<<18];
+static bool stillPicture; // as at the first start of WindowServer: nothing on the screen changes
 static void IOSleep(int){
-    frontWords[0x10000/4]++;
+    if(!stillPicture) frontWords[0x10000/4]++;
     if(mutateTail) ++arenaWords[mutateTail-1];
 }
 static void IODelay(int){}
@@ -138,9 +142,14 @@ struct IOMemoryMap:OSObject {
     size_t getLength(){return n;}
     void unmap(){++unmaps;}
 };
+// The card's window onto the console, rows of 8192 bytes, at BAR1 + 0x10000 in these tests.
+enum : uint32_t { windowBar=0xd0000000 };
+static uint32_t windowWords[8192*800/4];
 struct IODeviceMemory:OSObject {
     void *p=regs;
     size_t n=sizeof(regs);
+    uint64_t address=0;
+    uint64_t getPhysicalAddress(){return address;}
     size_t getLength(){return n;}
     IOMemoryMap *map(int flags){
         // One memory type a map, and only writable arena maps may combine: never registers or the screen.
@@ -162,7 +171,7 @@ struct IODeviceMemory:OSObject {
     }
     static IODeviceMemory *withRange(uint32_t a,size_t n){
         auto r=new IODeviceMemory;
-        r->p=a==0xaf010000?frontWords+0x4000:a==0xaf000000?frontWords:arenaWords+(a-0xb3000000)/4;
+        r->p=a==windowBar+0x10000?windowWords:a==0xaf010000?frontWords+0x4000:a==0xaf000000?frontWords:arenaWords+(a-0xb3000000)/4;
         r->n=n;
         return r;
     }
@@ -309,7 +318,40 @@ struct OSSymbol {
         return *s==*p;
     }
 };
+struct OSData:OSObject {
+    unsigned char byte=0;
+    const void *getBytesNoCopy(){return &byte;}
+    unsigned getLength(){return 1;}
+};
+struct OSNumber:OSObject {
+    unsigned value=0;
+    unsigned unsigned32BitValue(){return value;}
+};
+// NVRAM and the registry root, as far as TVKGPU asks, which is only the answer in the root. -1 means the property isn't there.
+static int badStarts=-1,bootAnswer=-1,nvramReads;
+static int gIODTPlane;
+struct IORegistryEntry:OSObject {
+    bool options=false;
+    static IORegistryEntry *fromPath(const char*,int){++nvramReads;auto e=new IORegistryEntry;e->options=true;return e;}
+    static IORegistryEntry *getRegistryRoot();
+    OSObject *copyProperty(const char*){
+        if(options){if(badStarts<0)return nullptr;auto d=new OSData;d->byte=badStarts;return d;}
+        if(bootAnswer<0)return nullptr;
+        auto n=new OSNumber;n->value=bootAnswer;return n;
+    }
+    bool setProperty(const char*,unsigned long long v,unsigned){if(options)__builtin_trap();bootAnswer=int(v);return true;}
+};
+// Made in place: a static object would need the C runtime.
+alignas(16) static char rootPlace[sizeof(IORegistryEntry)];
+struct Here {};
+void *operator new(size_t,void *p,Here) noexcept {return p;}
+inline IORegistryEntry *IORegistryEntry::getRegistryRoot(){return new(rootPlace,Here{}) IORegistryEntry;}
+struct PE_Video {unsigned long v_baseAddr,v_rowBytes,v_width,v_height,v_depth;};
+static PE_Video console;
+struct IOPlatformExpert {IOReturn getConsoleInfo(PE_Video *v){*v=console;return kIOReturnSuccess;}};
+static IOPlatformExpert platform;
 struct IOService:OSObject {
+    static IOPlatformExpert *getPlatform(){return &platform;}
     virtual IOReturn callPlatformFunction(const OSSymbol*,bool,void*,void*,void*,void*){return kIOReturnUnsupported;}
     static int serviceMatching(const char*){return 1;}
     IONotifier *addMatchingNotification(int,int,bool(*found)(void*,void*,IOService*,IONotifier*),void *d,void *r){
@@ -334,7 +376,10 @@ struct IOPCIDevice:IOService {
     IODeviceMemory bar;
     bool open(IOService*){if(denyOpen)return false;++opens;return true;}
     void close(IOService*){--opens;}
-    IODeviceMemory *getDeviceMemoryWithRegister(int){return &bar;}
+    IODeviceMemory bar1;
+    IODeviceMemory *getDeviceMemoryWithRegister(int which){
+        return which==kIOPCIConfigBaseAddress1?&bar1:which==kIOPCIConfigBaseAddress3?nullptr:&bar;
+    }
     unsigned configRead32(int){return 0x08a010de;}
     unsigned configRead16(int){return pciCommand;}
     OSObject *getChildIterator(int){return new OSObject;}
