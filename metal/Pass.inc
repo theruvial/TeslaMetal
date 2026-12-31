@@ -70,6 +70,7 @@ static BOOL beginPass(TVCommand *c,TVRender *e,MTLRenderPassDescriptor *d){
     }
     if(!e->target)return NO;
     barrier(c->cb);
+    NOTE(c," pass %ux%u colors %u z %d load %d",e->target->w,e->target->h,count,e->z!=nil,(int)d.colorAttachments[0].loadAction);
     vkCmdBeginRendering(c->cb,&(VkRenderingInfo){.sType=VK_STRUCTURE_TYPE_RENDERING_INFO,
         .renderArea={{0,0},{e->target->w,e->target->h}},.layerCount=1,.colorAttachmentCount=count,
         .pColorAttachments=colors,.pDepthAttachment=d.depthAttachment.texture?&depth:NULL,

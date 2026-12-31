@@ -183,6 +183,17 @@ static uint32_t next_bit(const struct gpu *g, uint32_t i, uint32_t end, int take
     return end;
 }
 
+uint64_t gpu_arena_free(const struct gpu *g)
+{
+    uint64_t pages = 0;
+    for (uint32_t i = 0, end = page_count(g); (i = next_bit(g, i, end, 0)) < end;) {
+        uint32_t stop = next_bit(g, i, end, 1);
+        pages += stop - i;
+        i = stop;
+    }
+    return pages * PG;
+}
+
 static uint32_t find_run(const struct gpu *g, uint32_t count, uint32_t align,
                          uint32_t start, uint32_t end)
 {

@@ -19,7 +19,7 @@ The kernel extension checks requests and memory pages. It does **not** check the
 
 ## Which version this is
 
-This is kext **1.3.32** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2026-12-31).
+This is kext **1.3.35** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2026-12-31).
 
 What the private build of this code did on the test Mac:
 
@@ -31,7 +31,10 @@ What the private build of this code did on the test Mac:
 - 60 windows of 1000x700 stayed open with `tvkmove=1`. Without it WindowServer crashed at about 43.
 - **It can start straight into the driver's desktop** with `tvkboot=1`, without a second login. After two bad starts in a row it leaves the chip alone and shows macOS's plain desktop. That way back was tried by setting the counter by hand, not with a real failure. See [accel-driver/README.md](accel-driver/README.md#starting-directly).
 - Video now plays. Our own test program showed H.264 at 720p60 at 56 to 58 pictures a second, and 1080p60 at 57 in a window and 33 full screen. The processor decodes it. In Firefox 162, 720p60 on a bare page ran at about 55, but 1080p60 in a window only at about 5. On YouTube, switch off Ambient mode: it makes Firefox redraw much of the page for every picture. Without it, 720p60 ran at about 48 in a window and 29 full screen.
-- **One more program can use the chip beside the desktop** with `tvkshare=1`. It is off by default. The desktop and the other program take turns, and each has its own memory table. Our test program ran 20,242 batches in a minute beside a moving blurred window with no wrong results. The window went from about 58 to about 30 pictures a second meanwhile. The program was also ended three times in the middle of its work, and the desktop kept running.
+- **One more program can use the chip beside the desktop** with `tvkshare=1`. It is off by default. The desktop and the other program take turns, and each has its own memory table. Our test program ran 20,650 batches in a minute beside a moving blurred window with no wrong results. The window went from about 58 to about 30 pictures a second meanwhile. The program was also ended three times in the middle of its work, and the desktop kept running.
+- The other program always gets a third of the graphics memory. It can now borrow up to two thirds while nobody else needs it. Before this, Firefox ran out during full-screen video and crashed.
+- **Firefox drew pages, video and WebGL on the chip beside the desktop, but only with test settings** that keep its drawing out of its sandboxed graphics process. An ordinary Firefox still draws with the processor.
+- A compute job now tells the kernel extension which memory it uses. Before, the extension copied all mapped memory back after each one, about 50 ms. A WebGL cube at 800x500 went from 11 to 29 pictures a second. That goes through macOS's OpenGL, so it also needs the bridge that isn't in this copy.
 - The Metal layer and the translator understand more of what macOS's own OpenGL sends: whole-number pixel formats, swizzled views, combined depth and stencil, and pictures turned over. **OpenGL itself is not in this copy**, because the bridge to it is under another licence (GPL-3.0).
 - Our own small screen driver, TVKScreen, stands in for macOS's boot framebuffer.
 
@@ -39,10 +42,10 @@ Not proven on the chip:
 
 - Hours of load, or a hot room, with the divider out. The driver puts it back at 85 °C and takes it out again once the chip has cooled down. Both happened for real during video tests with the fan at its slowest setting.
 - Going back to the processor's path after a fault, and recovery from a stalled shader (`tvkrecover=1`). The chip was not made to fail. `tvkrecover` also doesn't save the page table of the `tvkmove` range.
-- A real app beside the desktop, more than two programs at once, sleep with `tvkshare`, a second screen, mode changes and system sleep.
-- Compute. Its tests passed on the test Mac at earlier private builds, not at this one.
+- An ordinary app beside the desktop, more than two programs at once, sleep with `tvkshare`, a second screen, mode changes and system sleep.
+- The `readback` test of the Metal layer fails when it runs as an app beside the desktop. The cause is unknown. The other 22 tests in that run passed, compute included.
 
-**This published copy itself hasn't been run on the Mac.** It wasn't built there either; a private build of nearly the same code was, with the OpenGL bridge added. It passed the checks that run on a PC.
+**This published copy itself hasn't been run on the Mac.** It wasn't built there either; a private build of nearly the same code was, with the OpenGL bridge added and one more Firefox process name on the list for `tvkshare`. It passed the checks that run on a PC.
 
 We measured the spinning cube on the same MacBook7,1 with the older 1.3.3 on 2026-12-28, without a frame limit.
 
@@ -99,7 +102,7 @@ bash build-on-mac.sh live
 
 The kernel extension has no Apple developer signature. Loading it requires weaker System Integrity Protection settings. macOS may also ask for approval in Security & Privacy. **Keep a recovery boot entry with `tvkoff=1`.**
 
-Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.32 for a first install or upgrade 1.3.28. Check the loaded version after a restart.
+Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.35 for a first install or upgrade 1.3.32. Check the loaded version after a restart.
 
 The driver leaves the chip alone unless you set a level. By default only root can open it. The demos check for root too.
 

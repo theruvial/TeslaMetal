@@ -188,6 +188,7 @@ int gpu_tlb(struct gpu*);
 int gpu_alloc(void*,uint32_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint64_t*,uint64_t*);
 void gpu_release(void*,uint64_t);
 int gpu_relocate(void*,uint32_t,uint64_t,int,uint64_t*,uint64_t*);
+uint64_t gpu_arena_free(const struct gpu *g);
 int gpu_channel_create(void*,uint32_t,uint64_t,const struct tvk_engine_object*,uint32_t,uint64_t*);
 int gpu_channel_stop(void*,uint64_t); /* 1 stopped, 0 retain */
 int gpu_submit(void*,uint64_t,uint64_t,const struct tvk_resolved_buffer*,uint32_t,const struct tvk_resolved_push*,uint32_t);

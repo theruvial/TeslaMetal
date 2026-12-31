@@ -687,6 +687,7 @@ struct tvk_cmd_buffer {
    /* Whether the caller named the memory behind every address it gave the shaders (tvk_MetalNames1). One draw
     * without names, or one address nobody knows, and the batch lists all addressable memory as before. */
    bool names, nameless;
+   bool cs_names; /* tvk_MetalNames2 named the memory of the next dispatch */
    struct util_dynarray ibs;     /* struct tvk_cmd_ib: trozos que el FIFO lee de otro BO */
    struct util_dynarray indirect; /* struct tvk_cmd_indirect: draws que se completan al enviar */
    struct tvk_bo *upload;

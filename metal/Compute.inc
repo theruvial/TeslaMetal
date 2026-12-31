@@ -218,6 +218,12 @@ SLOTS(,vertex)
     barrier(cmd->cb);
     vkCmdBindPipeline(cmd->cb,VK_PIPELINE_BIND_POINT_COMPUTE,v->handle);
     VALIDATE(bindResources(self,NULL,nil));
+#ifdef TVK_TIMELINE
+    tvNote(cmd," compute %s %lux%lux%lu of %lux%lux%lu%s",p->kernel.UTF8String,(unsigned long)g.width,(unsigned long)g.height,
+        (unsigned long)g.depth,(unsigned long)l.width,(unsigned long)l.height,(unsigned long)l.depth,b?" indirect":"");
+    for(unsigned i=0;i<31;i++)if(vertex.buf[i])tvNote(cmd," b%u:%lu@%lu",i,(unsigned long)vertex.buf[i]->size,(unsigned long)vertex.offset[i]);
+    for(unsigned i=0;i<31;i++)if(vertex.tex[i])tvNote(cmd," t%u:%ux%u",i,vertex.tex[i]->w,vertex.tex[i]->h);
+#endif
     if(b)vkCmdDispatchIndirect(cmd->cb,b->buf,b->shift+offset);
     else vkCmdDispatch(cmd->cb,g.width,g.height,g.depth);
 }

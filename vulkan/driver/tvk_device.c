@@ -613,7 +613,7 @@ tvk_run_cmd(struct tvk_device *dev, struct tvk_cmd_buffer *cmd)
    uint32_t from = 0, ib = 0;
    int ret;
    /* Not when every address was named while recording: those memories are in cmd->refs already. */
-   dev->run_global = cmd->usa_global && (cmd->global_write || !cmd->names || cmd->nameless);
+   dev->run_global = cmd->usa_global && (!cmd->names || cmd->nameless);
    dev->run_global_write = cmd->global_write;
    /* invocaciones de cálculo de las estadísticas: lo de los directos; los indirectos suman al resolverse */
    util_dynarray_foreach(&cmd->stat_cells, struct tvk_stat_cell, c)

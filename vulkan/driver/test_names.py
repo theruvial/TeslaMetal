@@ -11,7 +11,8 @@ here = Path(__file__).resolve().parent
 read = lambda name: (here / name).read_text(encoding="utf8")
 cmd, draw, device = read("tvk_cmd_buffer.c"), read("tvk_cmd_draw.c"), read("tvk_device.c")
 ref = cmd[cmd.index("void\ntvk_cmd_ref_bo("):cmd.index("static struct tvk_bo *\ntvk_cmd_new_bo(")]
-names = cmd[cmd.index("PUBLIC void\ntvk_MetalNames1("):cmd.index("/* Only for the synthetic Metal")]
+names = cmd[cmd.index("static void\ntvk_name_address("):cmd.index("/* Only for the synthetic Metal")]
+kernel = cmd[cmd.index("cmd->usa_global = true;"):cmd.index("p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_GLOBAL(i), 5);")]
 line = lambda text, start: text[text.index(start):text.index(";", text.index(start)) + 1]
 source = r"""
 #include <assert.h>
@@ -24,7 +25,7 @@ struct tvk_submit_bo { struct tvk_bo *bo; bool write; };
 struct tvk_device_memory { struct tvk_bo bo; };
 struct tvk_device { int bda_lock; unsigned bda; struct tvk_device_memory mem[4]; bool run_global; };
 struct refs { struct tvk_submit_bo data[8]; unsigned n; };
-struct tvk_cmd_buffer { struct tvk_device *dev; struct refs refs; bool usa_global, global_write, names, nameless; };
+struct tvk_cmd_buffer { struct tvk_device *dev; struct refs refs; bool usa_global, global_write, names, nameless, cs_names; };
 typedef struct tvk_cmd_buffer *VkCommandBuffer;
 #define VK_FROM_HANDLE(t, v, h) struct t *v = (h)
 #define tvk_cmd_device(c) ((c)->dev)
@@ -37,6 +38,9 @@ typedef struct tvk_cmd_buffer *VkCommandBuffer;
 """ + ref + names + r"""
 static void a_draw_reads_through_addresses(struct tvk_cmd_buffer *cmd) {
    """ + line(draw, "cmd->usa_global = true;") + line(draw, "cmd->nameless |=") + r"""
+}
+static void a_kernel_stores_through_addresses(struct tvk_cmd_buffer *cmd) {
+   """ + kernel + r"""
 }
 static bool lists_everything(struct tvk_cmd_buffer *cmd) {
    struct tvk_device *dev = cmd->dev;
@@ -61,10 +65,29 @@ int main(void) {
    c.refs.data[0].write = true;
    tvk_MetalNames1(&c, 0x10000);
    assert(c.refs.n == 2 && c.refs.data[0].write);
-   /* compute may store anywhere */
-   c.global_write = true;
+   /* a kernel whose buffers nobody named may store anywhere, also after a draw that was named */
+   a_kernel_stores_through_addresses(&c);
+   assert(c.global_write && lists_everything(&c));
+   /* a kernel with its buffers named lists those as written, and nothing else (57 ms per WebGL draw, 2026-12-31) */
+   c = (struct tvk_cmd_buffer){ .dev = &dev };
+   tvk_MetalNames1(&c, 0x10000);
+   tvk_MetalNames2(&c, 0x10000, true);
+   tvk_MetalNames2(&c, 0x11000, false);
+   assert(c.refs.n == 2 && c.refs.data[0].write && !c.refs.data[1].write);
+   a_kernel_stores_through_addresses(&c);
+   assert(c.global_write && !lists_everything(&c));
+   /* one kernel's names do not speak for the next kernel */
+   a_kernel_stores_through_addresses(&c);
    assert(lists_everything(&c));
-   c.global_write = false;
+   c = (struct tvk_cmd_buffer){ .dev = &dev };
+   tvk_MetalNames2(&c, 0x20800, true);
+   a_kernel_stores_through_addresses(&c);
+   assert(lists_everything(&c));
+   c = (struct tvk_cmd_buffer){ .dev = &dev };
+   tvk_MetalNames1(&c, 0x10000);
+   tvk_MetalNames1(&c, 0x11000);
+   a_draw_reads_through_addresses(&c);
+   assert(c.refs.n == 2 && !lists_everything(&c));
    /* an address past the end of a memory belongs to nobody */
    tvk_MetalNames1(&c, 0x20800);
    assert(c.refs.n == 2 && lists_everything(&c));
@@ -86,4 +109,7 @@ with tempfile.TemporaryDirectory(dir=here) as tmp:
     subprocess.run([Path(tmp, "test.exe")], check=True)
 assert "cmd->usa_global = cmd->names = cmd->nameless = false;" in cmd
 layer = (here / "../../metal/TVKMetal.m").read_text(encoding="utf8")
-assert "if(nameAddress&&!compute&&!c->borrowed){" in layer
+hold = layer.index("if(c->borrowed&&(nameKernel||nameAddress)){")
+assert hold < layer.index("if(nameKernel&&compute){") < layer.index("if(nameAddress&&!compute){")
+assert "[c->inlineData addObject:b]" in layer[hold:hold + 300] and "[c->inlineData addObject:p]" in layer[hold:hold + 300]
+assert "cmd->cs_names = false;" in cmd
