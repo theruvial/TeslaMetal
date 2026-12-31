@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #import <dispatch/dispatch.h>
+#import <QuartzCore/QuartzCore.h>
 #include "reference.h"
 #include "imports.h"
 #import <IOSurface/IOSurface.h>
@@ -477,6 +478,47 @@ static int handoff_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
     return ok;
 }
 
+// Video: a new surface and a new texture for every picture, all of one shape. The layer reuses the image behind them
+// (Spare.inc), so each round must show its own surface and nothing of the one before. Prints the time a round takes.
+static int pictures_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
+{
+    enum {W=1280,H=720,ROUNDS=60};
+    NSDictionary *props=@{(__bridge NSString *)kIOSurfaceWidth:@(W),(__bridge NSString *)kIOSurfaceHeight:@(H),
+        (__bridge NSString *)kIOSurfaceBytesPerElement:@2,(__bridge NSString *)kIOSurfacePixelFormat:@((uint32_t)'2C08')};
+    id<MTLBuffer> out=[d newBufferWithLength:W*H*2 options:0];
+    MTLTextureDescriptor *desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG8Unorm
+        width:W height:H mipmapped:NO];
+    desc.usage=MTLTextureUsageShaderRead;
+    double making=0;
+    unsigned wrong=0;
+    for (int round=0;round<ROUNDS && !wrong;round++) @autoreleasepool {
+        IOSurfaceRef s=IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        if (!s || !out || IOSurfaceLock(s,0,NULL)) return 0;
+        size_t row=IOSurfaceGetBytesPerRow(s);
+        uint8_t *p=IOSurfaceGetBaseAddress(s);
+        for (int y=0;y<H;y++) for (int x=0;x<W;x++) ((uint16_t *)(p+y*row))[x]=(uint16_t)(round*1031+y*127+x);
+        IOSurfaceUnlock(s,0,NULL);
+        double from=CACurrentMediaTime();
+        id<MTLTexture> t=[d newTextureWithDescriptor:desc iosurface:s plane:0];
+        making+=CACurrentMediaTime()-from;
+        id<MTLCommandBuffer> cmd=[q commandBuffer];
+        id<MTLBlitCommandEncoder> e=t?[cmd blitCommandEncoder]:nil;
+        if (!e) {CFRelease(s);return 0;}
+        [e copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(W,H,1)
+            toBuffer:out destinationOffset:0 destinationBytesPerRow:W*2 destinationBytesPerImage:W*H*2];
+        [e endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        const uint16_t *got=out.contents;
+        for (int y=0;y<H;y+=7) for (int x=0;x<W;x+=5) wrong+=got[y*W+x]!=(uint16_t)(round*1031+y*127+x);
+        if (cmd.error || wrong) fprintf(stderr,"pictures round %d: %u wrong pixels\n",round,wrong);
+        wrong+=cmd.error!=nil;
+        CFRelease(s);
+    }
+    printf("making a picture's texture: %.2f ms\n",1000*making/ROUNDS);
+    return !wrong;
+}
+
 @protocol TVImportProbe
 - (BOOL)hasSurfaceImport;
 @end
@@ -822,7 +864,7 @@ int main(int argc,char **argv)
             {"compute_threads",compute_threads},{"compute_indirect",compute_indirect},
             {"nocopy",nocopy_probe},{"nocopy_draw",nocopy_draw_probe},
             {"spill",spill_probe},{"busy",busy_probe},{"twins",twins_probe},{"readback",readback_probe},{"reduced",reduced_probe},
-            {"constants",constants_probe},{"handoff",handoff_probe},{"heaps",heaps_probe},{"events",events_probe},{"commands",commands_probe},
+            {"constants",constants_probe},{"handoff",handoff_probe},{"pictures",pictures_probe},{"heaps",heaps_probe},{"events",events_probe},{"commands",commands_probe},
             {"passes",passes_probe},{"blits",blits_probe},
             {"views",views_probe},{"faces",faces_probe},{"alpha",alpha_probe},
             {"stencil",stencil_probe},{"samplers",samplers_probe},{"formats",formats_probe},{"bc",bc_probe},{"3d",volume_probe},{"visibility",visibility_probe},{"msaa",msaa_probe},{"more_formats",more_formats_probe}
