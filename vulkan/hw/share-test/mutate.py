@@ -33,6 +33,7 @@ mutants=[
  ('any trap is memory','hw/submit.c','(trap & ~(uint32_t)MEMORY_TRAPS)','0'),
  ('page fault left unacknowledged','hw/chip.c','if (vm&0x80000000) wr(g,0x100c90,vm);','(void)vm;'),
  ('traps left standing','hw/chip.c','        trap_ack(g);','        (void)trap_ack;'),
+ ('no reset limit','hw/submit.c','g->resets >= 3 &&','g->resets >= 3000 &&'),
  ('watchdog doubled','hw/submit.c','WATCHDOG_NS = 1000000000','WATCHDOG_NS = 2000000000'),
 ]
 run(root)
