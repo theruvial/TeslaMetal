@@ -29,11 +29,44 @@ static int idle(struct gpu *g)
     return 0;
 }
 
-static int faults(struct gpu *g)
+static int fifo_faults(struct gpu *g)
 {
     return rd(g,0x140) || rd(g,0x1140) || rd(g,0x2140) || rd(g,0x2100)
-        || (rd(g,0x100c90) & 0x80000000) || (rd(g,0x3228) & 0xe0000000)
+        || (rd(g,0x3228) & 0xe0000000)
         || (rd(g,0x32ec) & 0x100) || rd(g,0x1540)!=UNITS;
+}
+
+static int faults(struct gpu *g)
+{
+    return fifo_faults(g) || (rd(g,0x100c90) & 0x80000000);
+}
+
+/* nouveau nv50_gr_trap_handler's acknowledgements, for the units that touch memory. Switching GR off does not
+ * clear them all: an M2MF fault outlived a restart (2026-12-31). The engine is not resumed; the reset follows. */
+static void trap_ack(struct gpu *g)
+{
+    uint32_t trap=rd(g,0x400108), units=rd(g,0x1540);
+    if (!trap) return;
+    wr(g,0x400500,0);
+    if (trap&0x002) {
+        wr(g,0x400040,2);
+        wr(g,0x400040,0);
+        wr(g,0x406800,0xc0000000);
+    }
+    if (trap&0x004) wr(g,0x400c04,0xc0000000);
+    if (trap&0x010) wr(g,0x405018,0xc0000000);
+    for (unsigned tp=0; tp<16; ++tp) {
+        if (!(units&1u<<tp)) continue;
+        if (trap&0x040) wr(g,0x408600+(tp<<11),0xc0000000);
+        if (trap&0x080) {
+            for (unsigned mp=0; mp<4; ++mp)
+                if (units&1u<<(24+mp)) wr(g,0x408114+(tp<<11)+(mp<<7),0);
+            wr(g,0x40831c+(tp<<11),0xc0000000);
+        }
+        if (trap&0x100) wr(g,0x408708+(tp<<11),0xc0000000);
+    }
+    wr(g,0x400108,trap);
+    wr(g,0x400100,rd(g,0x400100));
 }
 
 /* Called under exclusive ownership after display verification, BEFORE
@@ -206,7 +239,7 @@ int gpu_restart(struct gpu *g, uint64_t ref)
             rd(g,MC)!=(0xc0912111u|GR) || rd(g,0x1540)!=UNITS ||
             rd(g,0x100e10)!=GPU_PHYS>>12 || rd(g,0x100e14)!=0x10000 ||
             rd(g,0x2600) || rd(g,0x2604)!=(0x80000000u|((gpu_private(g,GPU_INST)+0x4200)>>8)) ||
-            rd(g,0x32f4)!=GPU_LIST>>12 || faults(g) || (rd(g,0x1100)&8))
+            rd(g,0x32f4)!=GPU_LIST>>12 || fifo_faults(g) || (rd(g,0x1100)&8))
             return -1;
         for (unsigned i=2; i<128; ++i)
             if (rd(g,0x2600+4*i)&0x80000000u) return -1;
@@ -216,12 +249,16 @@ int gpu_restart(struct gpu *g, uint64_t ref)
         if ((rd(g,0x2500)|rd(g,0x3250)|rd(g,0x3200))&1) return -1;
         wr(g,0x2604,0);
         if (rd(g,0x2604)) return -1;
+        trap_ack(g);
         wr(g,MC,0xc0912111u);
         delay_us(g,1000);
         if (rd(g,MC)!=0xc0912111u) return -1;
         g->s.up = g->s.bound = 0;
         g->pending = 0;
     }
+    /* With GR off nothing can fault any more, so this acknowledgement holds. */
+    uint32_t vm=rd(g,0x100c90);
+    if (vm&0x80000000) wr(g,0x100c90,vm);
     g->s.lost = 0;
     if (gpu_up(g)) return gpu_fault(g,0xd010);
     g->s.up = 1;

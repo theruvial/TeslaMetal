@@ -30,7 +30,7 @@
 extern "C" {
 extern kern_return_t _start(kmod_info_t *, void *);
 extern kern_return_t _stop(kmod_info_t *, void *);
-KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.51", _start, _stop);
+KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.52", _start, _stop);
 __private_extern__ kmod_start_func_t *_realmain = nullptr;
 __private_extern__ kmod_stop_func_t *_antimain = nullptr;
 __private_extern__ int _kext_apple_cc = __APPLE_CC__;
@@ -963,8 +963,9 @@ void TVKGPU::keepLost() {
         // Hardware may still DMA. Keep this instance and its reservations until reboot.
         pinned = true;
         retain();
-        IOLog("TVKGPU: device lost, reason 0x%x, retaining arena until reboot. fifo 0x%x trap 0x%x 0x%x vm 0x%x active %u copy 0x%x 0x%x 0x%x 0x%x 0x%x\n",
-              g->s.reason, g->s.value[6], g->s.value[20], g->s.value[21], g->s.value[2], g->s.active & 0xffff,
+        IOLog("TVKGPU: device lost, reason 0x%x, retaining arena until reboot. fifo 0x%x trap 0x%x 0x%x vm 0x%x by 0x%x 0x%x active %u copy 0x%x 0x%x 0x%x 0x%x 0x%x\n",
+              g->s.reason, g->s.value[6], g->s.value[20], g->s.value[21], g->s.value[2], g->vm_fault[2], g->vm_fault[1],
+              g->s.active & 0xffff,
               g->s.value[23], g->s.value[12], g->s.value[13], g->s.value[14], g->s.value[15]);
         IOLockWakeup(lock, g, false);
     }
@@ -977,7 +978,11 @@ void TVKGPU::finish(bool wait) {
     else gpu_poll(g);
     if (!g->pending && !gpu_app(g)) quiet=mach_absolute_time();
     if (before != g->resets)
-        IOLog("TVKGPU: reset %u failed batch %llu trap %x\n", g->resets, g->s.completed, g->s.value[21]);
+        // nouveau nv50_fb_intr: the address is in words 3 to 5, bit 8 of word 5 says read. A write below 4 GiB leaves
+        // word 5 at zero, so the channel in words 1 and 2 tells whether there is a record.
+        IOLog("TVKGPU: reset %u failed batch %llu reason %x trap %x fault %s %02x%04x%04x\n", g->resets, g->s.completed,
+              g->s.reason, g->s.value[21], !(g->vm_fault[1] | g->vm_fault[2]) ? "none" : g->vm_fault[5] & 0x100 ? "read" : "write",
+              g->vm_fault[5] & 0xff, g->vm_fault[4] & 0xffff, g->vm_fault[3] & 0xffff);
     else if (!g->pending && !g->s.lost && !(gpu_app(g) && g->share.owner[GPU_APP].failed)) {
         uint64_t start = clockNS(nullptr);
         for (Shadow *s = shadows; s; s = s->next)

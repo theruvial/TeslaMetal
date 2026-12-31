@@ -19,7 +19,7 @@ The kernel extension checks requests and memory pages. It does **not** check the
 
 ## Which version this is
 
-This is kext **1.3.51** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2026-12-31).
+This is kext **1.3.52** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2026-12-31).
 
 What the private build of this code did on the test Mac:
 
@@ -40,6 +40,8 @@ What the private build of this code did on the test Mac:
 - **Screen tints and colour profiles reach the screen** with `tvkcolour=1` and a small login program, see [accel-driver/README.md](accel-driver/README.md#brightness-and-colour).
 - **Night Shift works**, slider, fade and schedule. macOS only offers it on this Mac with [FeatureUnlock](https://github.com/acidanthera/FeatureUnlock), which isn't part of this repo. macOS's tint doesn't reach our driver, so two small programs read the setting and make the tint. See [accel-driver/README.md](accel-driver/README.md#brightness-and-colour).
 - **Sleep and wake work**, also by closing and opening the lid, with `tvkwake=1` and `tvklid=1`. The desktop came back in three real sleeps in a row, each time about 0.75 seconds after power returned. The first wake showed a garbled picture for a moment, the later two didn't. After the lid closes it takes about 90 seconds until the Mac is asleep. We tested with `sudo pmset -a hibernatemode 0` and on the charger only.
+- A program that reads or writes outside its memory now loses only its own work. The chip is reset under it and the desktop keeps running (tested on the chip, 2026-12-31).
+- Video in a browser draws faster: the memory behind each picture is reused. One 720p60 clip went from 28 to 39 to 47 pictures a second on the display.
 - 3D textures and counting visibility queries work in the Metal layer.
 - **The chip decodes H.264 video**, with firmware you fetch yourself ([Video decoder](#video-decoder)). Every picture we compared, up to 1920x1080, was identical to ffmpeg's. With `system,overlap`, 720p ran at about 82 pictures a second and an upscaled 1080p clip at about 43. That is about twice as fast as 1.3.38. No app uses it yet, only our test program.
 - With `tvkhold=2` a busy program slows the desktop less. A moving blurred window beside one ran at about 57 pictures a second, up from 40. The other program got about 40% less done.
@@ -111,7 +113,7 @@ bash build-on-mac.sh live
 
 The kernel extension has no Apple developer signature. Loading it requires weaker System Integrity Protection settings. macOS may also ask for approval in Security & Privacy. **Keep a recovery boot entry with `tvkoff=1`.**
 
-Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.51 for a first install or upgrade 1.3.40. Check the loaded version after a restart.
+Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.52 for a first install or upgrade 1.3.51. Check the loaded version after a restart.
 
 The driver leaves the chip alone unless you set a level. By default only root can open it. The demos check for root too.
 

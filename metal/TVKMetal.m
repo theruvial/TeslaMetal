@@ -8,6 +8,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <objc/runtime.h>
 #include <dispatch/dispatch.h>
+#include <os/lock.h>
 #include <dlfcn.h>
 #include <unistd.h>
 #include <string.h>
@@ -683,6 +684,7 @@ static uint32_t texelBytes(MTLPixelFormat f){
     TVCommand *copy; id into;
     BOOL timed;
     uint32_t samples; // 1, or 4 for a multisample picture
+    BOOL reusable; NSUInteger shape[5]; // Spare.inc: `image` may serve the next surface of this shape
     BOOL owed; unsigned written; // Lazy.inc
     MTLTextureSwizzleChannels map; BOOL swizzled; // a view that reorders channels (Apple's OpenGL)
     BOOL showPending;
@@ -952,7 +954,9 @@ static void finishStores(TVCommand *c,NSArray *outputs){
 }
 static TVBuffer *spareReadback;
 #ifdef TVK_PRESSURE
+static void dropSpares(double age);
 static void reclaimIdle(void){
+    dropSpares(0);
     @synchronized([TVBuffer class]){
         spareReadback=nil;
         for(unsigned n=0;n<8;n++)if(imports[n].owner&&!imports[n].busy)dropImport(&imports[n]);
@@ -1206,6 +1210,7 @@ static BOOL pixels(TVTexture *t,void *ptr,NSUInteger row,MTLRegion r,NSUInteger 
     return YES;
 }
 static TVTexture *lend(TVTexture *b);
+#include "Spare.inc"
 // A 3D region goes one slice at a time, `image` bytes apart in the caller's memory.
 static void volume(TVTexture *t,void *ptr,NSUInteger row,NSUInteger image,MTLRegion r,NSUInteger level,NSUInteger slice,BOOL upload){
     if(r.size.depth==1){pixels(t,ptr,row,r,level,slice,upload);return;}
@@ -1263,6 +1268,7 @@ static void volume(TVTexture *t,void *ptr,NSUInteger row,NSUInteger image,MTLReg
     if(backing)releaseImport((__bridge const void *)self,YES);
     copy=nil;
     if(view)vkDestroyImageView(gpu,view,NULL);
+    if(reusable&&image&&mem&&keepSpare((const SpareKey *)shape,image,mem))return;
     if(image)vkDestroyImage(gpu,image,NULL);
 #ifdef TVK_PRESSURE
     if(mem)pictures--;
@@ -1322,6 +1328,24 @@ static TVTexture *makeTexture(MTLTextureDescriptor *d,BOOL timed){
     return t;
 }
 #include "ColorTable.inc"
+// For an IOSurface: the caller sets `backing`, and with it the surface becomes the source of every pixel.
+static TVTexture *surfaceImage(MTLTextureDescriptor *d){
+    SpareKey k;Spare s;
+    _Static_assert(sizeof k==sizeof ((TVTexture *)0)->shape,"the shape is a SpareKey");
+    if(!spareKey(d,&k))return makeTexture(d,NO);
+    TVTexture *t=nil;
+    if(takeSpare(&k,&s)){
+        t=[TVTexture new];
+        t->image=s.image;t->mem=s.mem;
+        t->w=d.width;t->h=d.height;t->deep=1;t->texel=texelBytes(d.pixelFormat);t->pixel=d.pixelFormat;
+        t->storage=d.storageMode;t->usage=d.usage;t->kind=MTLTextureType2D;t->samples=t->levels=t->slices=1;
+        t->aspect=VK_IMAGE_ASPECT_COLOR_BIT;
+        if(!createView(t,NO))return refuse(NULL,@"view of a reused image");
+    }else t=makeTexture(d,NO);
+    // Depth has other aspects, and no video picture has it.
+    if(t&&t->aspect==VK_IMAGE_ASPECT_COLOR_BIT){t->reusable=YES;memcpy(t->shape,&k,sizeof k);}
+    return t;
+}
 static TVTexture *texture(MTLTextureDescriptor *d){
     TVTexture *table=neutralTable(d);
     return table?:makeTexture(d,NO);
@@ -3344,7 +3368,7 @@ static BOOL stencilUsed(MTLStencilDescriptor *s){
             width:(width+scale-1)/scale height:(height+scale-1)/scale mipmapped:NO];
         small.storageMode=d.storageMode;small.usage=d.usage;d=small;
     }
-    TVTexture *t=texture(d);
+    TVTexture *t=surfaceImage(d);
     if(t&&scale>1){t->scale=scale;t->originalW=width;t->originalH=height;}
     if(t){t->backing=(__bridge id)s;t->plane=(uint32_t)plane;}
     if(t&&scale==1)@synchronized([TVTexture class]){

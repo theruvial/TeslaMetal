@@ -22,6 +22,12 @@ void gpu_release(void*,uint64_t) { --used; }
 int gpu_relocate(void*,uint32_t,uint64_t,int,uint64_t*,uint64_t*) { return -1; } // nothing moves here
 int gpu_show(gpu*,uint64_t,uint32_t,uint32_t) { return -1; }
 int gpu_restart(gpu*,uint64_t) { return -1; } // recovery is off here
+// Sharing is off here too, so nothing asks for these.
+int gpu_tlb(gpu*) { return -1; }
+int gpu_build_directory(gpu*) { return -1; }
+uint64_t gpu_arena_free(const gpu*) { return 0; }
+int gpu_fifo_clean(gpu*) { return -1; }
+int gpu_show_enable(gpu*) { return -1; }
 int gpu_channel_create(void *ctx,uint32_t,uint64_t ref,const tvk_engine_object*,uint32_t n,uint64_t *cookie) {
     if (n != 4) return -1;
     *cookie = static_cast<gpu*>(ctx)->ref = ref;
