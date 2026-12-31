@@ -414,6 +414,10 @@ extern "C" __declspec(dllexport) int frame(unsigned f, const unsigned long long 
     def test_firefox_requires_an_explicit_share_property_and_helpers_stay_out(self):
         self.assertFalse(self.dll.shareProbe(b"firefox",0))
         self.assertTrue(self.dll.shareProbe(b"firefox",1))
+        self.assertFalse(self.dll.shareProbe(b"patina",0))
+        self.assertTrue(self.dll.shareProbe(b"patina",1))
+        for name in (b"Patina",b"patin",b"patina2"):
+            self.assertFalse(self.dll.shareProbe(name,1))
         for name in (b"plugin-container",b"Firefox",b"firefox-helper",b"WindowServer"):
             self.assertFalse(self.dll.shareProbe(name,1))
 

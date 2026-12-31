@@ -119,6 +119,9 @@ int gpu_video_start(struct gpu *g, const struct gpu_video_fw fw[3])
         power_down(g, mc);
         return GPU_VIDEO_ENGINE;
     }
+    /* Read only, for the log: what nouveau's clk/gt215.c needs for the video clock. */
+    static const uint32_t clock[6] = { 0x41a4, 0x471c, 0xe820, 0xe824, 0xe8a0, 0xe8a4 };
+    for (unsigned i = 0; i < 6; i++) g->video_clock[i] = rd(g, clock[i]);
     g->video_mc = mc;
     return GPU_VIDEO_OK;
 }

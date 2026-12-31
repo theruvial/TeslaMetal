@@ -107,13 +107,29 @@ These boot arguments are for TVKScreen. All are off unless set to `1`.
 | `tvkcolour=1` | Accept colour tables from the login program below |
 | `tvkvblidle=1` | Stop the refresh timer when nobody asks for it. On the test Mac it never did stop, and did no harm |
 
-macOS doesn't hand its colour table to a driver like this one. A small program in your login session reads the table once a second and passes it on. Run this without `sudo`:
+macOS doesn't hand its colour table to a driver like this one. A small program in your login session reads the table twice a second and passes it on. Run this without `sudo`:
 
 ```bash
 bash colour/follow.sh on
 ```
 
 `follow.sh off` removes it again. `build/tvkcolour tint 1 0.8 0.6 10` tints the screen for ten seconds.
+
+**Night Shift** needs one more program. It runs as root, because only root can read the setting, and copies on/off and strength into a small file. The login program above makes the tint from it. macOS must offer Night Shift first, on this Mac with [FeatureUnlock](https://github.com/acidanthera/FeatureUnlock).
+
+```bash
+sudo bash colour/nightshift.sh on
+```
+
+`sudo bash colour/nightshift.sh off` removes it again.
+
+**Brightness after a restart:** the firmware starts at its own level. This installs a login program that saves the level when you log out and sets it again. It uses the private call behind macOS's own slider, the way [Hammerspoon](https://github.com/Hammerspoon/hammerspoon) does. We have only seen it work with the brightness at full.
+
+```bash
+sudo bash tools/bright-install.sh
+```
+
+`sudo bash tools/bright-install.sh remove` takes it out.
 
 ## Starting directly
 

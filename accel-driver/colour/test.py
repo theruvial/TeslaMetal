@@ -4,7 +4,8 @@ from pathlib import Path
 
 root = Path(__file__).resolve().parent
 tools = Path(os.environ["CLANG_BIN"])
-assert b"\r" not in (root / "follow.sh").read_bytes()
+for name in ("follow.sh", "nightshift.sh"):
+    assert b"\r" not in (root / name).read_bytes(), name
 with tempfile.TemporaryDirectory() as tmp:
     def run(tool, *args):
         subprocess.run([tools / (tool + ".exe"), *args], cwd=tmp, check=True, env=dict(os.environ, TMP=tmp, TEMP=tmp))

@@ -19,7 +19,7 @@ The kernel extension checks requests and memory pages. It does **not** check the
 
 ## Which version this is
 
-This is kext **1.3.38** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2026-12-31).
+This is kext **1.3.40** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2026-12-31).
 
 What the private build of this code did on the test Mac:
 
@@ -35,9 +35,10 @@ What the private build of this code did on the test Mac:
 - The other program always gets a third of the graphics memory. It can now borrow up to two thirds while nobody else needs it. Before this, Firefox ran out during full-screen video and crashed.
 - **Firefox drew pages, video and WebGL on the chip beside the desktop, but only with test settings** that keep its drawing out of its sandboxed graphics process. An ordinary Firefox still draws with the processor.
 - A compute job now tells the kernel extension which memory it uses. Before, the extension copied all mapped memory back after each one, about 50 ms. A WebGL cube at 800x500 went from 11 to 29 pictures a second. That goes through macOS's OpenGL, so it also needs the bridge that isn't in this copy.
-- **The brightness slider and keys work** with `tvkbright=1`, and stay set over a restart. With `tvkscreensleep=1` the panel's light goes off when macOS turns the display off. Before, the last picture stayed lit.
-- **Screen tints and colour profiles reach the screen** with `tvkcolour=1` and a small login program, see [accel-driver/README.md](accel-driver/README.md#brightness-and-colour). macOS itself doesn't offer Night Shift on this Mac.
-- **The chip decodes H.264 video**, with firmware you fetch yourself ([Video decoder](#video-decoder)). All 210 pictures we compared, up to 1920x1080, were identical to ffmpeg's. 720p ran at about 38 pictures a second and an upscaled 1080p clip at about 21. No app uses it yet, only our test program.
+- **The brightness slider and keys work** with `tvkbright=1`. An earlier version of this page said the level survives a restart. It didn't. A small login program now sets it again, but we have only seen that with the brightness at full. With `tvkscreensleep=1` the panel's light goes off when macOS turns the display off. Before, the last picture stayed lit.
+- **Screen tints and colour profiles reach the screen** with `tvkcolour=1` and a small login program, see [accel-driver/README.md](accel-driver/README.md#brightness-and-colour).
+- **Night Shift works**, slider, fade and schedule. macOS only offers it on this Mac with [FeatureUnlock](https://github.com/acidanthera/FeatureUnlock), which isn't part of this repo. macOS's tint doesn't reach our driver, so two small programs read the setting and make the tint. See [accel-driver/README.md](accel-driver/README.md#brightness-and-colour).
+- **The chip decodes H.264 video**, with firmware you fetch yourself ([Video decoder](#video-decoder)). Every picture we compared, up to 1920x1080, was identical to ffmpeg's. With `system,overlap`, 720p ran at about 82 pictures a second and an upscaled 1080p clip at about 43. That is about twice as fast as 1.3.38. No app uses it yet, only our test program.
 - With `tvkhold=2` a busy program slows the desktop less. A moving blurred window beside one ran at about 57 pictures a second, up from 40. The other program got about 40% less done.
 - The Metal layer now takes BC1 to BC7 compressed pictures, 4x multisampling and more pixel formats.
 - The Metal layer and the translator understand more of what macOS's own OpenGL sends: whole-number pixel formats, swizzled views, combined depth and stencil, and pictures turned over. **OpenGL itself is not in this copy**, because the bridge to it is under another licence (GPL-3.0).
@@ -48,7 +49,7 @@ Not proven on the chip:
 - Hours of load, or a hot room, with the divider out. The driver puts it back at 85 °C and takes it out again once the chip has cooled down. Both happened for real during video tests with the fan at its slowest setting.
 - Going back to the processor's path after a fault, and recovery from a stalled shader (`tvkrecover=1`). The chip was not made to fail. `tvkrecover` also doesn't save the page table of the `tvkmove` range.
 - An ordinary app beside the desktop, more than two programs at once, sleep with `tvkshare`, a second screen and mode changes.
-- System sleep. With `tvkwake=1` the test Mac slept, woke up and answered over the network, but its screen stayed black until a restart. Leave it off.
+- System sleep. With `tvkwake=1` the test Mac slept, woke up and answered over the network, but its screen stayed black until a restart. 1.3.40 tries to set the screen up again, but the display engine refuses the settings. The desktop also loses the chip then. Leave it off.
 
 **This published copy itself hasn't been run on the Mac.** It wasn't built there either; a private build of nearly the same code was, with the OpenGL bridge added and one more Firefox process name on the list for `tvkshare`. It passed the checks that run on a PC.
 
@@ -107,7 +108,7 @@ bash build-on-mac.sh live
 
 The kernel extension has no Apple developer signature. Loading it requires weaker System Integrity Protection settings. macOS may also ask for approval in Security & Privacy. **Keep a recovery boot entry with `tvkoff=1`.**
 
-Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.38 for a first install or upgrade 1.3.35. Check the loaded version after a restart.
+Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.40 for a first install or upgrade 1.3.38. Check the loaded version after a restart.
 
 The driver leaves the chip alone unless you set a level. By default only root can open it. The demos check for root too.
 
@@ -183,7 +184,10 @@ With `tvkvideo=1` set, decode a raw H.264 file. `-` in place of the output name 
 
 ```bash
 sudo ./tvk-metal-video decode "$HOME/tvk-firmware" clip.h264 /tmp/out 60
+sudo ./tvk-metal-video decode "$HOME/tvk-firmware" clip.h264 - 600 0 system,overlap
 ```
+
+The second line is the fast way. The `0` means no fixed rate. `system` puts the pictures in normal memory, `overlap` starts the next picture early, and `split` times each engine by itself.
 
 Tried so far: four progressive H.264 clips from 400x300 to 1920x1080. Interlaced video and other codecs are not.
 

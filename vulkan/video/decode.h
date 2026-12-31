@@ -29,9 +29,21 @@ struct tvkv_frame {
      * submission, waiting (which includes the kext copying the result back), and undoing
      * the tiling. */
     uint64_t ns_prepare, ns_submit, ns_wait, ns_copy;
+    uint64_t ns_part[5]; /* with TVKV_SPLIT: from submission to done, see TVKV_PARTS */
+    int system;          /* the pictures are in system memory */
 };
 
-enum { TVKV_PREPARE, TVKV_SUBMIT, TVKV_WAIT, TVKV_COPY, TVKV_WRITE, TVKV_STAGES };
+/* Put the pictures and the engines' status in system memory, which the program reads with no
+ * copy by the kext. Falls back to video memory if the kext refuses. */
+#define TVKV_SYSTEM_PICTURES 1u
+/* One engine per submission, to time them: BSP, VP, PPP, then a submission that does nothing
+ * (the round trip), then one that only brings the pictures back (round trip and copy). */
+#define TVKV_SPLIT 2u
+/* Start the next picture before undoing the tiling of this one. Ignored with TVKV_SPLIT. */
+#define TVKV_OVERLAP 4u
+#define TVKV_PARTS 5
+
+enum { TVKV_PREPARE, TVKV_SUBMIT, TVKV_WAIT, TVKV_COPY, TVKV_WRITE, TVKV_PART, TVKV_STAGES = TVKV_PART + TVKV_PARTS };
 
 /* Sums over the pictures after the first, which carries the setting up. With a period, a
  * picture is late when it is not ready one period after the last was due. */
@@ -48,6 +60,6 @@ uint64_t tvkv_timing_add(struct tvkv_timing *, const struct tvkv_frame *, uint64
 /* 0 when every picture, or `limit` of them, was decoded and handed to `frame` (which stops the
  * decode by returning nonzero). Otherwise `why` says what went wrong. */
 int tvkv_decode_stream(const struct tvkv_gpu *, const uint8_t *stream, size_t bytes,
-                       const uint8_t *firmware, size_t firmware_bytes, uint32_t limit,
+                       const uint8_t *firmware, size_t firmware_bytes, uint32_t limit, uint32_t flags,
                        int (*frame)(void *ctx, const struct tvkv_frame *), void *ctx, char why[160]);
 #endif
