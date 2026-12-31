@@ -18,6 +18,7 @@
 #include "agdc/nvrm-agdc-k5.h"
 #include "agdc/Timing.h"
 #include "Display.h"
+#include "Refusals.h"
 
 #pragma pack(push, 1)
 struct TVKVendorInfo {
@@ -104,6 +105,14 @@ IOReturn TVKDeviceControl::vendor_doDeviceAttribute(unsigned int cmd, unsigned l
         if (r == NVK5_R_BADARG) return kIOReturnBadArgument;
         if (r == NVK5_R_NOTFOUND) return kIOReturnNotFound;
         return kIOReturnUnsupported;
+    }
+    // Past the 48 lines above: each refused command the first time, then its 10th, 100th and so on.
+    static unsigned refused[16], times[16];
+    if (const unsigned count = tvkRefused(refused, times, 16, cmd)) {
+        uint32_t word[4] = {};
+        if (in) __builtin_memcpy(word, in, inSize < sizeof word ? inSize : sizeof word);
+        IOLog("TVKAccel agdc: refusal %u of 0x%x, %lu in %lu out, uid %u, input %08x %08x %08x %08x\n",
+              count, cmd, inSize, outSize ? *outSize : 0, unsigned(kauth_getuid()), word[0], word[1], word[2], word[3]);
     }
     if (say) IOLog("TVKAccel agdc: command 0x%x (%lu bytes in, %lu out) unsupported\n",
                    cmd, inSize, outSize ? *outSize : 0);

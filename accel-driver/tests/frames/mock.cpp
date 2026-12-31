@@ -196,6 +196,7 @@ struct TVKFlip {
     void wr(unsigned a,unsigned v){regs[a/4]=v;}
     bool open(IOPCIDevice*){return true;}
     unsigned rd(unsigned a){return regs[a/4];}
+    bool busy(){return false;}
     bool quick(unsigned at){if(stuck)return false;onPanel=at;return true;}
     void state(const char*){}
     static IOMemoryMap *stolen(unsigned at,unsigned,bool,int){

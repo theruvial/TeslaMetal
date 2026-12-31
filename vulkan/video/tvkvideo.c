@@ -1,5 +1,5 @@
 /*
- * tvkvideo load FOLDER | tvkvideo stop | tvkvideo decode FOLDER STREAM.h264 OUT [PICTURES [FPS [system,split,overlap]]]
+ * tvkvideo load FOLDER | tvkvideo stop | tvkvideo decode FOLDER STREAM.h264 OUT [PICTURES [FPS [plain|system,split,overlap]]]
  * Hands the video engines' firmware to TVKGPU, and decodes an H.264 elementary stream with them. The files are NVIDIA's and stay in a local
  * folder; fetch-video-firmware.py makes it. Run as root on a Mac booted with tvkvideo=1.
  * The name matters: with tvkshare the kext admits only tvk-metal-* programs besides the desktop.
@@ -9,15 +9,15 @@
  * decode writes OUT.nv12 (the pictures, in decoding order), OUT.txt (one line each) and the first
  * picture as the chip left it, OUT.luma and OUT.chroma. An OUT of - writes nothing. With FPS the
  * pictures are asked for at that rate and late ones counted. The end of the run says where the
- * time went, per picture after the first. The last word changes how: system puts the pictures
+ * time went, per picture after the first. The last word says how: system puts the pictures
  * in system memory, split times each engine apart, overlap builds and copies out while the
- * engines work.
+ * engines work. Without it, or with -, it is system,overlap; plain is none of the three.
  */
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "decode.h" /* the flags, also for the PC tests */
 #ifndef TVKVIDEO_OFFLINE
-#include "decode.h"
 #include "tvk_iokit.h"
 #include <IOKit/IOKitLib.h>
 #include <stdlib.h>
@@ -30,8 +30,26 @@ static const struct { const char *name; size_t size; } image[3] = {
 };
 static const char *const result[] = {
     "ok", "firmware missing", "firmware has the wrong size",
-    "not now: the graphics side is down or video is already on", "an engine did not start",
+    "not now: the graphics side is down", "an engine did not start", "already on",
 };
+
+/* What to say about the kext's answer to a load or stop. A second load is not a failure. */
+static const char *answer(int loading, int64_t rc, int *failed)
+{
+    static char line[80];
+    const int known = rc >= 0 && rc < (int64_t)(sizeof result / sizeof result[0]);
+    *failed = rc && !(known && !strcmp(result[rc], "already on"));
+    snprintf(line, sizeof line, "video %s: %s", loading ? "load" : "stop", known ? result[rc] : "failed");
+    return line;
+}
+
+/* The last word of "decode". Without one, the pictures go the fast way. */
+static uint32_t how_flags(const char *how)
+{
+    if (!how || !*how || !strcmp(how, "-")) return TVKV_SYSTEM_PICTURES | TVKV_OVERLAP;
+    return (strstr(how, "system") ? TVKV_SYSTEM_PICTURES : 0) | (strstr(how, "split") ? TVKV_SPLIT : 0) |
+           (strstr(how, "overlap") ? TVKV_OVERLAP : 0);
+}
 
 static int read_images(const char *folder, unsigned char *out)
 {
@@ -72,8 +90,9 @@ static int send(const unsigned char *images, size_t n)
         fprintf(stderr, "TVKGPU refused (0x%x). It needs root and the boot argument tvkvideo=1.\n", k);
         return 1;
     }
-    printf("video %s: %s\n", n ? "load" : "stop", (int64_t)rc >= 0 && rc < 5 ? result[rc] : "failed");
-    return rc ? 1 : 0;
+    int failed;
+    puts(answer(n != 0, (int64_t)rc, &failed));
+    return failed;
 }
 
 static int call(void *ctx, const struct tvk_hdr *q, void *reply, size_t size)
@@ -203,22 +222,20 @@ int main(int argc, char **argv)
 #ifndef TVKVIDEO_OFFLINE
     if (argc >= 5 && argc <= 8 && !strcmp(argv[1], "decode")) {
         if (read_images(argv[2], images)) return 2;
-        send(images, TOTAL); /* "not now" when the engines are already on */
-        const char *how = argc > 7 ? argv[7] : "";
-        flags_asked = (strstr(how, "system") ? TVKV_SYSTEM_PICTURES : 0) | (strstr(how, "split") ? TVKV_SPLIT : 0) |
-                      (strstr(how, "overlap") ? TVKV_OVERLAP : 0);
+        send(images, TOTAL); /* "already on" after the first run */
+        flags_asked = how_flags(argc > 7 ? argv[7] : NULL);
         return decode(argv[2], argv[3], argv[4], argc > 5 ? (uint32_t)atoi(argv[5]) : 60,
                       argc > 6 ? (uint32_t)atoi(argv[6]) : 0, flags_asked);
     }
 #endif
     const int stop = argc == 2 && !strcmp(argv[1], "stop");
     if (!stop && !(argc == 3 && !strcmp(argv[1], "load"))) {
-        fprintf(stderr, "usage: tvkvideo load FOLDER | stop | decode FOLDER STREAM.h264 OUT|- [PICTURES [FPS [system,split,overlap]]]\n");
+        fprintf(stderr, "usage: tvkvideo load FOLDER | stop | decode FOLDER STREAM.h264 OUT|- [PICTURES [FPS [plain|system,split,overlap]]]\n");
         return 64;
     }
     if (!stop && read_images(argv[2], images)) return 2;
 #ifdef TVKVIDEO_OFFLINE
-    (void)result;
+    (void)answer, (void)how_flags;
     printf("offline: would send %d bytes\n", stop ? 0 : TOTAL);
     return 0;
 #else

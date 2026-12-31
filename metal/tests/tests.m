@@ -825,7 +825,7 @@ int main(int argc,char **argv)
             {"constants",constants_probe},{"handoff",handoff_probe},{"heaps",heaps_probe},{"events",events_probe},{"commands",commands_probe},
             {"passes",passes_probe},{"blits",blits_probe},
             {"views",views_probe},{"faces",faces_probe},{"alpha",alpha_probe},
-            {"stencil",stencil_probe},{"samplers",samplers_probe},{"formats",formats_probe},{"bc",bc_probe},{"msaa",msaa_probe},{"more_formats",more_formats_probe}
+            {"stencil",stencil_probe},{"samplers",samplers_probe},{"formats",formats_probe},{"bc",bc_probe},{"3d",volume_probe},{"visibility",visibility_probe},{"msaa",msaa_probe},{"more_formats",more_formats_probe}
         };
         for(unsigned i=0;argc==2&&i<sizeof extra/sizeof *extra;i++)if(!strcmp(argv[1],extra[i].name)){
             id<MTLDevice> d=TVKMetalCreateDevice();

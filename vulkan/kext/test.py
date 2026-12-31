@@ -35,3 +35,16 @@ with tempfile.TemporaryDirectory(dir=root) as tmp:
     if result:
         raise SystemExit(f"failed at checks.cpp:{result}")
     print("Kext host checks passed")
+# What tools/tvk-replay.py sends is what kext/Replay.h reads.
+import importlib.util
+spec = importlib.util.spec_from_file_location("tvk_replay", root.parent / "tools/tvk-replay.py")
+tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+assert tool.encode() == 0xffffffff
+assert tool.encode(0x29109, 5, "buffer", True, True) == 0x29109 | 5 << 32 | 2 << 40 | 3 << 42
+for bad in (dict(inst=-1), dict(table=6)):
+    try:
+        tool.encode(**bad)
+    except ValueError:
+        continue
+    raise SystemExit(f"encode accepted {bad}")

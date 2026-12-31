@@ -33,14 +33,22 @@ static int private_set(CGDirectDisplayID d, float v) { panel = v * 2; printf("pr
 static int private_get(CGDirectDisplayID d, float *v) { *v = panel / 2; return 0; }
 static void *dlopen(const char *p, int f) { return getenv("TVK_NO_PRIVATE") ? 0 : (void *)1; }
 static void *dlsym(void *h, const char *n) { return strstr(n, "Get") ? (void *)private_get : (void *)private_set; }
-static unsigned sleep(unsigned s) { return 0; }
-static int sigemptyset(sigset_t *s) { return 0; }
-static int sigaddset(sigset_t *s, int n) { return 0; }
-static int sigprocmask(int a, const sigset_t *b, sigset_t *c) { return 0; }
-static int sigwait(const sigset_t *s, int *n) { panel = 0.25f; return 0; }
+// Looks after the start are five seconds apart: a drag passes 0.9, stops at 0.25, and then the session breaks and reads full.
+static int looks;
+static unsigned sleep(unsigned s) {
+    static int started;
+    if (s == 5 && started++) {
+        ++looks;
+        if (looks == 1) panel = 0.9f;
+        if (looks == 2) panel = 0.25f;
+        if (looks == 5) panel = 1;
+        if (looks == 6) { fflush(stdout); exit(0); } // killed without warning
+    }
+    return 0;
+}
 static int replace(const char *a, const char *b) { remove(b); return rename(a, b); }
 '''
-HEADERS = ("CoreGraphics/CoreGraphics.h", "IOKit/graphics/IOGraphicsLib.h", "dlfcn.h", "signal.h", "unistd.h")
+HEADERS = ("CoreGraphics/CoreGraphics.h", "IOKit/graphics/IOGraphicsLib.h", "dlfcn.h", "unistd.h")
 
 
 class Bright(unittest.TestCase):
@@ -73,7 +81,7 @@ class Bright(unittest.TestCase):
                                  capture_output=True, text=True).stdout.split("\n")[0]
             return out, (prefs / "tvk-brightness").read_text()
 
-    def test_the_saved_level_comes_back_through_macos_and_the_last_one_is_saved(self):
+    def test_the_saved_level_comes_back_and_a_settled_change_is_saved_without_a_clean_stop(self):
         self.assertEqual(self.run_helper("1.0000\n"), ("private 1.0000", "0.1250\n"))
 
     def test_with_nothing_saved_macos_is_told_the_level_the_panel_has(self):

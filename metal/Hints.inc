@@ -19,7 +19,6 @@
 - (void)textureBarrier{VALIDATE(YES);barrier(cmd->cb);}
 - (void)setDepthBias:(float)b slopeScale:(float)s clamp:(float)c{VALIDATE(b==0&&s==0);}
 - (void)setDepthClipMode:(MTLDepthClipMode)m{VALIDATE(m==MTLDepthClipModeClip);}
-- (void)setVisibilityResultMode:(MTLVisibilityResultMode)m offset:(NSUInteger)o{VALIDATE(m==MTLVisibilityResultModeDisabled);}
 - (void)setColorStoreActionOptions:(MTLStoreActionOptions)o atIndex:(NSUInteger)i{VALIDATE(!o);}
 - (void)setDepthStoreActionOptions:(MTLStoreActionOptions)o{VALIDATE(!o);}
 - (void)setStencilStoreActionOptions:(MTLStoreActionOptions)o{VALIDATE(!o);}

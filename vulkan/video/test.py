@@ -27,4 +27,34 @@ with tempfile.TemporaryDirectory(dir=root) as tmp:
     (folder / 'nvaf_fuc085').write_bytes(bytes(50692))
     assert run('load', folder).returncode == 2
     assert run().returncode == 64
+
+# What the last word of "decode" asks for, and what the program says about a second "load".
+    harness = tmp / 'options.c'
+    harness.write_text('''#include <assert.h>
+#define main tvkvideo_main
+#include "tvkvideo.c"
+#undef main
+int main(void)
+{
+    const uint32_t fast = TVKV_SYSTEM_PICTURES | TVKV_OVERLAP;
+    assert(how_flags(NULL) == fast && how_flags("-") == fast && how_flags("") == fast);
+    assert(how_flags("plain") == 0);
+    assert(how_flags("split") == TVKV_SPLIT);
+    assert(how_flags("overlap") == TVKV_OVERLAP);
+    assert(how_flags("system,split") == (TVKV_SYSTEM_PICTURES | TVKV_SPLIT));
+    int failed = 1;
+    assert(!strcmp(answer(1, 0, &failed), "video load: ok") && !failed);
+    assert(!strcmp(answer(1, 5, &failed), "video load: already on") && !failed);
+    assert(!strcmp(answer(1, 3, &failed), "video load: not now: the graphics side is down") && failed);
+    assert(!strcmp(answer(0, 0, &failed), "video stop: ok") && !failed);
+    assert(!strcmp(answer(1, 99, &failed), "video load: failed") && failed);
+    assert(!strcmp(answer(1, -1, &failed), "video load: failed") && failed);
+    return 0;
+}
+''')
+    options = tmp / 'options.exe'
+    subprocess.run([cc, '-std=c11', '-Wall', '-Wextra', '-Werror', '-DTVKVIDEO_OFFLINE', '-D_CRT_SECURE_NO_WARNINGS',
+                    '-I', root, harness, '-o', options], cwd=tmp, env=dict(os.environ, TMP=str(tmp), TEMP=str(tmp)), check=True)
+    r = subprocess.run([options], capture_output=True, text=True, timeout=20)
+    assert r.returncode == 0, r
 print('tvkvideo checks passed')

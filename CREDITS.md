@@ -15,6 +15,8 @@ The clock decoder in `vulkan/raw/clocks.h` is adapted from Linux 6.12 nouveau's 
 
 The video engine code in `vulkan/hw/video.c` is adapted from Linux 6.12 nouveau (`falcon.c`, `g98.c`, `gt215.c`, MIT, notices in `vulkan/hw/video.NOTICE`). `vulkan/video/vp4.c` is ported from Mesa's nouveau video code by Maarten Lankhorst (MIT, notice in the file). `vulkan/video/fetch-video-firmware.py` runs [envytools](https://github.com/envytools/firmware)' `extract_firmware.py`, which it downloads. NVIDIA's firmware is not part of this repo.
 
+The wake code in `vulkan/kext/Post.h`, `Relight.h` and `Wake.h` follows Linux 6.12 nouveau's `bios/init.c` and its display code (MIT, copyright Red Hat Inc.; the same permission notice as in `vulkan/hw/video.NOTICE`). The video BIOS scripts are read from the Mac's own chip at run time. None of the BIOS is in this repo.
+
 The translator is built into its own library, `libtvk_m2v.dylib`, and the MIT Metal layer calls it through a small C interface. We use it under the LGPL-3.0-or-later option. If you pass on binaries, follow that licence too: include its text and the translator's source, and let people replace the library.
 
 `check/sdk/` and `vulkan/build-tools/standins/` hold small stand-in headers written for syntax checks on a PC. They are not Apple's SDK.

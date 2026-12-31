@@ -44,7 +44,7 @@ _CGDataProviderRelease _CGImageCreate _CGImageRelease _CGBitmapContextCreate _CG
 _CGContextRelease _MTLCreateSystemDefaultDevice _MTLCopyAllDevices
 _CC_SHA256 _CC_SHA256_Init _CC_SHA256_Update _CC_SHA256_Final _close _read _write _open _openat
 _mkdir _getpid _fstat _renameat _unlinkat
-_calloc _cos _cosf _fabs _fclose _fflush _floor _fmax _fmin _fopen _fprintf _free _fwrite
+_abs _calloc _cos _cosf _fabs _fclose _fflush _floor _fmax _fmin _fopen _fprintf _free _fwrite
 _geteuid _mach_task_self _memcmp _memcpy _memset _printf _sin _sinf _stderr _stdout _strcmp
 _atexit _getenv _setenv _strtod _strtol _task_info _usleep _dlopen _dlsym _dladdr _malloc _strlen _snprintf _strncmp ___NSArray0__struct _objc_retainAutorelease _objc_retainAutoreleaseReturnValue _objc_unsafeClaimAutoreleasedReturnValue _posix_memalign _puts
 """.split())

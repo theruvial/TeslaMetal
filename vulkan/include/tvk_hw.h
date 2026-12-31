@@ -88,6 +88,7 @@ static inline int gpu_hold_app(uint64_t now,uint64_t asked,uint64_t quiet,unsign
 struct gpu_dispatch {
     struct gpu_owner owner[GPU_OWNERS];
     uint32_t mode, sleeping, stride;
+    uint32_t refused, held_objects, held_arena; /* why the app got nothing: 1 objects, 2 imports, 3 its share, 4 system */
 };
 
 struct gpu {

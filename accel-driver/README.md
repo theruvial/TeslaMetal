@@ -15,7 +15,7 @@ In the private tree, on the test Mac, the GPU draws the whole logged-in desktop 
 - A plain moving window ran at about 53 to 56 pictures a second and one with blur at about 34. No tearing was seen by eye.
 - macOS is told there is a hardware pointer. The add-on lays it over the finished picture with the processor.
 - The brightness slider and keys and screen tints work, confirmed by eye on 2026-12-31.
-- System sleep, mode changes and a second screen don't work or are untested.
+- System sleep works, also by closing the lid (`tvklid=1`, and `tvkwake=1` for the main driver). Mode changes and a second screen don't work or are untested.
 
 This published copy has passed its PC tests only. **It hasn't been built or run on a Mac.**
 
@@ -106,6 +106,7 @@ These boot arguments are for TVKScreen. All are off unless set to `1`.
 | `tvkscreensleep=1` | Turn the panel's light off when macOS turns the display off |
 | `tvkcolour=1` | Accept colour tables from the login program below |
 | `tvkvblidle=1` | Stop the refresh timer when nobody asks for it. On the test Mac it never did stop, and did no harm |
+| `tvklid=1` | Tell macOS that closing the lid may put the Mac to sleep, 15 seconds after a start or wake. Without it nothing happens when the lid closes |
 
 macOS doesn't hand its colour table to a driver like this one. A small program in your login session reads the table twice a second and passes it on. Run this without `sudo`:
 

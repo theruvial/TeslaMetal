@@ -3,7 +3,7 @@
 @class MTLSharedEventHandle, MTLRenderPipelineReflection;
 typedef NSUInteger MTLPurgeableState, MTLRenderStages, MTLBarrierScope;
 typedef NSUInteger MTLResourceUsage, MTLVisibilityResultMode, MTLStoreActionOptions, MTLCommandBufferErrorOption;
-enum { MTLVisibilityResultModeDisabled=0, MTLCommandBufferErrorOptionNone=0 };
+enum { MTLVisibilityResultModeDisabled=0, MTLVisibilityResultModeBoolean=1, MTLVisibilityResultModeCounting=2, MTLCommandBufferErrorOptionNone=0 };
 typedef uint8_t MTLTextureSwizzle;
 enum { MTLTextureSwizzleRed=2, MTLTextureSwizzleGreen=3, MTLTextureSwizzleBlue=4, MTLTextureSwizzleAlpha=5 };
 typedef struct { MTLTextureSwizzle red, green, blue, alpha; } MTLTextureSwizzleChannels;
@@ -485,6 +485,7 @@ typedef void (^MTLDrawablePresentedHandler)(id<MTLDrawable>);
 @protocol MTLRenderCommandEncoder <MTLCommandEncoder>
 - (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i;
 - (void)setStencilReferenceValue:(uint32_t)v;
+- (void)setVisibilityResultMode:(MTLVisibilityResultMode)m offset:(NSUInteger)o;
 - (void)setDepthStoreAction:(MTLStoreAction)a;
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a;
 - (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)s;

@@ -46,7 +46,8 @@ int gpu_preflight(struct gpu *g)
         return gpu_fault(g,0x100);
     uint32_t slot=rd(g,0x2600), list=rd(g,0x32f4);
     if (faults(g) || (slot && slot!=FW_SLOT) || (rd(g,0x2500)&1) ||
-        (list && list!=GPU_LIST>>12) || rd(g,0x32ec) ||
+        (list && list!=GPU_LIST>>12) ||
+        (rd(g,0x32ec) & ~0x1000u) || /* 0x1000 stays after an empty fetch, seen on a wake (2026-12-31) */
         rd(g,0x100c08) || rd(g,0x100c14))
         return gpu_fault(g,0x101);
     /* Ignore noise only in disabled entries. After our own eviction

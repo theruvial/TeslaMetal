@@ -15,6 +15,7 @@
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <IOKit/ndrvsupport/IOMacOSVideo.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/IODeviceMemory.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread_call.h>
@@ -185,6 +186,20 @@ public:
         vblNext = vblNext && vblNext + period > now ? vblNext + period : now + period;
         thread_call_enter_delayed(vblTimer, vblNext);
     }
+    // macOS ignores the lid until the display code sends this, 15 s after a start or a wake. IOGraphics never does on
+    // the test Mac ("clamshell ... disabled 1", 2026-12-31 11:32), and it switches the lid off again before each sleep.
+    static void lidFire(thread_call_param_t me, thread_call_param_t) {
+        if (static_cast<NVDA *>(me)->power == 0) return; // asleep again: the next wake sends it
+        IOPMrootDomain *root = IOService::getPMRootDomain();
+        const IOReturn r = root ? root->receivePowerNotification(kIOPMEnableClamshell) : kIOReturnNotFound;
+        SAY("lid: closing it puts the Mac to sleep now, 0x%x", r);
+    }
+    void lidSoon() {
+        if (!lidTimer) return;
+        uint64_t when;
+        clock_interval_to_deadline(15, kSecondScale, &when);
+        thread_call_enter_delayed(lidTimer, when);
+    }
     static void vblFire(thread_call_param_t me, thread_call_param_t) {
         NVDA *s = static_cast<NVDA *>(me);
         IOFBInterruptProc proc = __atomic_load_n(&s->vblProc, __ATOMIC_ACQUIRE);
@@ -199,6 +214,7 @@ public:
 
 public:
     TVKSleepRecord asleep = {};
+    thread_call_t lidTimer = nullptr; // only with tvklid=1
     unsigned lost = 0;
     IOService *probe(IOService *provider, SInt32 *score) override {
         if (argument("tvkoff") == 1 || argument("tvkscreen") != 1) return nullptr;
@@ -258,6 +274,8 @@ public:
         window = registers ? registers->map(kIOMapInhibitCache | kIOMapReadOnly) : nullptr;
         SAY("adopted the screen%s", canSleep() ? ", sleep allowed" : "");
         if (colour && gammaLock) setProperty("TVKColourFollow", 1, 32); // colour/follow.c looks for this
+        if (argument("tvklid") == 1 && canSleep() && !lidTimer) lidTimer = thread_call_allocate(lidFire, this);
+        lidSoon();
         // Before macOS starts its display object below us, which searches here for who can set brightness.
         if (argument("tvkbright") == 1) {
             brightness = new TVKBrightness;
@@ -270,6 +288,7 @@ public:
 
     void stop(IOService *provider) override {
         unregisterInterrupt(&vblProc);
+        if (lidTimer) thread_call_cancel(lidTimer);
         if (window) window->release();
         window = nullptr;
         if (brightness) { brightness->write(nullptr); brightness->detach(this); brightness->release(); brightness = nullptr; }
@@ -319,6 +338,8 @@ public:
         tvkPowerEvents(power, to, events);
         const bool waking = power == 0;
         power = to;
+        if (to == 0 && lidTimer) thread_call_cancel(lidTimer);
+        if (waking && to) lidSoon();
         if (waking || to == 0) sleepRecord(waking); // before the light goes off, and as soon as we are back
         for (TVKPowerEvent e : events) {
             if (e == TVKP_WILL_OFF) handleEvent(kIOFBNotifyWillPowerOff);

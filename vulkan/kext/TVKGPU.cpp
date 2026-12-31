@@ -30,7 +30,7 @@
 extern "C" {
 extern kern_return_t _start(kmod_info_t *, void *);
 extern kern_return_t _stop(kmod_info_t *, void *);
-KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.40", _start, _stop);
+KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.51", _start, _stop);
 __private_extern__ kmod_start_func_t *_realmain = nullptr;
 __private_extern__ kmod_stop_func_t *_antimain = nullptr;
 __private_extern__ int _kext_apple_cc = __APPLE_CC__;
@@ -39,6 +39,7 @@ __private_extern__ int _kext_apple_cc = __APPLE_CC__;
 #include "tvk_hw.h"
 #include "Wake.h"
 #include "Relight.h"
+#include "Replay.h"
 #include "display.h"
 #include "ConsoleProof.h"
 #include "video.h"
@@ -242,6 +243,10 @@ class TVKGPU : public IOService, public Apertures {
     bool hot = false;     // put back for plain heat, with everything else in order
     uint32_t calm = 0;    // looks in a row that were cool enough
     uint32_t seconds = 0; // left before the slowdown comes back by itself
+    uint32_t idle = 0;    // tvkidle: the divider field after IDLE_NS without work, 0 = never slowed
+    bool slowed = false;  // the chip is slow because it was idle, not because of heat
+    uint64_t lastWork = 0;
+    void working();
     static void monitor(OSObject *, IOTimerEventSource *);
     bool divider(uint32_t);
     bool cool(uint32_t);
@@ -263,6 +268,10 @@ class TVKGPU : public IOService, public Apertures {
     bool wakeSwitch = false, cold = false; // tvkwake=1 (Wake.h); cold from the restore until the chip is up again
     void sleepNow();
     void relightPanel();
+    bool woke = false;    // a cold chip was restored since the start: there is something to replay
+    uint32_t replays = 0;
+    IOReturn replay(uint64_t);
+    IOReturn setProperties(OSObject *) override;
     uint64_t resumeRef = 0;
     uint32_t deferredClose = 0, deferredApp = 0;
     size_t imageBytes = GPU_FULL_PT+0x4000;
@@ -780,6 +789,12 @@ void TVKGPU::prepare(void *ctx, const tvk_resolved_buffer *buffers, uint32_t cou
 // touches that lock, polls a fence, or schedules work on the submit loop.
 enum { FULL_SECONDS = 120, FULL_ASK_BELOW = 80, FULL_TRIP = 85, FULL_CALM = 3 };
 
+// tvkidle=1 or 2 (with tvkfull=3, off without it): after two seconds with no work the
+// divider goes back to half (1) or quarter speed (2, where the firmware leaves the chip),
+// and the next job lifts it before it is submitted. No PLL, voltage or memory clock is
+// touched: all four speed levels in this chip's BIOS share one voltage (2026-12-31).
+static constexpr uint64_t IDLE_NS = 2000000000ull;
+
 bool TVKGPU::divider(uint32_t field) {
     uint32_t old = rd(g,0x20064);
     if (old == ~0u) return false;
@@ -826,11 +841,22 @@ void TVKGPU::monitor(OSObject *owner, IOTimerEventSource *) {
             if (!s->tripped && !s->cool(FULL_TRIP)) {
                 const uint32_t degrees = rd(s->g,0x20400);
                 s->tripped = true;
+                s->slowed = false;
                 // The same checks with a wider limit: does only the temperature stand in the way?
                 s->hot = degrees >= FULL_ASK_BELOW - 10 && s->cool(130);
             }
             if (s->tripped || (!s->always && s->seconds <= 1)) s->restoreFull();
             else if (!s->always) --s->seconds;
+            if (s->fullActive && s->idle) {
+                const uint64_t now = clockNS(nullptr);
+                // Read without the device lock: a stale value only moves the slowdown by a second.
+                if (s->g->pending) s->lastWork = now;
+                else if (now - s->lastWork >= IDLE_NS && (rd(s->g,0x20064) & 7) < s->idle) {
+                    s->slowed = true;
+                    if (s->idle == TVK_FULL_BACK) s->restoreFull();
+                    else if (!s->divider(s->idle)) { s->tripped = true; s->restoreFull(); }
+                }
+            }
             // Without the next look there is no guard, so do not stay released.
             if (s->fullActive && s->heatTimer->setTimeoutUS(1000000)) s->restoreFull();
         }
@@ -846,7 +872,7 @@ void TVKGPU::keepLifted() {
     if (now < nextLook) return;
     nextLook = now + 1000000000ull;
     IOLockLock(heatLock);
-    const uint32_t field = heatParked ? 0u : rd(g,0x20064) & 7;
+    const uint32_t field = heatParked || slowed ? 0u : rd(g,0x20064) & 7; // slowed: the next job lifts it
     if (field && field <= TVK_FULL_BACK && (!tripped || (hot && !fullActive))) {
         const uint32_t degrees = rd(g,0x20400);
         calm = degrees >= 15 && degrees < FULL_ASK_BELOW ? calm + 1 : 0;
@@ -884,11 +910,26 @@ int TVKGPU::stepFull(uint32_t field) {
     return TVK_E_DEVICE;
 }
 
+// Called with the device lock held before a job goes to the chip, so nothing else is running.
+// If a step is refused (warm, busy) the job runs slowly and the next one tries again.
+void TVKGPU::working() {
+    if (!idle) return;
+    IOLockLock(heatLock);
+    lastWork = clockNS(nullptr);
+    if (slowed && !heatParked) {
+        uint32_t field = rd(g,0x20064) & 7;
+        while (field && !stepFull(field - 1)) --field;
+        slowed = field != 0;
+    }
+    IOLockUnlock(heatLock);
+}
+
 void TVKGPU::suspendFull() {
     if (!heatAttached || heatParked) return;
     IOLockLock(heatLock);
     restoreFull();
     heatParked = true;
+    slowed = false;
     calm = 0;
     IOLockUnlock(heatLock);
 }
@@ -1160,6 +1201,13 @@ struct TVKWakeIo {
     uint32_t rd(uint32_t a) const { return ::rd(d, a); }
     void wr(uint32_t a, uint32_t v) { ::wr(d, a, v); }
     void delay(unsigned us) { IODelay(us); }
+    // The VGA ports are a byte wide; a wider write would touch the port's neighbours.
+    volatile uint8_t *bytes() const {
+        auto m = static_cast<Apertures *>(d->io.ctx);
+        return m->bar && m->level >= 2 ? reinterpret_cast<volatile uint8_t *>(words(m->bar)) : nullptr;
+    }
+    uint8_t rd8(uint32_t a) const { return bytes() && a < 0x1000000 ? bytes()[a] : 0xff; }
+    void wr8(uint32_t a, uint8_t v) { if (bytes() && a < 0x1000000) { bytes()[a] = v; __sync_synchronize(); } }
 };
 
 // One line per register. A "FAULT" line names the access that set the bus fault bit and what the bus recorded.
@@ -1167,10 +1215,14 @@ static void wakeSay(const char *name, uint32_t at, uint32_t was, uint32_t found,
     IOLog("TVKGPU wake: %s %06x before %08x cold %08x now %08x\n", name, at, was, found, now);
 }
 
+static_assert(uint32_t(TVKRelight::Own) == uint32_t(scanout::OwnTable) && TVKRelight::Push == TVKRelight::Own + 0x10000, "one place");
+static uint32_t displayTable[TVKRelight::Table]; // there is one 320M
+
 void TVKGPU::sleepNow() {
     if (wakeSwitch) {
         TVKWakeIo io{g};
         wakeState.save(io, wakeSay); // while everything is still on
+        relight.table = displayTable;
         relight.save(io, wakeSay);
         uint32_t watch[TVKWake::Watch];
         const unsigned count = TVKWake::watched(watch);
@@ -1179,6 +1231,7 @@ void TVKGPU::sleepNow() {
                   watch[i], wakeState.seen[i], watch[(i+1)%count], wakeState.seen[(i+1)%count],
                   watch[(i+2)%count], wakeState.seen[(i+2)%count], watch[(i+3)%count], wakeState.seen[(i+3)%count]);
         IOLog("TVKGPU wake: saved the registers\n");
+        TVKRelight::tell(io, TVKRelight::Busy); // until the screen is back
     }
     sleeping = true;
     park();
@@ -1190,6 +1243,7 @@ void TVKGPU::relightPanel() {
         IOLog("TVKGPU wake: screen taken by the display engine\n");
     else
         IOLog("TVKGPU wake: screen not restored\n");
+    TVKRelight::tell(io, TVKRelight::inUse(io));
 }
 
 void TVKGPU::resume() {
@@ -1198,9 +1252,14 @@ void TVKGPU::resume() {
     if (wakeSwitch && wakeState.saved && wakeState.cold(io)) {
         IOLog("TVKGPU wake: the chip is cold, putting registers back\n");
         pci->configWrite16(kIOPCIConfigCommand, pci->configRead16(kIOPCIConfigCommand) | 6); // memory and bus master
+        const bool posted = TVKRelight::post(io, reinterpret_cast<const uint8_t *>(biosImage), biosSize, wakeSay);
+        if (posted) IOLog("TVKGPU wake: start-up scripts done\n");
+        else IOLog("TVKGPU wake: start-up scripts incomplete\n");
         wakeState.restore(io, wakeSay);
         cold = true;
-    }
+        woke = true;
+    } else if (wakeSwitch && wakeState.saved)
+        TVKRelight::tell(io, TVKRelight::inUse(io)); // it never lost its power
     if (!parked) {
         wakeFull();
         return;
@@ -1339,6 +1398,42 @@ IOReturn TVKGPU::interest(void *target, void *, UInt32 msg, IOService *, void *,
         IOLockUnlock(d->lock);
     }
     return kIOReturnSuccess;
+}
+
+// The display part of the wake once more (Replay.h). The device lock keeps the chip's own work and the register
+// window away; the screen driver is not held off, so try with nothing being drawn.
+IOReturn TVKGPU::replay(uint64_t number) {
+    TVKReplay r;
+    if (!TVKReplay::read(number, r)) return kIOReturnBadArgument;
+    IOLockLock(lock);
+    IOReturn result = kIOReturnNotReady;
+    if (online && wakeSwitch && woke && !sleeping && !going && identity()) {
+        finish(true);
+        if (!g->pending || g->s.lost) {
+            ++replays;
+            IOLog("TVKGPU wake: replay %u: inst %08x table %u route %u reset %u script %u\n",
+                  replays, r.inst, r.variant, r.route, r.reset, r.script);
+            TVKWakeIo io{g};
+            relight.table = displayTable;
+            TVKRelight::tell(io, TVKRelight::Busy);
+            const bool lit = r.run(io, reinterpret_cast<const uint8_t *>(biosImage), biosSize, wakeState, relight, wakeSay);
+            IOLog("TVKGPU wake: replay %u: %s\n", replays, lit ? "screen taken" : "screen not restored");
+            TVKRelight::tell(io, TVKRelight::inUse(io));
+            result = lit ? kIOReturnSuccess : kIOReturnIOError;
+        }
+    }
+    IOLockUnlock(lock);
+    return result;
+}
+
+// The one property that can be set: TVKReplayWake. No user client, which screen sharing would refuse.
+IOReturn TVKGPU::setProperties(OSObject *properties) {
+    auto dictionary = OSDynamicCast(OSDictionary, properties);
+    auto number = dictionary ? OSDynamicCast(OSNumber, dictionary->getObject("TVKReplayWake")) : nullptr;
+    if (!number) return kIOReturnUnsupported;
+    if (kauth_cred_getuid(kauth_cred_get()) || !TVKGPUClient::privileged(current_task(), false, false))
+        return kIOReturnNotPrivileged;
+    return replay(number->unsigned64BitValue());
 }
 
 // State 0 is power off. Only an announced sleep parks: macOS may lower a driver's state for other reasons.
@@ -1508,6 +1603,7 @@ bool TVKGPU::start(IOService *provider) {
                         biosImage = image;
                         IOLockLock(lock);
                         TVKWakeIo io{g};
+                        TVKRelight::tell(io, TVKRelight::Free); // memory can outlive a restart
                         const unsigned got = image ? TVKWake::bios(io, image) : 0;
                         TVKWake::faulted(io, wakeSay, 0x700000);
                         IOLockUnlock(lock);
@@ -1528,6 +1624,9 @@ bool TVKGPU::start(IOService *provider) {
                     if (heatTimer) heatAttached = !heatLoop->addEventSource(heatTimer);
                     if (heatAttached) heatParked = sleeping || dark || !online;
                     always = heatAttached && full == 3;
+                    const int low = arg("tvkidle");
+                    idle = always && (low == 1 || low == 2) ? low : 0;
+                    if (idle) IOLog("TVKGPU: tvkidle=%d, slower after 2 s without work\n", low);
                     IOLog("TVKGPU: tvkfull=%d, core divider request %s\n", full, heatAttached ? "allowed" : "unavailable");
                     IOLockUnlock(lock);
                 }
@@ -1758,6 +1857,7 @@ int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
         }
         dev->importTask = owner;
     }
+    if (q->op == TVK_OP_SUBMIT) dev->working();
     int rc = g->share.mode && q->op!=TVK_OP_WAIT ? gpu_shared_request(g,id,q,n,out,m) :
              gpu_request(g, id, q, n, out, m);
     // Include quota/handle refusals before gpu_alloc. Under the device lock,
@@ -1776,6 +1876,9 @@ int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
         (void)used; (void)images; // stand-in IOLog discards arguments
         IOLog("TVKGPU: create rc=%d arena_used_KiB=%u largest_free_KiB=%u tiled=%u\n",
               rc, used*4, largest*4, images);
+        if (rc==TVK_E_QUOTA && g->share.refused)
+            IOLog("TVKGPU: app refused, limit %u (1 objects 2 imports 3 its share 4 system), holds %u objects %u KiB\n",
+                  g->share.refused, g->share.held_objects, g->share.held_arena);
         if (g->core.move_images) {
             struct tvk_move_report r;
             tvk_move_report(&g->core, &r);

@@ -406,6 +406,69 @@ extern "C" __declspec(dllexport) int check(){
         look(20);
         CHECK(control(TVK_FULL_STATE,0,2) && end());
     }
+    // tvkidle: the slower speed after two seconds without work, full speed again with the next job.
+    auto job=[&]{
+        static tvk_submit_req q={HEADER(SUBMIT,tvk_submit_req)};
+        static tvk_submit_reply r;
+        Descriptor d={&q,sizeof(q)};
+        a={}; a.structureInputDescriptor=&d;
+        a.structureOutput=&r; a.structureOutputSize=sizeof(r);
+        a.scalarOutputCount=1; a.scalarOutput=out;
+        call(); // the core refuses it, having nothing to run. The speed is raised before that.
+    };
+    auto quiet=[&](unsigned seconds){ clockExtra+=seconds*1000000000ull; thermalTimer->fire(); };
+    temp=60;
+    // A job starts the fake chip and nothing switches it off again, so each start gets a cold one.
+    static decltype(regs) cold;
+    for(unsigned i=0;i<sizeof(regs)/sizeof(regs[0]);++i) cold[i]=regs[i];
+    auto reset=[&]{ for(unsigned i=0;i<sizeof(regs)/sizeof(regs[0]);++i) regs[i]=cold[i]; };
+    auto fresh=[&]{ reset(); return begin(); };
+    idleArg=0; // off: a long pause changes nothing
+    CHECK(fresh()); job(); look(4); quiet(30);
+    CHECK(control(TVK_FULL_STATE,0,0) && end());
+    idleArg=3; // a value nobody defined is off
+    CHECK(fresh()); job(); look(4); quiet(30);
+    CHECK(control(TVK_FULL_STATE,0,0) && end());
+    for(idleArg=1;idleArg<=2;++idleArg){
+        const unsigned low=idleArg;
+        CHECK(fresh()); job(); look(4);
+        CHECK(control(TVK_FULL_STATE,0,0));
+        job(); quiet(1);
+        CHECK(control(TVK_FULL_STATE,0,0));
+        quiet(2);
+        CHECK(control(TVK_FULL_STATE,0,low));
+        const int writes=thermalWrites;
+        quiet(5); quiet(5);
+        CHECK(thermalWrites==writes && control(TVK_FULL_STATE,0,low));
+        look(9); // the once-a-second lift leaves an idle chip alone
+        CHECK(control(TVK_FULL_STATE,0,low));
+        job(); // at once, not after three cool looks
+        CHECK(control(TVK_FULL_STATE,0,0));
+        s->g->pending=1; quiet(9); // a long job is not a pause
+        CHECK(control(TVK_FULL_STATE,0,0));
+        s->g->pending=0; quiet(9);
+        CHECK(control(TVK_FULL_STATE,0,low));
+        temp=84; job(); // too warm to lift: the old limit decides
+        CHECK(control(TVK_FULL_STATE,0,low));
+        temp=60; job();
+        CHECK(control(TVK_FULL_STATE,0,0));
+        temp=85; thermalTimer->fire(); // the guard still wins
+        CHECK(control(TVK_FULL_STATE,0,2));
+        job();
+        CHECK(control(TVK_FULL_STATE,0,2));
+        temp=60; look(4); quiet(9);
+        CHECK(control(TVK_FULL_STATE,0,low));
+        goSleep(s);
+        CHECK(divider==0x40400002);
+        sleepAction(s,nullptr,kIOMessageSystemHasPoweredOn,s,nullptr,0);
+        CHECK(divider==0x40400002);
+        look(4);
+        CHECK(control(TVK_FULL_STATE,0,0) && end());
+    }
+    idleArg=2; fullArg=1; // only together with the lift at start
+    CHECK(fresh() && control(TVK_FULL_HALF,0,1)); quiet(9); job();
+    CHECK(control(TVK_FULL_STATE,0,1) && end());
+    idleArg=0;
     regs[0x20048/4]=0;
     consoleArg=consoleOK=fullArg=recoveryArg=0;
     // Width 0: without the memory asked for there is no start (2026-12-30, was 32 MiB).
@@ -760,6 +823,10 @@ extern "C" __declspec(dllexport) int check(){
     lut(0,0,0,0);
     lut(0x540,0xc0000000u,0x29000,0x636f7265); CHECK(starts(false)); // the second head stays off
     lut(0x540,0,0,0);
+    // After a system sleep the display looks names up in our table: believed only when its one entry is right.
+    regs[0x610010/4]=0x29109; CHECK(starts(true)); // empty table: as unknown as the firmware's, the console proof decides
+    regs[0x610010/4]=0x29209; CHECK(starts(false)); // some other place
+    regs[0x610010/4]=1;
     // Only the measured console at a known place, also behind BAR3, and only where the window is long enough.
     const char *why;
     TVKConsole seen={0xaf010000,1280,800,8192,32,{0xd0000000,0xce000000},{0x10000000,0x2000000}};
@@ -976,6 +1043,9 @@ extern "C" __declspec(dllexport) int check(){
         a.scalarOutputCount=1; a.scalarOutput=out;
         CHECK(!call() && !out[0]);
         regs[0x61c080/4]=0xb98; regs[0x61c084/4]=0x5e8; regs[0x61c004/4]=1; regs[0x614104/4]=0x000d0125;
+        // TVKReplayWake: only for root, only after a real wake.
+        OSDictionary asked; OSNumber number; asked.number=&number; number.wide=0xffffffffu;
+        CHECK(s->setProperties(&asked)==kIOReturnNotReady && !s->replays);
         goSleep(s);
         CHECK(!device->s.up);
         const uint32_t units=regs[0x200/4];
@@ -986,6 +1056,11 @@ extern "C" __declspec(dllexport) int check(){
         CHECK(!device->s.lost && device->s.up);
         CHECK(regs[0x100e10/4]==GPU_PHYS>>12 && regs[0x614104/4]==0x000d0125 && regs[0x61c080/4]==0xb98);
         CHECK((regs[0x200/4]&~(1u<<12))==(units&~(1u<<12)) && regs[0x61c084/4]==(0x5e8|1u<<31));
+        uid=1; CHECK(s->setProperties(&asked)==kIOReturnNotPrivileged && !s->replays); uid=0;
+        asked.number=nullptr; CHECK(s->setProperties(&asked)==kIOReturnUnsupported); asked.number=&number;
+        number.wide=1ull<<44; CHECK(s->setProperties(&asked)==kIOReturnBadArgument && !s->replays);
+        number.wide=0xffffffffu; // no video BIOS in this test, so it runs and lights nothing
+        CHECK(s->setProperties(&asked)==kIOReturnIOError && s->replays==1 && device->s.up && !device->s.lost);
         regs[0x610a3c/4]=0x636f7265; regs[0x610b1c/4]=0x03200500; regs[0x100e10/4]=GPU_PHYS>>12; regs[0x100e14/4]=0x10000;
         c->clientClose(); c->release(); s->stop(&pci); s->release();
         wakeArg=0;
@@ -993,66 +1068,165 @@ extern "C" __declspec(dllexport) int check(){
     }
     { // Nothing is written back unless it was saved going down, and only a cold chip counts as cold.
         static struct Chip { // a register file; reading `bad` raises the bus fault, as a dead address does
-            uint32_t at[1024]={}, v[1024]={}, bad=0, writes=0, faults=0; unsigned n=0;
+            uint32_t at[1024]={}, v[1024]={}, bad=0, writes=0, faults=0; unsigned n=0; bool fetched=false;
             uint32_t &reg(uint32_t a){ for(unsigned i=0;i<n;++i) if(at[i]==a) return v[i]; at[n]=a; v[n]=0; return v[n++]; }
-            uint32_t rd(uint32_t a){ if(a&&a==bad){reg(0x1100)|=8; reg(0x9084)=a; return 0xbad;} return reg(a); }
-            void wr(uint32_t a,uint32_t x){ if(a==0x1100) reg(a)&=~x; else { reg(a)=x; ++writes; } }
+            uint32_t rd(uint32_t a){ if(a==0x32ec && fetched) return 0x1000; if(a&&a==bad){reg(0x1100)|=8; reg(0x9084)=a; return 0xbad;} return reg(a); }
+            void wr(uint32_t a,uint32_t x){ if(a==0x32ec) fetched=true; if(a==0x1100) reg(a)&=~x; else { reg(a)=x; ++writes; } }
             void delay(unsigned){}
         } io;
         auto say=[](const char *what,uint32_t,uint32_t,uint32_t,uint32_t){ if(what[0]=='F') ++io.faults; };
         TVKWake w;
         CHECK(!w.cold(io));
-        io.reg(0x100e10)=0xaf000; io.reg(0x61c080)=0xb98; io.reg(0x100c18)=0;
+        io.reg(0x200)=0xc0b13111; io.reg(0x100e10)=0xaf000; io.reg(0x61c080)=0xb98; io.reg(0x100c18)=0;
         io.reg(0xe820)=0x01010015; io.reg(0xe824)=0x12345; io.reg(0x4120)=0x001c3021; io.reg(0x4160)=0x3e063121;
-        io.bad=0x004194;
+        io.bad=0x004194; io.reg(0x610010)=1;
         w.save(io,say);
         CHECK(io.faults==1 && !(io.reg(0x1100)&8) && !w.cold(io) && !io.writes); // found, named, cleared
         io.bad=0;
         io.reg(0x100e10)=0; io.reg(0xe820)=0x01010008; io.reg(0xe824)=0; io.reg(0x4120)=0x001c0101;
         io.reg(0x4160)=0x00040101; io.reg(0x4194)=0x77;
         CHECK(w.cold(io));
+        io.reg(0x140)=1; io.reg(0x2140)=0xbfffffff; // a cold chip's masks can hold anything
+        io.reg(0x610010)=0;
         w.restore(io,say);
+        CHECK(io.reg(0x610010)==1); // the display's memory exactly as it was, without nouveau's 8
+        CHECK(!io.reg(0x140) && !io.reg(0x2140) && !io.fetched);
+        CHECK(io.reg(0x200)==0xc0912111); // what gpu_preflight asks for
         CHECK(io.reg(0x100e10)==0xaf000 && io.reg(0xe820)==0x01010015 && io.reg(0xe824)==0x12345);
         CHECK(io.reg(0x4120)==0x001c3021 && io.reg(0x4160)==0x3e063121);
         CHECK(io.reg(0x4194)==0x77); // could not be read going down, so never written
         { // The picture: the saved methods are sent again, the supervisor answered, the panel script run.
             static uint8_t rom[512];
             static struct Engine { // Chip plus a display engine that walks the three supervisor stages
-                uint32_t at[1024]={}, v[1024]={}, sent[128]={}, words=0, stage=0, pll=0; unsigned n=0;
+                uint32_t at[1024]={}, v[1024]={}, sent[128]={}, words=0, stage=0, pll=0; unsigned n=0, fed=0, tries=0; bool stuck=false, unheard=false; uint32_t takes=0;
                 uint32_t &reg(uint32_t a){ for(unsigned i=0;i<n;++i) if(at[i]==a) return v[i]; at[n]=a; v[n]=0; return v[n++]; }
-                uint32_t rd(uint32_t a){ return reg(a); }
+                uint32_t rd(uint32_t a){ if(a>=0x700000 && a<0x710000 && rd(0x1700)==0x291) a+=0x210000; for(unsigned i=0;i<n;++i) if(at[i]==a) return v[i]; return 0; } // reads add nothing
+                bool finds(){ // is "core" where the engine looks, and an object it takes?
+                    ++tries; const uint32_t t=(rd(0x610010)&~0xffu)==0x29100 ? 0x910000 : 0;
+                    if(!t || rd(t+0x858)!=0x636f7265 || rd(t+0x85c)!=0x00400000 || rd(t+0x1004)!=0x0fffffff || rd(t+0x1014)!=0x10000) return false;
+                    return !takes || rd(t+0x1000)==takes; }
+                void arm(){ reg(0x610a3c)=unheard ? 0 : 0x636f7265; }
+                void refuse(){ reg(0x610020)=0x10000; reg(0x610080)=0x000b5080; }
                 void wr(uint32_t a,uint32_t x){
-                    if(a==0x640000) { reg(a)=x; reg(0x640004)=x; if(x) { words=x/4;
-                        for(uint32_t i=0;i<words;++i) sent[i]=reg(0x700000+4*i); reg(0x610024)=0x10; reg(0x610030)=0x280; } return; }
+                    if(a==0x700000 && rd(0x1700)==0x291) a=0x910000; else if(a>0x700000 && a<0x710000 && rd(0x1700)==0x291) a+=0x210000;
+                    if(a==0x610300 && x>>31) { reg(a)=x; if(stuck) return; reg(a)=x&0x7fffffff; // the command port
+                        if(words+2>128) return; sent[words++]=1u<<18|(x&0x1ffc); sent[words++]=reg(0x610304);
+                        if((x&0x1ffc)==0x80) { if(!finds()) { refuse(); words=0; return; } arm(); reg(0x610024)=0x10; reg(0x610030)=0x280; } return; }
+                    if(a==0x640000) { reg(a)=x; reg(0x640004)=x; if(x) { words=x/4; ++fed;
+                        for(uint32_t i=0;i<words;++i) sent[i]=reg(0x700000+4*i); if(!finds()) { refuse(); words=0; return; } arm(); reg(0x610024)=0x10; reg(0x610030)=0x280; } return; }
+                    if(a==0x610020) { reg(a)&=~x; return; } // write 1 to clear
                     if(a==0x610024) { reg(a)&=~x; stage=x; return; }
                     if(a==0x610030) { if(stage==0x10) reg(0x610024)=0x20; if(stage==0x20) reg(0x610024)=0x40; return; }
                     if(a==0x614100) ++pll;
                     reg(a)=x; }
                 void delay(unsigned){}
+                uint8_t rd8(uint32_t){return 0;} void wr8(uint32_t,uint8_t){}
             } e;
             const auto put=[](unsigned a,uint32_t v,unsigned bytes){for(unsigned i=0;i<bytes;++i) rom[a+i]=uint8_t(v>>(8*i));};
             put(0x10,0x4942b8ff,4); put(0x14,0x0054,2); put(0x19,6,1); put(0x1a,1,1); // BIT header at 0x10
             put(0x1c,'U',1); put(0x1d,1,1); put(0x20,0x30,2); put(0x30,0x40,2);
             put(0x40,0x21,1); put(0x41,5,1); put(0x42,2,1); put(0x43,1,1); put(0x44,12,1); put(0x45,0x60,2);
             put(0x60,3,2); put(0x62,0x1c1,4); put(0x65,1,1); put(0x6e,0x80,2); // output, one setting, clocks at 0x80
-            put(0x80,7000,2); put(0x82,0xa0,2);
+            put(0x80,7000,2); put(0x82,0xa0,2); put(0x70,0x88,2); put(0x88,7000,2); put(0x8a,0xd0,2); // the second script
+            put(0xd0,0x6e,1); put(0xd1,0x4000e104,4); put(0xd5,~0u,4); put(0xd9,0x20,4); put(0xdd,0x71,1);
             put(0xa0,0x5b,1); put(0xa1,0xc0,2); // call, then write two output registers and mask one
             put(0xa3,0x58,1); put(0xa4,0x4061c118,4); put(0xa8,2,1); put(0xa9,0x15151515,4); put(0xad,0x15,4);
             put(0xb1,0x71,1);
             put(0xc0,0x6e,1); put(0xc1,0x4000e100,4); put(0xc5,0xfff7ffff,4); put(0xc9,0x00080000,4); put(0xcd,0x71,1);
             const auto say=[](const char *,uint32_t,uint32_t,uint32_t,uint32_t){};
-            static TVKRelight light; static TVKWake w;
+            static TVKRelight light; static TVKWake w; static uint32_t table[TVKRelight::Table]; light.table=table;
+            e.reg(0x610798)=0x00000301; e.reg(0x610a28)=0xc0000000; e.reg(0x610c60)=0x636f7265; e.reg(0x610b74)=0xa8a01aac; // the panel output's setting, and noise beside it
             e.reg(0x610ad4)=71000; e.reg(0x610b1c)=0x03200500; e.reg(0x614104)=0x000d0125; e.reg(0x61c040)=0x8b0000;
             e.reg(0x001700)=0xff0; e.reg(0x700000)=0x1234; e.reg(0x00e100)=0;
+            e.reg(0x702000)=0x636f7265; e.reg(0x00e104)=0; // the display's own table
             w.save(e,say); light.save(e,say);
-            e.reg(0x614104)=7; e.reg(0x61c040)=0;
-            CHECK(!TVKRelight::attachScript({rom,sizeof rom},60000) && !light.light(e,nullptr,0,w,say) && !e.words);
+            e.reg(0x702000)=0xdead; e.reg(0x702004)=5; e.reg(0x614104)=7; e.reg(0x61c040)=0;
+            CHECK(!TVKRelight::panelScript({rom,sizeof rom},60000) && !light.light(e,nullptr,0,w,say) && !e.words);
             CHECK(light.light(e,rom,sizeof rom,w,say));
             CHECK(e.reg(0x61c040)==0x8b0000 && e.reg(0x61c118)==0x15151515 && e.reg(0x61c11c)==0x15);
             CHECK(e.reg(0x00e100)==0x00080000 && e.reg(0x614104)==0x000d0125 && e.pll==1);
             bool size=false; for(uint32_t i=0;i+1<e.words;i+=2) size|=e.sent[i]==(1u<<18|0x868) && e.sent[i+1]==0x03200500;
-            CHECK(size && e.sent[e.words-2]==(1u<<18|0x80));
-            CHECK(e.reg(0x001700)==0xff0 && e.reg(0x700000)==0x1234 && e.reg(0x610204)==(0x0f8000u|1));
+            CHECK(size && e.sent[e.words-2]==(1u<<18|0x80) && e.fed==1); // through the list, which works on a cold chip
+            const auto output=[&]{ for(uint32_t i=0;i+1<e.words;i+=2) if(e.sent[i]==(1u<<18|0x600)) return e.sent[i+1]; return ~0u; };
+            CHECK(output()==0x00000301 && e.reg(0x702000)==0x636f7265 && !e.reg(0x702004) && e.reg(0x00e104)==0x20);
+            const auto sent=[&](uint32_t m){ uint32_t v=~0u; for(uint32_t i=0;i+1<e.words;i+=2) if(e.sent[i]==(1u<<18|m)) v=e.sent[i+1]; return v; };
+            CHECK(sent(0x840)==0xc0000000 && sent(0x85c)==0x636f7265); // a colour table always comes with its memory
+            { // the same again on request, without another sleep
+                TVKReplay r;
+                CHECK(!TVKReplay::read(1ull<<44,r) && !TVKReplay::read(3ull<<40,r) && TVKReplay::read(0xffffffffu,r));
+                CHECK(r.inst==~0u && !r.variant && !r.route && !r.reset && !r.script);
+                CHECK(TVKReplay::read(0x29109u|5ull<<32|2ull<<40|3ull<<42,r) && r.inst==0x29109 && r.variant==5 && r.route==2 && r.reset && r.script);
+                CHECK(!TVKReplay::read(6ull<<32,r));
+                static unsigned tables; tables=0;
+                static unsigned resets, sends; resets=sends=0;
+                const auto count=[](const char *what,uint32_t,uint32_t,uint32_t,uint32_t){
+                    resets+=what[0]=='d'&&what[8]=='e'&&what[15]=='r'; sends+=what[0]=='s'&&what[1]=='e'&&what[2]=='n'&&what[3]=='d';
+                    tables+=what[0]=='o'&&what[4]=='t'; };
+                TVKReplay plain; plain.route=1;
+                e.words=0; e.fed=0; e.reg(0x614104)=7;
+                CHECK(plain.run(e,rom,sizeof rom,w,light,count) && !e.fed && output()==0x00000301 && !resets && sends*2==e.words);
+                CHECK(e.reg(0x614104)==0x000d0125); // the display registers are put back for every try
+                TVKReplay buffer; buffer.route=2; buffer.inst=0x29101; buffer.reset=true; buffer.variant=3;
+                e.words=0;
+                CHECK(buffer.run(e,rom,sizeof rom,w,light,count) && e.fed==1 && resets==1);
+                CHECK(e.reg(0x610010)==0x29101 && e.rd(0x911000)==0x1c09003d); // as chosen, and only the third kind
+                CHECK(!light.route && !light.variant && !light.every && light.inst==~0u); // a wake is as before
+                e.takes=1; e.tries=0; e.words=0; // refused: this route stops there, and the port is not tried
+                CHECK(!buffer.run(e,rom,sizeof rom,w,light,count) && e.tries==1); e.takes=0;
+                TVKReplay port; port.route=1; e.stuck=true; e.words=0; e.fed=0;
+                tables=0; CHECK(!port.run(e,rom,sizeof rom,w,light,count) && !e.fed && tables==TVKRelight::Kinds);
+                port.variant=2; tables=0; CHECK(!port.run(e,rom,sizeof rom,w,light,count) && tables==1);
+                e.stuck=false;
+            }
+            e.stuck=true; e.words=0; e.fed=0; e.reg(0x700000)=0x1234; light.save(e,say); // a dead port: the buffer is the way in
+            CHECK(light.light(e,rom,sizeof rom,w,say) && e.fed==1 && output()==0x00000301);
+            CHECK(e.rd(0x610010)==0x29109 && e.rd(0x911000)==TVKRelight::kind(0)); // nouveau's own kind first
+            // An engine that only takes plain memory: every kind is tried, port and buffer, and the last one is it.
+            e.stuck=false; e.words=0; e.tries=0; e.fed=0; e.takes=TVKRelight::kind(4); e.reg(0x700000)=0x1234; light.save(e,say);
+            CHECK(light.light(e,rom,sizeof rom,w,say) && e.rd(0x911000)==0x0009003d && e.tries==9 && e.fed==5);
+            e.words=0; e.takes=1; light.save(e,say); // none will do: said so, and nothing is left on
+            CHECK(!light.light(e,rom,sizeof rom,w,say) && !(e.rd(0x610200)&3));
+            CHECK(e.rd(0x001700)==0xff0);
+            // No complaint, but the picture's memory is not in use: not taken for a success.
+            e.words=0; e.takes=0; e.unheard=true; light.save(e,say); e.reg(0x610a3c)=0;
+            CHECK(!light.light(e,rom,sizeof rom,w,say));
+            { // start-up scripts: conditions, repeats, the display reset, and a stop at what is not known
+                static uint8_t image[512];
+                static struct Board {
+                    uint32_t at[64]={}, v[64]={}; unsigned n=0, offs=0; uint8_t port=0;
+                    uint32_t &reg(uint32_t a){ for(unsigned i=0;i<n;++i) if(at[i]==a) return v[i]; at[n]=a; v[n]=0; return v[n++]; }
+                    uint32_t rd(uint32_t a){ return reg(a); }
+                    void wr(uint32_t a,uint32_t x){ if(a==0x200 && !(x&0x40000000)) ++offs; reg(a)=x; }
+                    uint8_t rd8(uint32_t){ return 0; } void wr8(uint32_t a,uint8_t x){ if(a==0x6013c3) port=x; }
+                    void delay(unsigned){}
+                } b;
+                const auto set=[](unsigned a,uint32_t v,unsigned bytes){for(unsigned i=0;i<bytes;++i) image[a+i]=uint8_t(v>>(8*i));};
+                set(0x10,0x4942b8ff,4); set(0x14,0x0054,2); set(0x19,6,1); set(0x1a,1,1);
+                set(0x1c,'I',1); set(0x1d,1,1); set(0x1e,16,2); set(0x20,0x30,2);
+                set(0x30,0x50,2); set(0x36,0x60,2);                  // script table, condition table
+                set(0x50,0x80,2); set(0x52,0xc0,2);                  // two scripts
+                set(0x60,0x00001000,4); set(0x64,1,4); set(0x68,1,4); // condition 0: register 0x1000 bit 0
+                unsigned a=0x80;
+                set(a,0x75,1); set(a+1,0,1); a+=2;                   // fails: register is 0
+                set(a,0x7a,1); set(a+1,0x2000,4); set(a+5,7,4); a+=9; // so not written
+                set(a,0x72,1); a+=1;
+                set(a,0x33,1); set(a+1,2,1); a+=2; set(a,0x6e,1); set(a+1,0x80002004,4); set(a+5,~0u,4);
+                set(a+9,1,4); a+=13; set(a,0x36,1); a+=1;
+                set(a,0x69,1); set(a+1,0x3c3,2); set(a+3,0,1); set(a+4,1,1); a+=5;
+                set(a,0x71,1);
+                set(0xc0,0xee,1);                                    // not an instruction
+                b.reg(0x200)=0x40000000;
+                CHECK(!TVKRelight::post(b,image,sizeof image,say));
+                CHECK(!b.reg(0x2000) && b.reg(0x2004)==1 && b.offs==1 && b.reg(0x200)==0x40000000);
+                CHECK(b.port==1 && b.reg(0x614100)==0x10000018);
+            }
+            // The accelerator goes on with this list: the channel is left on, reading it (its Feed.h asks for exactly this).
+            e.stuck=false; e.unheard=false; e.takes=0; e.words=0; e.fed=0; light.save(e,say);
+            CHECK(light.light(e,rom,sizeof rom,w,say) && e.fed==1 && (e.rd(0x610200)&0x10) && e.reg(0x610204)==(0x2920000u>>8|1));
+            CHECK(e.reg(0x001700)==0xff0 && e.rd(0x640000)==4*e.words);
+            CHECK(TVKRelight::inUse(e)==TVKRelight::Ready);
+            TVKRelight::tell(e,TVKRelight::Busy); CHECK(e.reg(0x701000)==TVKRelight::Busy && e.reg(0x001700)==0xff0);
+            light.stop(e); CHECK(TVKRelight::inUse(e)==TVKRelight::Free); // a stopped list is not offered
         }
         static struct Rom { uint32_t where=0x00bf0009, window=7; uint32_t rd(uint32_t a){
                 return a==0x619f04?where:a==0x001700?window:a==0x700000?0x1234aa55:a; }

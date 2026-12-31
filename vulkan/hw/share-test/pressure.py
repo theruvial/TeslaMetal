@@ -20,10 +20,11 @@ def run(v, *args, mutant=False):
             print(r.stderr.strip())
 mutants = [
  ('old pixels in a new picture', 'hw/memory.c', 'zero_mem(g, addr, (uint32_t)size);', '/* missing */'),
- ('app takes the whole arena', 'hw/share.inc', 'return most<third ? third : most>2*third ? 2*third : most&~65535ull;', '(void)most; return all;'),
+ ('app takes the whole arena', 'hw/share.inc', 'return most<third ? third : most>2*third+spare ? 2*third+spare : most&~65535ull;', '(void)most; return all;'),
  ('app takes all wired memory', 'hw/share.inc', 'return g->core.system_limit/2;', 'return g->core.system_limit;'),
  ('refused before moving anything', 'hw/share.inc', 'q->size > left && !movable', 'q->size > left && (!movable || 1)'),
- ('nothing kept free for the desktop', 'hw/share.inc', 'keep=all/5', 'keep=0'),
+ ('nothing kept free for the desktop', 'hw/share.inc', 'keep=all/5-spare', 'keep=0*spare'),
+ ('no spare room for small buffers', 'hw/device.c', '8u<<20 : 0', '0 : 0'),
  ('nothing lent', 'hw/share.inc', 'if (all < 128ull<<20) return third;', 'if (all) return third;'),
  ('one move table for both', 'hw/share.inc', 'gpu_private(g,GPU_USER+GPU_FULL_PT)', 'GPU_USER+GPU_FULL_PT'),
 ]

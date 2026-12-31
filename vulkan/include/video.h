@@ -17,8 +17,9 @@ enum {
     GPU_VIDEO_OK = 0,
     GPU_VIDEO_NO_FIRMWARE,  /* an image is missing; nothing was touched */
     GPU_VIDEO_BAD_FIRMWARE, /* wrong size; nothing was touched */
-    GPU_VIDEO_NOT_READY,    /* graphics side down or lost, or video already on */
+    GPU_VIDEO_NOT_READY,    /* graphics side down or lost */
     GPU_VIDEO_ENGINE,       /* an engine did not come up; the chip is as before */
+    GPU_VIDEO_ALREADY_ON,   /* started before and left running */
 };
 
 /* The engines as a channel sees them, in the order MSVLD, MSPDEC, MSPPP. id is the engine's
