@@ -1,0 +1,206 @@
+/* Serialize two independent VMs through the measured CHID. The device lock
+ * covers drain, eviction, invalidate and bind, including close and PM. */
+enum { DESKTOP=GPU_DESKTOP, APP=GPU_APP, OWNERS=GPU_OWNERS,
+       APP_OBJECTS=256, APP_IMPORTS=2 }; /* reserve 3/4 of objects and pins */
+int gpu_share_enable(struct gpu *g,unsigned mode) {
+    if ((mode!=1 && mode!=2) || g->share.mode || g->s.up || !g->core.system_limit) return TVK_E_INVALID;
+    unsigned stride=(g->core.move_images?3u:2u)<<20;
+    uint64_t pool=g->limit-GPU_BASE-2*stride;
+    struct tvk_config *k=&g->core.config;
+    k->max_buffer_size=k->vram_size=k->gart_size=k->bar_size=k->vram_quota=k->gart_quota=pool;
+    g->share.stride=stride;
+    g->share.mode=mode;
+    return TVK_OK;
+}
+/* Reserve two thirds for desktop allocations and half the wired window.
+ * Count whole chunks for tiled fallback even before scatter is needed. */
+static uint64_t app_arena(struct gpu *g) { return (g->core.config.vram_size/3)&~65535ull; }
+static uint64_t app_system(struct gpu *g) { return g->core.system_limit/2; }
+static uint64_t app_bytes(struct gpu *g,unsigned index) {
+    uint64_t arena=0;
+    for (unsigned i=0;i<g->core.object_count;i++) {
+        struct tvk_object *o=&g->objects[i];
+        if (o->used && o->client==index && !o->moved && !(o->flags & TVK_BUF_SYSTEM))
+            arena += o->kind ? (o->size+GPU_CHUNK-1) & ~(uint64_t)(GPU_CHUNK-1) : o->size;
+    }
+    return arena;
+}
+int gpu_enroll(struct gpu *g, unsigned role) {
+    struct gpu_dispatch *d=&g->share;
+    if (!d->mode || role>=OWNERS || g->shutdown || g->s.lost) return TVK_E_DEVICE;
+    if (d->sleeping || d->owner[role].id) return TVK_E_BUSY;
+    return gpu_open(g, &d->owner[role].id);
+}
+
+/* Preserve the channel reference until the RAMFC can be rebuilt. */
+static int park(struct gpu *g, struct gpu_dispatch *d) {
+    if (g->pending && gpu_sync(g)) return TVK_E_DEVICE;
+    if (!g->s.active) return TVK_OK;
+    struct gpu_owner *old=&d->owner[g->s.active==d->owner[DESKTOP].id ? DESKTOP : APP];
+    old->submitted=g->s.submitted;
+    old->completed=g->s.completed;
+    if (g->s.bound) {
+        old->rebind = g->rebind;
+        old->ref = g->ref;
+        old->count = g->binding_count;
+        for (unsigned i = 0; i < old->count; i++) old->objects[i] = g->bindings[i];
+        if (!gpu_channel_stop(g, old->ref)) return TVK_E_DEVICE;
+    }
+    return TVK_OK;
+}
+
+/* Locked power transition. Compare all control memory, including both
+ * contexts and both tables, before allowing either client back on. */
+int gpu_power(struct gpu *g, uint32_t *image, int wake) {
+    struct gpu_dispatch *d=&g->share;
+    if (!image || g->s.lost || wake != (int)d->sleeping) return TVK_E_DEVICE;
+    if (!wake) {
+        if (!g->s.up || park(g,d) || stop(g)) return TVK_E_DEVICE;
+        d->sleeping=1;
+    } else if (g->io.safe(g->io.ctx) || gpu_preflight(g)) {
+        return TVK_E_DEVICE;
+    }
+    for (unsigned i=0;i<2*d->stride/4;i++) {
+        uint32_t word=ld(g,GPU_BASE+4*i);
+        if (!wake) image[i]=word;
+        else if (image[i]!=word) {
+            gpu_fault(g,0xd007);
+            return TVK_E_DEVICE;
+        }
+    }
+    if (wake) {
+        if (gpu_up(g)) return TVK_E_DEVICE;
+        g->s.up=1;
+        d->sleeping=0;
+    }
+    return TVK_OK;
+}
+
+/* The caller has granted the turn under the device lock. */
+int gpu_select(struct gpu *g, uint32_t id) {
+    struct gpu_dispatch *d=&g->share;
+    unsigned role = id == d->owner[DESKTOP].id ? DESKTOP : APP;
+    struct gpu_owner *next = &d->owner[role];
+    if (d->sleeping) return TVK_E_BUSY;
+    if (!id || next->id != id) return TVK_E_NOENT;
+    if (g->shutdown || g->s.lost) return TVK_E_DEVICE;
+    if (g->s.active == id) return TVK_OK;
+    if (!g->s.up) {
+        if (start(g, id)) return TVK_E_DEVICE;
+        /* gpu_vm already reserved the first table via busy(). */
+        for (unsigned i = (d->stride-(1u<<20))>>18; i < (2*d->stride-(1u<<20))>>18; ++i) g->occupied[i] = UINT64_MAX;
+
+    } else {
+        if (park(g,d)) return TVK_E_DEVICE;
+    }
+    g->s.active = id;
+    g->s.submitted=next->submitted;
+    g->s.completed=next->completed;
+    g->private_offset = role * d->stride;
+    g->move_pt = g->core.move_images ? gpu_private(g,GPU_USER+GPU_FULL_PT) : 0;
+    g->rebind = 0;
+    if (!next->initialized) {
+        /* Leave the common runlist word intact in bank zero. */
+        if (gpu_build_directory(g)) return TVK_E_DEVICE;
+        next->initialized = 1;
+    }
+    if (gpu_tlb(g)) return TVK_E_DEVICE;
+    if (next->ref) {
+        uint64_t cookie;
+        g->restoring = 1;
+        int rc = gpu_channel_create(g, id, next->ref, next->objects, next->count, &cookie);
+        g->restoring = 0;
+        if (rc) { gpu_fault(g, 0xd006); return TVK_E_DEVICE; }
+        g->first = 2; /* attach the engines again */
+        g->rebind = next->rebind;
+        next->ref = 0;
+    }
+    return TVK_OK;
+}
+
+/* Charge live objects, including
+ * closed handles still awaiting their last fence or CPU unmap. */
+int gpu_shared_request(struct gpu *g, uint32_t id,
+                            const void *in, size_t n, void *out, size_t m) {
+    struct gpu_dispatch *d=&g->share;
+    if (!in || ((uintptr_t)in&7) || n<sizeof(struct tvk_hdr)) return TVK_E_INVALID;
+    if (out && m<=sizeof(struct gpu_status)) wipe(out,m);
+    const struct tvk_hdr *h = in;
+    /* A driver looks the device up on a connection it then closes. That
+     * must not take the turn, or cost a FIFO reset at the close. */
+    if (h->op==TVK_OP_GET_INFO || h->op==TVK_OP_SYSTEM) return gpu_request(g,id,in,n,out,m);
+    int rc = gpu_select(g,id);
+    if (rc) return rc;
+    if (id == d->owner[APP].id && n >= sizeof(*h)) {
+        if (d->owner[APP].failed) return TVK_E_DEVICE;
+        if (h->op==TVK_OP_SHOW || h->op==TVK_OP_CYCLE || h->op==TVK_OP_FULL) return TVK_E_PERM;
+    }
+    if (id == d->owner[APP].id && n >= sizeof(*h) &&
+        (h->op == TVK_OP_BUFFER_CREATE || h->op == TVK_OP_IMPORT)) {
+        unsigned count = 0, imports = 0;
+        unsigned index = (id & 0xffffu) - 1;
+        struct tvk_client *c = &g->clients[index];
+        uint64_t arena=app_bytes(g,index);
+        for (unsigned i=0; i<g->core.object_count; ++i) {
+            struct tvk_object *o=&g->objects[i];
+            if (o->used && o->client==index) {
+                ++count;
+                if (o->flags & TVK_BUF_IMPORT) ++imports;
+            }
+        }
+        if (count >= APP_OBJECTS) return TVK_E_QUOTA;
+        if (h->op == TVK_OP_IMPORT && n == sizeof(struct tvk_import_req)) {
+            const struct tvk_import_req *q=in;
+            if (d->mode != 2) return TVK_E_PERM;
+            if (imports >= APP_IMPORTS || q->size > app_system(g)-c->system_used) return TVK_E_QUOTA;
+        }
+        if (h->op == TVK_OP_BUFFER_CREATE && n == sizeof(struct tvk_buffer_create_req)) {
+            const struct tvk_buffer_create_req *q=in;
+            uint64_t left = q->flags & TVK_BUF_SYSTEM ? app_system(g)-c->system_used :
+                            app_arena(g)-arena;
+            if (q->kind) left &= ~(uint64_t)(GPU_CHUNK-1);
+            if (q->size > left) return TVK_E_QUOTA;
+        }
+    }
+    return gpu_request(g,id,in,n,out,m);
+}
+
+int gpu_depart(struct gpu *g, unsigned role) {
+    struct gpu_dispatch *d=&g->share;
+    if (role>=OWNERS) return TVK_E_INVALID;
+    struct gpu_owner *o=&d->owner[role];
+    if (!o->initialized) {
+        int result=tvk_client_death(&g->core,o->id);
+        if (!result) wipe(o,sizeof(*o));
+        return result;
+    }
+    int rc=gpu_select(g,o->id);
+    if (rc) return rc;
+    if (g->pending && gpu_sync(g)) return TVK_E_DEVICE;
+    if (tvk_client_death(&g->core,o->id) || g->s.lost || g->s.bound) return TVK_E_DEVICE;
+    /* No address can be reused before the outer lock is released. Flush
+     * FIFO state once at teardown, never during a normal owner change. */
+    if (gpu_fifo_clean(g)) return TVK_E_DEVICE;
+    wipe(o,sizeof(*o));
+    g->s.active = g->private_offset = 0;
+    if (d->owner[1-role].initialized) return gpu_select(g,d->owner[1-role].id);
+    for (unsigned i=(d->stride-(1u<<20))>>18; i<(2*d->stride-(1u<<20))>>18; ++i) g->occupied[i]=0;
+    return stop(g) ? TVK_E_DEVICE : TVK_OK;
+}
+
+/* A CPU unmap can release the last reference after the owner lost its turn.
+ * Select by validated mapping generation before reap can edit any leaves. */
+int gpu_finish_mapping(struct gpu *g, uint64_t ref) {
+    struct gpu_dispatch *d=&g->share;
+    uint32_t index=(uint32_t)ref-1;
+    if (index>=g->core.object_count) return TVK_E_NOENT;
+    struct tvk_object *o=&g->objects[index];
+    if (!o->used || o->generation!=ref>>32) return TVK_E_NOENT;
+    for (unsigned i=0;i<OWNERS;i++) {
+        unsigned id=d->owner[i].id;
+        if (!id || (id&0xffffu)!=o->client+1) continue;
+        int rc=gpu_select(g,id);
+        return rc ? rc : tvk_unmapped(&g->core,ref);
+    }
+    return TVK_E_NOENT;
+}

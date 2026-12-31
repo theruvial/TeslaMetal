@@ -32,7 +32,7 @@ static uint32_t leaf(struct gpu *g, uint32_t va)
 {
     if (g->move_pt && va >= GPU_MOVE_BASE)
         return g->move_pt + ((va - GPU_MOVE_BASE) / PG) * 8;
-    return (g->core.system_limit ? GPU_USER : GPU_PT) + (va / PG) * 8;
+    return gpu_private(g, g->core.system_limit ? GPU_USER : GPU_PT) + (va / PG) * 8;
 }
 
 /* nv50_vmm_valid. Stolen RAM is noncoherent aperture 3, valid bit 0,
@@ -47,6 +47,31 @@ static void map_stolen(struct gpu *g, uint32_t va, uint32_t offset, uint32_t kin
 static void map_page(struct gpu *g, uint32_t va, uint32_t kind, int ro)
 {
     map_stolen(g, va, va, kind, ro);
+}
+
+/* The caller owns the private region and has quiesced the engine. */
+int gpu_build_directory(struct gpu *g)
+{
+    zero_mem(g, gpu_private(g, DIR), 0x4000); /* 2048 PDEs covering 40-bit VA */
+    if (g->core.system_limit) zero_mem(g, gpu_private(g, GPU_USER), GPU_FULL_PT);
+    else zero_mem(g, gpu_private(g, GPU_PT), PT_BYTES);
+    /* The move window's table is the second MiB of the arena prefix: one
+     * more MiB of stolen memory for another 512 MiB of addresses. */
+    g->move_pt = g->core.system_limit && g->core.move_images ? gpu_private(g,GPU_USER + GPU_FULL_PT) : 0;
+    g->core.move_from = GPU_MOVE_BASE;
+    if (g->move_pt) zero_mem(g, g->move_pt, GPU_FULL_PT);
+    map_page(g, gpu_private(g, GPU_IB), 0, 1);
+    map_page(g, gpu_private(g, GPU_IB + PG), 0, 1); /* 1024 entries including prefix and fence */
+    map_page(g, gpu_private(g, GPU_PUSH), 0, 1);
+    map_page(g, gpu_private(g, GPU_SEM), 0, 0);
+    /* The pictures the screen can be switched to (2026-12-30). They lie below the arena, so no
+     * buffer can cover them. The firmware's own picture at 0x10000 is never mapped. */
+    for (uint32_t i = 0; !gpu_app(g) && i < g->show_slots * GPU_SHOW_BYTES; i += PG)
+        map_page(g, GPU_SHOW_BASE + i, 0x70, 0);
+    /* Same 4K page format, clear the short-table size field for 512 MiB. */
+    st(g, gpu_private(g, DIR), g->core.system_limit ? gpu_private(g, GPU_USER) | 3u : gpu_private(g, GPU_PT) | PDE_FLAGS);
+    if (g->move_pt) st(g, gpu_private(g, DIR) + 8, g->move_pt | 3u); /* the window's 512 MiB */
+    return 0; /* No MMIO before up. Flush and invalidate before binding. */
 }
 
 int gpu_vm(struct gpu *g)
@@ -64,26 +89,7 @@ int gpu_vm(struct gpu *g)
         if (g->move[i].sys)
             return -1;
 
-    zero_mem(g, DIR, 0x4000); /* 2048 PDEs covering 40-bit VA */
-    if (g->core.system_limit) zero_mem(g, GPU_USER, GPU_FULL_PT);
-    else zero_mem(g, GPU_PT, PT_BYTES);
-    /* The move window's table is the second MiB of the arena prefix: one
-     * more MiB of stolen memory for another 512 MiB of addresses. */
-    g->move_pt = g->core.system_limit && g->core.move_images ? GPU_USER + GPU_FULL_PT : 0;
-    g->core.move_from = GPU_MOVE_BASE;
-    if (g->move_pt) zero_mem(g, g->move_pt, GPU_FULL_PT);
-    map_page(g, GPU_IB, 0, 1);
-    map_page(g, GPU_IB + PG, 0, 1); /* 1024 entries including prefix and fence */
-    map_page(g, GPU_PUSH, 0, 1);
-    map_page(g, GPU_SEM, 0, 0);
-    /* The pictures the screen can be switched to (2026-12-30). They lie below the arena, so no
-     * buffer can cover them. The firmware's own picture at 0x10000 is never mapped. */
-    for (uint32_t i = 0; i < g->show_slots * GPU_SHOW_BYTES; i += PG)
-        map_page(g, GPU_SHOW_BASE + i, 0x70, 0);
-    /* Same 4K page format, clear the short-table size field for 512 MiB. */
-    st(g, DIR, g->core.system_limit ? GPU_USER | 3u : GPU_PT | PDE_FLAGS);
-    if (g->move_pt) st(g, DIR + 8, g->move_pt | 3u); /* the window's 512 MiB */
-    return 0; /* No MMIO before up. Flush and invalidate before binding. */
+    return gpu_build_directory(g);
 }
 
 static int unhealthy(struct gpu *g)

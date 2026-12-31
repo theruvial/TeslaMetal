@@ -126,7 +126,7 @@ int TVKGPU::publish(uint32_t id, const tvk_show_req &q) {
             // Preserve the last good mapping for death before submit.
             // Once a writer touches it, its old sequence cannot pass settle.
             p.before = g->s.submitted;
-            p.resets = g->resets;
+            p.resets = gpu_owner_resets(g,GPU_DESKTOP);
             p.state = Picture::Pending;
             if (!p.host) p.request = q;
             else p.request.generation = q.generation;
@@ -141,7 +141,7 @@ int TVKGPU::publish(uint32_t id, const tvk_show_req &q) {
             return TVK_OK;
         }
         if (q.action != TVK_SHOW_PUBLISH || p.state != Picture::Pending) return TVK_E_INVALID;
-        if (g->pending || g->resets != p.resets) return TVK_E_BUSY;
+        if (g->pending || gpu_owner_resets(g,GPU_DESKTOP) != p.resets) return TVK_E_BUSY;
         auto o = tvk_resolve_idle(&g->core, id, q.handle);
         if (!layoutOK(o,q) || o->last_write[0] <= p.before) return TVK_E_INVALID;
         IOMemoryMap *next = nullptr;
@@ -168,6 +168,10 @@ IOReturn TVKGPU::present(TVKPresent &r) {
     if (r.action != TVK_PRESENT_SHOW && r.action != TVK_PRESENT_CLOSE && r.action != TVK_PRESENT_CPU)
         return kIOReturnBadArgument;
     if (!g->show_slots) return r.action == TVK_PRESENT_SHOW ? kIOReturnUnsupported : kIOReturnSuccess;
+    // Without a desktop its pictures are settled already. A switch that failed leaves
+    // stores unsettled, so it must not read as "draw it yourself".
+    if (g->share.mode && g->share.owner[GPU_DESKTOP].id && !choose(g->share.owner[GPU_DESKTOP].id))
+        return kIOReturnError;
     finish(true);
     if (g->pending) return kIOReturnError;
     Picture *match = nullptr;
@@ -197,7 +201,7 @@ IOReturn TVKGPU::present(TVKPresent &r) {
                 break;
             }
         }
-        if (match && match->state == Picture::Published && match->resets == g->resets &&
+        if (match && match->state == Picture::Published && match->resets == gpu_owner_resets(g,GPU_DESKTOP) &&
             g->s.bound && identity() && scanout::boundsOK(g)) {
             auto &q = match->request;
             auto o = tvk_resolve_idle(&g->core,g->s.active,q.handle);

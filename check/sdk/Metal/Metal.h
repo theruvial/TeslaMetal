@@ -26,7 +26,8 @@ enum { MTLPixelFormatInvalid=0, MTLPixelFormatA8Unorm=1, MTLPixelFormatR8Unorm=1
 MTLPixelFormatRG8Unorm=30, MTLPixelFormatR32Float=55, MTLPixelFormatRG16Unorm=60, MTLPixelFormatRG16Float=65, MTLPixelFormatRGBA8Unorm=70,
 MTLPixelFormatRGBA8Unorm_sRGB=71, MTLPixelFormatBGRA8Unorm=80, MTLPixelFormatBGRA8Unorm_sRGB=81, MTLPixelFormatRGB10A2Unorm=90,
 MTLPixelFormatRG11B10Float=92, MTLPixelFormatBGR10A2Unorm=94, MTLPixelFormatRGBA16Unorm=110, MTLPixelFormatRGBA16Float=115,
-MTLPixelFormatRG32Float=105, MTLPixelFormatRGBA32Float=125, MTLPixelFormatDepth16Unorm=250, MTLPixelFormatDepth32Float=252, MTLPixelFormatStencil8=253, MTLPixelFormatDepth32Float_Stencil8=260 };
+MTLPixelFormatRG32Float=105, MTLPixelFormatRGBA32Float=125, MTLPixelFormatDepth16Unorm=250, MTLPixelFormatDepth32Float=252, MTLPixelFormatStencil8=253, MTLPixelFormatDepth24Unorm_Stencil8=255, MTLPixelFormatDepth32Float_Stencil8=260,
+MTLPixelFormatR8Uint=13, MTLPixelFormatR8Sint=14, MTLPixelFormatR16Uint=23, MTLPixelFormatR16Sint=24, MTLPixelFormatRG8Uint=33, MTLPixelFormatRG8Sint=34, MTLPixelFormatR32Uint=53, MTLPixelFormatR32Sint=54, MTLPixelFormatRG16Uint=63, MTLPixelFormatRG16Sint=64, MTLPixelFormatRGBA8Uint=73, MTLPixelFormatRGBA8Sint=74, MTLPixelFormatRG32Uint=103, MTLPixelFormatRG32Sint=104, MTLPixelFormatRGBA16Uint=113, MTLPixelFormatRGBA16Sint=114, MTLPixelFormatRGBA32Uint=123, MTLPixelFormatRGBA32Sint=124 };
 typedef NSUInteger MTLTextureType;
 enum { MTLTextureType1D, MTLTextureType1DArray, MTLTextureType2D, MTLTextureType2DArray, MTLTextureType2DMultisample, MTLTextureType3D, MTLTextureTypeCube };
 typedef NSUInteger MTLTextureUsage;
@@ -254,7 +255,7 @@ typedef void (^MTLSharedEventNotificationBlock)(id<MTLSharedEvent>,uint64_t);
 @end
 @class MTLFunctionConstantValues;
 typedef NSUInteger MTLDispatchType;
-enum { MTLDispatchTypeSerial=0,MTLPipelineOptionArgumentInfo=1 };
+enum { MTLDispatchTypeSerial=0,MTLPipelineOptionArgumentInfo=1,MTLPipelineOptionBufferTypeInfo=2 };
 enum { MTLDataTypeNone=0,MTLDataTypeStruct=1,MTLDataTypeFloat=3,MTLDataTypeHalf=16,MTLDataTypeInt=29,MTLDataTypeUInt=33 };
 typedef MTLComputePipelineReflection *__autoreleasing MTLAutoreleasedComputePipelineReflection;
 @interface MTLFunctionDescriptor:NSObject

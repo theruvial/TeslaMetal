@@ -81,7 +81,7 @@ static int alpha_probe(id<MTLDevice> d,id<MTLCommandQueue> q){
 static int stencil_probe(id<MTLDevice> d,id<MTLCommandQueue> q){
     id<MTLTexture> a=image2d(d,MTLPixelFormatRGBA8Unorm,8,8,MTLTextureUsageRenderTarget);
     id<MTLTexture> s=image2d(d,MTLPixelFormatStencil8,8,8,MTLTextureUsageRenderTarget);
-    if(!a||!s||image2d(d,MTLPixelFormatDepth32Float_Stencil8,8,8,MTLTextureUsageRenderTarget))return 0;
+    if(!a||!s)return 0;
     MTLRenderPipelineDescriptor *pd=pipeline_descriptor(d,a.pixelFormat,0,0,0);
     pd.stencilAttachmentPixelFormat=s.pixelFormat;
     id<MTLRenderPipelineState> ps=[d newRenderPipelineStateWithDescriptor:pd error:NULL];
@@ -100,7 +100,31 @@ static int stencil_probe(id<MTLDevice> d,id<MTLCommandQueue> q){
     if(!submit(c))return 0;
     uint8_t row[8]={0};
     [s getBytes:row bytesPerRow:8 fromRegion:MTLRegionMake2D(0,0,8,1) mipmapLevel:0];
-    return row[0]==42&&row[7]==9;
+    if(row[0]!=42||row[7]!=9)return 0;
+    // One picture holding depth and stencil (Apple's OpenGL, 2026-12-30): the first draw marks the left half,
+    // the second passes only where the mark is.
+    id<MTLTexture> z=image2d(d,MTLPixelFormatDepth32Float_Stencil8,8,8,MTLTextureUsageRenderTarget);
+    if(!z)return 0;
+    pd.depthAttachmentPixelFormat=pd.stencilAttachmentPixelFormat=z.pixelFormat;
+    ps=[d newRenderPipelineStateWithDescriptor:pd error:NULL];
+    ds.frontFaceStencil.stencilCompareFunction=ds.backFaceStencil.stencilCompareFunction=MTLCompareFunctionEqual;
+    id<MTLDepthStencilState> marked=[d newDepthStencilStateWithDescriptor:ds];
+    if(!ps||!marked)return 0;
+    p=pass(a,z);
+    p.stencilAttachment.texture=z;p.stencilAttachment.loadAction=MTLLoadActionClear;
+    p.stencilAttachment.clearStencil=9;p.stencilAttachment.storeAction=MTLStoreActionStore;
+    c=[q commandBuffer];e=[c renderCommandEncoderWithDescriptor:p];
+    if(!e)return 0;
+    [e setRenderPipelineState:ps];[e setDepthStencilState:state];[e setStencilReferenceValue:42];
+    [e setScissorRect:(MTLScissorRect){0,0,4,8}];cover(e,1,0);
+    [e setScissorRect:(MTLScissorRect){0,0,8,8}];[e setDepthStencilState:marked];cover(e,0,1);
+    [e endEncoding];
+    if(!submit(c))return 0;
+    uint8_t left[4]={0},right[4]={0},first[4]={0};
+    [a getBytes:left bytesPerRow:4 fromRegion:MTLRegionMake2D(1,4,1,1) mipmapLevel:0];
+    [a getBytes:first bytesPerRow:4 fromRegion:MTLRegionMake2D(3,4,1,1) mipmapLevel:0];
+    [a getBytes:right bytesPerRow:4 fromRegion:MTLRegionMake2D(6,4,1,1) mipmapLevel:0];
+    return !memcmp(left,first,4)&&memcmp(left,right,4)&&left[1]>200&&left[0]<50&&right[1]<50&&right[0]<50;
 }
 static int samplers_probe(id<MTLDevice> d,id<MTLCommandQueue> q){
     MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm

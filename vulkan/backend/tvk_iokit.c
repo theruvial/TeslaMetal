@@ -20,6 +20,7 @@ io_error(kern_return_t kr)
    case KERN_SUCCESS: return 0;
    case kIOReturnNoMemory: return -ENOMEM;
    case kIOReturnNoDevice: return -ENODEV;
+   case kIOReturnNotPrivileged:
    case kIOReturnNotPermitted: return -EACCES;
    case kIOReturnBusy: return -EBUSY;
    case kIOReturnTimeout: return -ETIMEDOUT;
@@ -83,6 +84,18 @@ tvk_platform_enumerate(int (*found)(const void *, void *), void *ctx)
    return ret;
 }
 
+/* One app at a time has the chip beside the desktop. The place of one that
+ * just ended frees within milliseconds, and our own probe closes right
+ * before the real open. A refusal is final and is not asked again. */
+enum { OPEN_TRIES = 20, OPEN_NAP_NS = 50000000 };
+static void
+nap(void)
+{
+#ifndef TVK_FAKE_IOKIT
+   nanosleep(&(struct timespec){ .tv_nsec = OPEN_NAP_NS }, NULL);
+#endif
+}
+
 int
 tvk_io_open(uint32_t service, tvk_dev_t *dev)
 {
@@ -93,7 +106,10 @@ tvk_io_open(uint32_t service, tvk_dev_t *dev)
    const char *direct = getenv("TVK_DIRECT");
    if (direct && !strcmp(direct, "1")) type = 1;
 #endif
-   int ret = io_error(IOServiceOpen(service, mach_task_self(), type, &port));
+   int ret;
+   for (unsigned i = 1; (ret = io_error(IOServiceOpen(service, mach_task_self(), type, &port))) == -EBUSY &&
+        i < OPEN_TRIES; i++)
+      nap();
    if (!ret)
       *dev = port;
    return ret;

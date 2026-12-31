@@ -65,7 +65,27 @@ struct gpu_io {
  void (*delay)(void*,uint32_t); /* us */
  int (*safe)(void*); /* 0 safe */
 };
+enum { GPU_DESKTOP, GPU_APP, GPU_OWNERS };
+struct gpu_owner {
+    uint32_t id, initialized, count, rebind, failed, resets;
+    uint64_t ref, submitted, completed;
+    struct tvk_engine_object objects[TVK_MAX_CHANNEL_OBJECTS];
+};
+/* Resets that cost this owner a batch. An app's reset leaves the desktop's
+ * finished pictures as they were. */
+#define gpu_owner_resets(g,role) ((g)->share.mode ? (g)->share.owner[role].resets : (g)->resets)
+/* Count contended desktop grants only. With no rival either side runs. */
+static inline int gpu_yield_turn(unsigned app,unsigned rival,unsigned streak) {
+    return rival && (app ? streak<8 : streak>=8);
+}
+struct gpu_dispatch {
+    struct gpu_owner owner[GPU_OWNERS];
+    uint32_t mode, sleeping, stride;
+};
+
 struct gpu {
+ struct gpu_dispatch share;
+ uint32_t private_offset, restoring;
  struct gpu_io io;
  struct gpu_status s;
  struct tvk_core core;
@@ -106,6 +126,19 @@ struct gpu {
  uint64_t reset_time[3];
  struct tvk_engine_object bindings[TVK_MAX_CHANNEL_OBJECTS];
 };
+static inline uint32_t gpu_private(const struct gpu *g, uint32_t address) {
+ return address + g->private_offset;
+}
+int gpu_share_enable(struct gpu *,unsigned);
+int gpu_enroll(struct gpu *,unsigned);
+int gpu_select(struct gpu *,uint32_t);
+int gpu_depart(struct gpu *,unsigned);
+int gpu_power(struct gpu *,uint32_t *,int);
+int gpu_shared_request(struct gpu *,uint32_t,const void *,size_t,void *,size_t);
+int gpu_finish_mapping(struct gpu *,uint64_t);
+static inline int gpu_app(const struct gpu *g) {
+ return g->share.mode && g->s.active && g->s.active == g->share.owner[GPU_APP].id;
+}
 static inline uint32_t gpu_scatter_base(const struct gpu *g) {
  return g->limit > GPU_96_END ? GPU_HIGH_SCATTER : GPU_SCATTER;
 }
@@ -148,6 +181,8 @@ int gpu_restart(struct gpu *, uint64_t);
 int gpu_up(struct gpu*);
 int gpu_down(struct gpu*);
 int gpu_context(struct gpu*);
+int gpu_fifo_clean(struct gpu*);
+int gpu_build_directory(struct gpu*);
 int gpu_vm(struct gpu*);
 int gpu_tlb(struct gpu*);
 int gpu_alloc(void*,uint32_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint64_t*,uint64_t*);

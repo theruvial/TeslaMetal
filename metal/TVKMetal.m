@@ -104,6 +104,8 @@ static void (*lightClose)(VkCommandBuffer);
 static uint32_t (*computeThreads)(VkCommandBuffer);
 #define INIT(x) if(!(x)){problem(@#x);return NO;}
 const char *getprogname(void);
+// WindowServer has the chip to itself or first. Every other program lives with an ordinary share of it.
+static BOOL desktopProgram(void){return !strcmp(getprogname(),"WindowServer");}
 static BOOL start(void) {
     Dl_info info;
     INIT(dladdr((void *)TVKMetalCreateDevice,&info))
@@ -300,8 +302,11 @@ static void releaseImport(const void *owner,BOOL destroy);
 @public NSUInteger placedAt; BOOL imported; void (^releaseHost)(void *,NSUInteger);
     TVBuffer *parent; NSUInteger base; // inline bytes: a window into parent, starting at base and ending at size
 @public VkBuffer buf; VkDeviceMemory mem; void *map; NSUInteger size; VkDeviceAddress addr;
+    NSUInteger shift; // where this buffer starts in `buf`; map and addr already point there
+    unsigned small; // a place in a shared slab, counted from 1
 }
 @end
+static void giveBack(unsigned place);
 @implementation TVBuffer
 - (NSUInteger)heapOffset{return placedAt;}
 - (TVResource *)shared{return budget&&budget->placement?budget->arena:self;}
@@ -311,6 +316,7 @@ static void releaseImport(const void *owner,BOOL destroy);
 - (MTLStorageMode)storageMode{return budget?budget->mode:MTLStorageModeShared;}
 - (MTLCPUCacheMode)cpuCacheMode{return MTLCPUCacheModeDefaultCache;}
 - (void)dealloc{
+    if(small){giveBack(small);return;}
     if(parent)return; // the chunk owns the handles
     if(imported){
         // The slot owns both Vulkan handles. Unwire before calling user code.
@@ -345,7 +351,48 @@ static TVBuffer *allocateBuffer(NSUInteger n,const void *data,VkBufferUsageFlags
     if(data)memcpy(b->map,data,n);
     return b;
 }
-static TVBuffer *buffer(NSUInteger n,const void *data){return allocateBuffer(n,data,0);}
+// The chip driver gives each program 1024 buffers. Apple's OpenGL takes a 4 KB one for nearly every
+// draw and keeps them (Firefox ran out in seconds, 2026-12-30), so small ones share slabs.
+#define SMALL 4096u
+#include "Slab.h"
+static TVBuffer *slabs[SLABS];
+static SlabBook slabBook;
+static NSLock *slabLock(void){
+    static NSLock *lock;static dispatch_once_t once;dispatch_once(&once,^{lock=[NSLock new];});return lock;
+}
+static void giveBack(unsigned place){
+    __attribute__((objc_precise_lifetime,unused)) TVBuffer *gone=nil; // its memory goes outside the lock
+    [slabLock() lock];
+    unsigned n=slabGive(&slabBook,place);
+    if(n){gone=slabs[n-1];slabs[n-1]=nil;}
+    [slabLock() unlock];
+}
+static unsigned takePlace(TVBuffer *__strong *slab){
+    unsigned place=slabTake(&slabBook);
+    if(place)*slab=slabs[(place-1)/SLAB_PLACES];
+    return place;
+}
+static TVBuffer *buffer(NSUInteger n,const void *data){
+    if(!n||n>SMALL)return allocateBuffer(n,data,0);
+    TVBuffer *slab=nil;
+    [slabLock() lock];unsigned place=takePlace(&slab);[slabLock() unlock];
+    if(!place){
+        // Not under the lock: with memory short this waits for finished work, whose thread gives places back.
+        TVBuffer *fresh=allocateBuffer(SMALL*SLAB_PLACES,NULL,0);
+        [slabLock() lock];
+        unsigned at=fresh?slabAdd(&slabBook,desktopProgram()?SLABS:SLABS/2):0;
+        if(at)slabs[at-1]=fresh;
+        place=takePlace(&slab);
+        [slabLock() unlock];
+    }
+    if(!slab)return allocateBuffer(n,data,0);
+    TVBuffer *b=[TVBuffer new];
+    b->parent=slab;b->small=place;b->shift=(place-1)%SLAB_PLACES*SMALL;b->size=n;
+    b->buf=slab->buf;b->addr=slab->addr+b->shift;b->map=(char *)slab->map+b->shift;
+    memset(b->map,0,SMALL); // Metal hands out zeroed buffers
+    if(data)memcpy(b->map,data,n);
+    return b;
+}
 
 #include "Events.inc"
 @interface TVQueue:TVObject<MTLCommandQueue>{
@@ -459,8 +506,40 @@ static VkFormat sampledFormat(VkFormat f){
         need&=~VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
     return (props.optimalTilingFeatures&need)==need?f:VK_FORMAT_UNDEFINED;
 }
+// Whole-number pictures: read and drawn to, never filtered or blended. Browsers keep drawing data in them.
+static VkFormat wholeFormat(VkFormat f){
+    VkFormatProperties props={0};
+    vkGetPhysicalDeviceFormatProperties(physical,f,&props);
+    VkFormatFeatureFlags need=VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT|VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT|
+        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT|VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    return (props.optimalTilingFeatures&need)==need?f:VK_FORMAT_UNDEFINED;
+}
+#define WHOLE(X) X(R8,R8,1) X(RG8,R8G8,2) X(RGBA8,R8G8B8A8,4) X(R16,R16,2) X(RG16,R16G16,4) \
+    X(RGBA16,R16G16B16A16,8) X(R32,R32,4) X(RG32,R32G32,8) X(RGBA32,R32G32B32A32,16)
+static BOOL signedPixel(MTLPixelFormat f){
+    switch(f){
+#define CASE(m,v,n) case MTLPixelFormat##m##Sint:
+    WHOLE(CASE)
+#undef CASE
+        return YES;
+    default:return NO;
+    }
+}
+static BOOL unsignedPixel(MTLPixelFormat f){
+    switch(f){
+#define CASE(m,v,n) case MTLPixelFormat##m##Uint:
+    WHOLE(CASE)
+#undef CASE
+        return YES;
+    default:return NO;
+    }
+}
 static VkFormat format(MTLPixelFormat f) {
     switch(f){
+#define CASE(m,v,n) case MTLPixelFormat##m##Uint:return wholeFormat(VK_FORMAT_##v##_UINT); \
+    case MTLPixelFormat##m##Sint:return wholeFormat(VK_FORMAT_##v##_SINT);
+    WHOLE(CASE)
+#undef CASE
     case MTLPixelFormatRGBA8Unorm:return VK_FORMAT_R8G8B8A8_UNORM;
     case MTLPixelFormatBGRA8Unorm:return VK_FORMAT_B8G8R8A8_UNORM;
     case MTLPixelFormatBGRA8Unorm_sRGB:return sampledFormat(VK_FORMAT_B8G8R8A8_SRGB);
@@ -487,16 +566,26 @@ static VkFormat format(MTLPixelFormat f) {
             VK_FORMAT_D24_UNORM_S8_UINT:VK_FORMAT_UNDEFINED;
     }
     case MTLPixelFormatDepth32Float:return VK_FORMAT_D32_SFLOAT;
+    case MTLPixelFormatDepth32Float_Stencil8:{ // the chip pairs stencil with 24-bit depth only
+        VkFormatProperties p={0};
+        vkGetPhysicalDeviceFormatProperties(physical,VK_FORMAT_D24_UNORM_S8_UINT,&p);
+        return (p.optimalTilingFeatures&VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)?
+            VK_FORMAT_D24_UNORM_S8_UINT:VK_FORMAT_UNDEFINED;
+    }
     default:return VK_FORMAT_UNDEFINED;
     }
 }
 // Bytes per texel of what format() accepts.
 static uint32_t texelBytes(MTLPixelFormat f){
     switch(f){
+#define CASE(m,v,n) case MTLPixelFormat##m##Uint:case MTLPixelFormat##m##Sint:return n;
+    WHOLE(CASE)
+#undef CASE
     case MTLPixelFormatStencil8:case MTLPixelFormatA8Unorm:case MTLPixelFormatR8Unorm:return 1;
     case MTLPixelFormatRG8Unorm:case MTLPixelFormatR16Unorm:case MTLPixelFormatR16Float:return 2;
     case MTLPixelFormatRGBA16Unorm:case MTLPixelFormatRGBA16Float:case MTLPixelFormatRG32Float:return 8;
     case MTLPixelFormatRGBA32Float:return 16;
+    case MTLPixelFormatDepth32Float_Stencil8:return 8;
     default:return 4;
     }
 }
@@ -518,6 +607,7 @@ static uint32_t texelBytes(MTLPixelFormat f){
     TVCommand *copy; id into;
     BOOL timed;
     BOOL owed; unsigned written; // Lazy.inc
+    MTLTextureSwizzleChannels map; BOOL swizzled; // a view that reorders channels (Apple's OpenGL)
     BOOL showPending;
     uint64_t generation;
     VkBuffer showHost; // busy import retained through READY or a superseding DROP
@@ -557,10 +647,11 @@ static BOOL transferAt(TVCommand *c,TVTexture *t,MTLOrigin o,MTLSize s,TVBuffer 
     if(c->owner&&[t isKindOfClass:[TVTexture class]]&&t->scale){
         [c fail:@"buffer blit on reduced IOSurface"];return NO;
     }
-    if(!region(t,o,s,l,a)||![b isKindOfClass:[TVBuffer class]]||offset%t->texel||row%t->texel||row<s.width*t->texel||
+    // Depth and stencil together have no single layout in a buffer.
+    if(!region(t,o,s,l,a)||(t->aspect&(t->aspect-1))||![b isKindOfClass:[TVBuffer class]]||offset%t->texel||row%t->texel||row<s.width*t->texel||
        row>UINT32_MAX||offset>b->size||row*(s.height-1)+t->texel*s.width>b->size-offset)return NO;
     if(!trackSurface(c,t,upload))return NO;
-    VkBufferImageCopy copy={.bufferOffset=offset,.bufferRowLength=row/t->texel,.imageSubresource=plane(t,l,a),
+    VkBufferImageCopy copy={.bufferOffset=b->shift+offset,.bufferRowLength=row/t->texel,.imageSubresource=plane(t,l,a),
         .imageOffset={o.x,o.y,0},.imageExtent={s.width,s.height,1}};
     [c->keep addObject:t];[c->keep addObject:b];name(c,t);name(c,b);
     barrier(c->cb);
@@ -633,7 +724,8 @@ static void reportStores(double elapsed){
 #endif
 // A live buffer holds a busy slot for its entire lifetime. Only idle
 // IOSurface entries may be evicted. The kernel enforces global quotas.
-static VkBuffer importHost(const void *owner,void *address,size_t bytes,BOOL metal){
+static unsigned importRefusals; // by the driver, not by the limits here
+static VkBuffer importOnce(const void *owner,void *address,size_t bytes,BOOL metal){
     @synchronized([TVBuffer class]){
         size_t total=0,pinnedBytes=0;
         unsigned pinned=0;
@@ -686,11 +778,33 @@ static VkBuffer importHost(const void *owner,void *address,size_t bytes,BOOL met
         if(type==memory.memoryTypeCount||r.size!=bytes||vkAllocateMemory(gpu,&(VkMemoryAllocateInfo){
             .sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,.pNext=&host,.memoryTypeIndex=type,.allocationSize=bytes},
             NULL,&slot->memory)||vkBindBufferMemory(gpu,slot->buffer,slot->memory,0)){
-            dropImport(slot);return NULL;
+            importRefusals++;dropImport(slot);return NULL;
         }
         slot->owner=owner;slot->address=address;slot->bytes=bytes;slot->busy=YES;slot->used=++importClock;
         if(!metal){READ_COUNT(created);}
         return slot->buffer;
+    }
+}
+// An ordinary program may import nothing at all, or only two pieces at once (tvkshare). Make room by letting go of
+// what is idle, and after four refusals without one success stop asking: a copy does the job.
+static VkBuffer importHost(const void *owner,void *address,size_t bytes,BOOL metal){
+    if(desktopProgram())return importOnce(owner,address,bytes,metal);
+    @synchronized([TVBuffer class]){
+        static BOOL worked;
+        if(!worked&&importRefusals>=4)return NULL;
+        for(;;){
+            unsigned before=importRefusals;
+            VkBuffer b=importOnce(owner,address,bytes,metal);
+            if(b)worked=YES;
+            if(b||before==importRefusals)return b;
+            TVImport *old=NULL;
+            for(unsigned n=0;n<8;n++){
+                TVImport *i=&imports[n];
+                if(i->owner&&!i->busy&&(!old||i->used<old->used))old=i;
+            }
+            if(!old)return NULL;
+            dropImport(old);
+        }
     }
 }
 // Acquire locks in surface ID order. Only one plane per surface can take
@@ -1066,7 +1180,7 @@ static TVTexture *lend(TVTexture *b){
     t->base=b;t->backing=b->backing;t->image=b->image;t->view=b->view;t->mem=b->mem;t->w=b->w;t->h=b->h;t->texel=b->texel;
     t->scale=b->scale;t->originalW=b->originalW;t->originalH=b->originalH;t->plane=b->plane;
     t->kind=b->kind;t->level=b->level;t->levels=b->levels;t->slice=b->slice;t->slices=b->slices;
-    t->pixel=b->pixel;t->aspect=b->aspect;t->storage=b->storage;t->usage=b->usage;
+    t->pixel=b->pixel;t->aspect=b->aspect;t->storage=b->storage;t->usage=b->usage;t->map=b->map;t->swizzled=b->swizzled;
     return t;
 }
 // `timed` marks a drawable's image and counts the parts of making it.
@@ -1082,7 +1196,8 @@ static TVTexture *makeTexture(MTLTextureDescriptor *d,BOOL timed){
     t->kind=d.textureType;t->levels=ci.mipLevels;t->slices=ci.arrayLayers;
     BOOL depth=ci.format==VK_FORMAT_D32_SFLOAT;
     double start=CACurrentMediaTime();
-    t->aspect=ci.format==VK_FORMAT_D24_UNORM_S8_UINT?VK_IMAGE_ASPECT_STENCIL_BIT:depth?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT;
+    t->aspect=d.pixelFormat==MTLPixelFormatDepth32Float_Stencil8?VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT:
+        ci.format==VK_FORMAT_D24_UNORM_S8_UINT?VK_IMAGE_ASPECT_STENCIL_BIT:depth?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT;
     if(vkCreateImage(gpu,&ci,NULL,&t->image))
         return refuse(NULL,@"vkCreateImage");
     VkMemoryRequirements r;
@@ -1217,6 +1332,14 @@ static TVLibrary *openLibrary(const void *data,size_t n,NSError **error){
     TVLibrary *l=[TVLibrary new];l->lib=lib;l->hash=digest(data,n);return l;
 }
 #include "Stitch.inc"
+// Apple's OpenGL needs GLBridge.inc, which is GPL-3.0-only (see its head). This layer is MIT and builds without it.
+#if __has_include("GLBridge.inc")
+#include "GLBridge.inc"
+#else
+static char tvglReturnKey;
+static BOOL tvglIsApple(id f){(void)f;return NO;}
+static id tvglFunction(id f){return f;}
+#endif
 @interface TVDepth:TVObject<MTLDepthStencilState>{
 @public VkCompareOp compare; BOOL write,stencil; VkStencilOpState faces[2];
 }
@@ -1464,15 +1587,26 @@ static VkBlendFactor factor(MTLBlendFactor f){
 #include "Blend.inc"
 #include "PipelineCache.inc"
 static TVRenderState *renderState(MTLRenderPipelineDescriptor *d,NSError **error){
+    if(tvglIsApple(d.vertexFunction)||tvglIsApple(d.fragmentFunction)){
+        id gv=tvglFunction(d.vertexFunction),gf=tvglFunction(d.fragmentFunction);
+        if(!gv||(d.fragmentFunction&&!gf))return refuse(error,@"GL shader not converted");
+        d=[d copy];d.vertexFunction=gv;d.fragmentFunction=gf;
+    }
     TVFunction *v=(TVFunction *)d.vertexFunction,*f=(TVFunction *)d.fragmentFunction;
     MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[0];
     if(![v isKindOfClass:[TVFunction class]]||![f isKindOfClass:[TVFunction class]]||v.functionType!=MTLFunctionTypeVertex||
        f.functionType!=MTLFunctionTypeFragment||
-       (d.depthAttachmentPixelFormat&&d.depthAttachmentPixelFormat!=MTLPixelFormatDepth32Float)||
-       (d.stencilAttachmentPixelFormat&&(d.depthAttachmentPixelFormat||d.stencilAttachmentPixelFormat!=MTLPixelFormatStencil8||!format(d.stencilAttachmentPixelFormat)))||
+       (d.depthAttachmentPixelFormat&&d.depthAttachmentPixelFormat!=MTLPixelFormatDepth32Float&&
+        d.depthAttachmentPixelFormat!=MTLPixelFormatDepth32Float_Stencil8)||
+       (d.stencilAttachmentPixelFormat&&(!format(d.stencilAttachmentPixelFormat)||
+        (d.stencilAttachmentPixelFormat==MTLPixelFormatDepth32Float_Stencil8?
+         d.depthAttachmentPixelFormat&&d.depthAttachmentPixelFormat!=d.stencilAttachmentPixelFormat:
+         d.depthAttachmentPixelFormat||d.stencilAttachmentPixelFormat!=MTLPixelFormatStencil8)))||
        d.rasterSampleCount!=1||!d.rasterizationEnabled||d.alphaToCoverageEnabled||d.alphaToOneEnabled)
         return refuse(error,[NSString stringWithFormat:@"need vertex and fragment functions, supported colors, optional D32 or S8, one sample; got color %lu depth %lu stencil %lu samples %lu raster %d v %@ f %@",(unsigned long)a.pixelFormat,(unsigned long)d.depthAttachmentPixelFormat,(unsigned long)d.stencilAttachmentPixelFormat,(unsigned long)d.rasterSampleCount,d.rasterizationEnabled,v,f]);
-    TVKRender r={.color=a.pixelFormat,.depth=d.depthAttachmentPixelFormat};
+    // The translator knows the 24-bit pair by its own Metal name.
+    TVKRender r={.color=a.pixelFormat,.depth=d.depthAttachmentPixelFormat==MTLPixelFormatDepth32Float_Stencil8?
+        MTLPixelFormatDepth24Unorm_Stencil8:d.depthAttachmentPixelFormat};
     if(d.vertexDescriptor)for(int i=0;i<31;i++){
         MTLVertexAttributeDescriptor *attr=d.vertexDescriptor.attributes[i];
         MTLVertexBufferLayoutDescriptor *l=d.vertexDescriptor.layouts[i];
@@ -1637,6 +1771,9 @@ typedef struct {
     VALIDATE(data&&n&&n<=4096);TVBuffer *b=inlineBytes(cmd,data,n);VALIDATE(b);[cmd->inlineData addObject:b];[self set##prefix##Buffer:b offset:b->base atIndex:i];} \
 - (void)set##prefix##Texture:(id<MTLTexture>)t atIndex:(NSUInteger)i{ \
     VALIDATE(i<31&&(!t||[(id)t isKindOfClass:[TVTexture class]]));if(t){[cmd->keep addObject:t];name(cmd,(TVResource *)t);}slot.tex[i]=(TVTexture *)t;} \
+- (void)set##prefix##SamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)i{ \
+    (void)lo;(void)hi; /* our samplers read the first level only; Apple's OpenGL sends this form */ \
+    [self set##prefix##SamplerState:s atIndex:i];} \
 - (void)set##prefix##SamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i{ \
     VALIDATE(i<31&&(!s||[(id)s isKindOfClass:[TVSampler class]]));if(s)[cmd->keep addObject:s];slot.samp[i]=(TVSampler *)s;} \
 - (void)set##prefix##Buffers:(const id<MTLBuffer> [])b offsets:(const NSUInteger [])o withRange:(NSRange)r{ \
@@ -1686,7 +1823,7 @@ static TVBuffer *inlineBytes(TVCommand *c,const void *data,NSUInteger n){
     NSUInteger at;
     if(!chunkRoom(c,n,&at))return nil;
     TVBuffer *b=[TVBuffer new];
-    b->parent=c->chunk;b->buf=c->chunk->buf;b->addr=c->chunk->addr;b->map=c->chunk->map;
+    b->parent=c->chunk;b->shift=c->chunk->shift;b->buf=c->chunk->buf;b->addr=c->chunk->addr;b->map=c->chunk->map;
     b->base=at;b->size=at+n;
     memcpy((char *)b->map+at,data,n);
     return b;
@@ -1882,7 +2019,7 @@ static BOOL bindResources(TVEncoder *e,VkImage *targets,TVTexture *depthTarget){
                 NSUInteger off=s->offset[a.buffer]&~(NSUInteger)255;
                 NSUInteger len=b->size-off;
                 if(a.type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER&&len>65536)len=65536;
-                info=(VkDescriptorBufferInfo){b->buf,off,len};w.pBufferInfo=&info;
+                info=(VkDescriptorBufferInfo){b->buf,b->shift+off,len};w.pBufferInfo=&info;
             }else return NO;
             vkUpdateDescriptorSets(gpu,1,&w,0,NULL);
         }
@@ -1904,7 +2041,7 @@ static BOOL bindResources(TVEncoder *e,VkImage *targets,TVTexture *depthTarget){
 @public TVTexture *target,*z; VkImage targets[8]; VkFormat formats[8]; uint32_t alphaMask;
     unsigned unresolved; BOOL lines,usingNormalized;
     TVTexture *attached[8],*snap[8]; // the pass's color textures, and one snapshot texture per index
-    VkRenderingAttachmentInfo passColors[8],passDepth; uint32_t passCount,passKind; // passKind: 1 depth, 2 stencil
+    VkRenderingAttachmentInfo passColors[8],passDepth; uint32_t passCount,passKind; // passKind bits: 1 depth, 2 stencil
     MTLScissorRect cut; BOOL cutSet; // the covered part of the target a snapshot must copy
 }
 @end
@@ -1958,6 +2095,12 @@ SLOTS(Fragment,fragment)
     unresolved&=~256u;
 }
 #include "Stencil.inc"
+// Apple's OpenGL sends this at the start of each pass, usually to turn restart off (GL's default).
+// Metal and our pipelines always restart strips at the all-ones index, so a GL program that draws
+// that index as a real vertex in a strip would differ. NullMoth tracks it per draw.
+- (void)setPrimitiveRestartEnabled:(BOOL)on index:(NSUInteger)index{
+    VALIDATE(!on||index==0xffffu||index==0xffffffffu);
+}
 - (void)setViewport:(MTLViewport)v{
     VALIDATE(tvViewport(v.originX,v.originY,v.width,v.height,v.znear,v.zfar,
         limits.viewportBoundsRange[0],limits.viewportBoundsRange[1],
@@ -2027,8 +2170,8 @@ SLOTS(Fragment,fragment)
     VkRenderingAttachmentInfo deep=passDepth;deep.loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;
     vkCmdBeginRendering(cmd->cb,&(VkRenderingInfo){.sType=VK_STRUCTURE_TYPE_RENDERING_INFO,
         .renderArea={{0,0},{target->w,target->h}},.layerCount=1,.colorAttachmentCount=passCount,
-        .pColorAttachments=resumed,.pDepthAttachment=passKind==1?&deep:NULL,
-        .pStencilAttachment=passKind==2?&deep:NULL});
+        .pColorAttachments=resumed,.pDepthAttachment=passKind&1?&deep:NULL,
+        .pStencilAttachment=passKind&2?&deep:NULL});
     return YES;
 }
 - (void)draw:(MTLPrimitiveType)type start:(NSUInteger)first count:(NSUInteger)n instances:(NSUInteger)instances
@@ -2053,7 +2196,7 @@ SLOTS(Fragment,fragment)
         TVBuffer *b=vertex.buf[a.buffer];
         VkDeviceSize at=vertex.offset[a.buffer];
         VALIDATE(b&&at<b->size);
-        vkCmdBindVertexBuffers(cmd->cb,a.binding,1,&b->buf,&at);
+        VkDeviceSize place=b->shift+at;vkCmdBindVertexBuffers(cmd->cb,a.binding,1,&b->buf,&place);
     }
     if(ps->normalized&&!lines){
         // Samplers can change without another setRenderPipelineState call.
@@ -2083,10 +2226,10 @@ SLOTS(Fragment,fragment)
         NSUInteger stride=it==MTLIndexTypeUInt16?2:4;
         VALIDATE([ib isKindOfClass:[TVBuffer class]]&&it<=MTLIndexTypeUInt32&&off%stride==0&&off<ib->size&&n<=(ib->size-off)/stride);
         [cmd->keep addObject:ib];name(cmd,(TVResource *)ib);
-        vkCmdBindIndexBuffer(cmd->cb,ib->buf,off,stride==2?VK_INDEX_TYPE_UINT16:VK_INDEX_TYPE_UINT32);
-        if(args)vkCmdDrawIndexedIndirect(cmd->cb,args->buf,atArgs,1,sizeof(VkDrawIndexedIndirectCommand));
+        vkCmdBindIndexBuffer(cmd->cb,ib->buf,ib->shift+off,stride==2?VK_INDEX_TYPE_UINT16:VK_INDEX_TYPE_UINT32);
+        if(args)vkCmdDrawIndexedIndirect(cmd->cb,args->buf,args->shift+atArgs,1,sizeof(VkDrawIndexedIndirectCommand));
         else vkCmdDrawIndexed(cmd->cb,n,instances,0,base,initial);
-    }else if(args)vkCmdDrawIndirect(cmd->cb,args->buf,atArgs,1,sizeof(VkDrawIndirectCommand));
+    }else if(args)vkCmdDrawIndirect(cmd->cb,args->buf,args->shift+atArgs,1,sizeof(VkDrawIndirectCommand));
     else vkCmdDraw(cmd->cb,n,instances,first,initial);
     watchMark(cmd);
 }
@@ -2149,7 +2292,7 @@ SLOTS(Fragment,fragment)
     VALIDATE([a isKindOfClass:[TVBuffer class]]&&[b isKindOfClass:[TVBuffer class]]&&n&&o<a->size&&d<b->size&&
              n<=a->size-o&&n<=b->size-d&&(a!=b||o+n<=d||d+n<=o));
     [cmd->keep addObject:a];[cmd->keep addObject:b];name(cmd,(TVResource *)a);name(cmd,(TVResource *)b);barrier(cmd->cb);
-    vkCmdCopyBuffer(cmd->cb,a->buf,b->buf,1,&(VkBufferCopy){o,d,n});
+    vkCmdCopyBuffer(cmd->cb,a->buf,b->buf,1,&(VkBufferCopy){a->shift+o,b->shift+d,n});
 }
 // macOS Metal wants a multiple of four for both, as the chip's fill does.
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value{
@@ -2157,7 +2300,7 @@ SLOTS(Fragment,fragment)
     VALIDATE([b isKindOfClass:[TVBuffer class]]&&range.length&&range.location<b->size&&
              range.length<=b->size-range.location&&!(range.location&3)&&!(range.length&3));
     [cmd->keep addObject:b];name(cmd,(TVResource *)b);barrier(cmd->cb);
-    vkCmdFillBuffer(cmd->cb,b->buf,range.location,range.length,value*0x01010101u);
+    vkCmdFillBuffer(cmd->cb,b->buf,b->shift+range.location,range.length,value*0x01010101u);
 }
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)o
      sourceSize:(MTLSize)n toTexture:(id<MTLTexture>)dst destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)d{
@@ -2940,7 +3083,7 @@ static BOOL stencilUsed(MTLStencilDescriptor *s){
         return refuse(NULL,@"need automatic shared or private heap");
     TVHeap *h=[TVHeap new];h->capacity=d.size;h->mode=d.storageMode;
     if(d.type==MTLHeapTypePlacement){
-        h->arena=buffer(d.size,NULL);
+        h->arena=allocateBuffer(d.size,NULL,0); // places are bound to its memory
         if(!h->arena)return nil;
         h->placement=YES;h->used=d.size;
     }
@@ -3095,8 +3238,24 @@ static BOOL stencilUsed(MTLStencilDescriptor *s){
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d
         options:(MTLPipelineOption)opts reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error{
     if(reflection)*reflection=nil;
-    if(opts)return refuse(error,@"pipeline reflection and extra options unavailable");
-    return renderState(d,error);
+    // Apple's OpenGL asks which slot each buffer and texture of a pipeline landed in (2026-12-30).
+    // 0x40000 is not in the public header; Apple's OpenGL sends it with the two info bits (0x40003 on the test Mac).
+    if(opts&~(MTLPipelineOptionArgumentInfo|MTLPipelineOptionBufferTypeInfo|0x40000)){
+        NSLog(@"TVKMetal render pipeline options 0x%lx refused",(unsigned long)opts);
+        return refuse(error,@"extra render pipeline options unavailable");
+    }
+    id state=renderState(d,error);
+    if(state&&reflection&&opts){
+        TVFunction *gv=tvglFunction(d.vertexFunction),*gf=tvglFunction(d.fragmentFunction); // cached
+        TVReflection *v=reflectKernel(gv);
+        TVReflection *f=gf?reflectKernel(gf):nil;
+        if(!v||(d.fragmentFunction&&!f))return refuse(error,@"unsupported render reflection");
+        TVReflection *both=[TVReflection new];both->args=v->args;both->fragment=f?f->args:@[];
+        both->vertexData=objc_getAssociatedObject(gv,&tvglReturnKey);
+        both->fragmentData=gf?objc_getAssociatedObject(gf,&tvglReturnKey):nil;
+        *reflection=(MTLRenderPipelineReflection *)both;
+    }
+    return state;
 }
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d error:(NSError **)err{
     return computeState(d.computeFunction,d,0,NULL,err);
@@ -3139,9 +3298,9 @@ static BOOL stencilUsed(MTLStencilDescriptor *s){
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)opts
         completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)done{
     if(!done)return;
-    NSError *err=nil;
-    id state=[self newRenderPipelineStateWithDescriptor:d options:opts reflection:NULL error:&err];
-    done(state,nil,err);
+    NSError *err=nil;MTLRenderPipelineReflection *r=nil;
+    id state=[self newRenderPipelineStateWithDescriptor:d options:opts reflection:&r error:&err];
+    done(state,r,err);
 }
 UNSUPPORTED_ASYNC(newRenderPipelineStateWithTileDescriptor,MTLTileRenderPipelineDescriptor *,MTLNewRenderPipelineStateWithReflectionCompletionHandler)
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)f options:(MTLPipelineOption)o completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)done{

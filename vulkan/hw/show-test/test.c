@@ -52,6 +52,10 @@ static void write_reg(void *p,uint32_t a,uint32_t v) {
     ++puts_seen;
     if(plain) return;
     check_leaves();
+    if (g.share.mode) {
+        assert(load(0,GPU_IB+get*8)==GPU_PUSH && load(0,GPU_IB+get*8+4)==128*256);
+        get=(get+1)&1023;
+    }
     assert(v==((get+2)&1023));
     uint32_t at=load(0,GPU_IB+get*8), stop=at+(load(0,GPU_IB+get*8+4)>>8);
     assert(at>=GPU_PUSH+156 && stop<=GPU_PUSH+4096);
@@ -134,6 +138,8 @@ static void test_present(unsigned place,int scatter) {
     assert(gpu_show(&g,va,tile,4));
     assert(!puts_seen); check_leaves();
     assert(!SHOW(va) && puts_seen==1 && waits==2 && get==1);
+    g.share.mode=1; g.first=1; waits=0;
+    assert(!SHOW(va) && puts_seen==2 && waits==2 && get==4 && !g.first);
     assert(!g.pending && !g.s.submitted && !g.s.completed && !g.s.lost);
     check_leaves();
 }

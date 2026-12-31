@@ -1,0 +1,30 @@
+"""Each sharing fix in the kext taken out again must fail a named check (2026-12-30)."""
+import os, shutil, subprocess, sys, tempfile
+from pathlib import Path
+v = Path(__file__).resolve().parents[1]
+mutants = [
+ ('a look takes the turn', 'hw/share.inc', 'if (h->op==TVK_OP_GET_INFO || h->op==TVK_OP_SYSTEM) return', 'if (0) return'),
+ ('a look takes the turn in the kext', 'kext/TVKGPU.cpp', ' && q->op!=TVK_OP_GET_INFO && q->op!=TVK_OP_SYSTEM', ''),
+ ('no desktop refuses a close', 'kext/Present.inc', 'g->share.owner[GPU_DESKTOP].id && !choose', '!choose'),
+ ('failed switch reads as unsupported', 'kext/Present.inc', '        return kIOReturnError;\n    finish(true);', '        return kIOReturnUnsupported;\n    finish(true);'),
+ ("an app's reset blocks a publish", 'kext/Present.inc', 'gpu_owner_resets(g,GPU_DESKTOP) != p.resets', 'g->resets != p.resets'),
+ ("an app's reset blocks a flip", 'kext/Present.inc', 'match->resets == gpu_owner_resets(g,GPU_DESKTOP)', 'match->resets == g->resets'),
+ ('a signal spins', 'kext/TVKGPU.cpp', 'delta,THREAD_UNINT)', 'delta,THREAD_ABORTSAFE)'),
+ ('logout while waiting', 'kext/TVKGPU.cpp', 'waited && !admitted()', 'waited && !dev'),
+]
+with tempfile.TemporaryDirectory() as tmp:
+    t = Path(tmp)
+    for folder in ('hw', 'include', 'core', 'kext'):
+        shutil.copytree(v / folder, t / folder)
+    for name, rel, old, new in mutants:
+        path = t / rel
+        whole = path.read_bytes()
+        assert whole.count(old.encode()) == 1, name
+        path.write_bytes(whole.replace(old.encode(), new.encode()))
+        r = subprocess.run([sys.executable, '-B', t / 'kext/test.py'], capture_output=True, text=True)
+        path.write_bytes(whole)
+        why = r.stderr.strip().splitlines()[-1:] or ['']
+        # A trap in the test ends Python without a word. A mutant that doesn't compile proves nothing.
+        trap = r.returncode & 0xffffffff == 0xc000001d and not r.stderr
+        assert r.returncode and ('failed at checks.cpp' in why[0] or trap), (name, r.stderr[-600:])
+        print('caught', name, '|', why[0], r.returncode, flush=True)

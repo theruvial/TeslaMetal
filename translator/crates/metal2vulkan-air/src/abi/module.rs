@@ -84,6 +84,11 @@ pub(super) fn decode(
     for named in m.named_md() {
         meter.tick(1)?;
         let name = m.symbols().get(named.name).unwrap_or_default();
+        // Apple's GL converter adds its own list to the AIR it makes (Monterey, 2026-12-30). It says
+        // nothing about how the functions are bound.
+        if name == b"gld.plugin_info" {
+            continue;
+        }
         let kind = NAMED
             .iter()
             .find(|(s, _)| s.as_bytes() == name)
@@ -97,6 +102,12 @@ pub(super) fn decode(
         meter.reserve(&mut lists, 1)?;
         lists.push((kind, &named.ops));
     }
+    // Apple's OpenGL links its own helpers, built as Metal, into the shader it converts, so
+    // that module states each version once per source (Firefox's shaders, 2026-12-30).
+    let linked = m
+        .named_md()
+        .iter()
+        .any(|n| m.symbols().get(n.name).unwrap_or_default() == b"gld.plugin_info");
     let mut abi = AirAbi {
         air_version: None,
         language: None,
@@ -128,20 +139,23 @@ pub(super) fn decode(
         match kind {
             Named::Version => {
                 let read = |id| version(Ops::node(m, id, site.clone())?, "air.version");
+                let ops = if linked { &ops[..ops.len().min(1)] } else { ops };
                 abi.air_version = Some(stated(ops, &site, "air.version", cx.meter, read)?);
             }
             Named::LanguageVersion => {
                 let key = "air.language_version";
                 let read = |id| {
                     let mut n = Ops::node(m, id, site.clone())?;
-                    if n.string(Some(key))? != b"Metal" {
+                    // "OpenGL GLSL" in what Apple's GL converter makes.
+                    if !matches!(n.string(Some(key))?, b"Metal" | b"OpenGL GLSL") {
                         return Err(site.err(AbiError::BadValue, Some(key)));
                     }
                     version(n, key).map(LanguageVersion)
                 };
+                let ops = if linked { &ops[..ops.len().min(1)] } else { ops };
                 abi.language = Some(stated(ops, &site, key, cx.meter, read)?);
             }
-            Named::CompileOptions => abi.compile = compile_options(m, ops, &site, cx.meter)?,
+            Named::CompileOptions => abi.compile = compile_options(m, ops, &site, cx.meter, linked)?,
             Named::ModuleFlags => {
                 (abi.limits, mismatched) = module_flags(m, ops, &site, cx.meter)?;
             }
@@ -342,12 +356,13 @@ fn version(mut n: Ops<'_>, key: &'static str) -> Result<Version, Error> {
 /// `!air.compile_options`: a closed set of single-string nodes. An option may repeat (a module
 /// Metal links at run time merges its modules' lists, Core Image's kernels among them); a repeat
 /// states nothing new. An option stated both enabled and disabled is refused: the format gives
-/// neither precedence.
+/// neither precedence, except in a `linked` OpenGL module, where the first is the shader\'s own.
 fn compile_options(
     m: &Module,
     ops: &[MdId],
     site: &Site,
     meter: &mut Meter,
+    linked: bool,
 ) -> Result<CompileOptions, Error> {
     let key = Some("air.compile_options");
     let mut c = CompileOptions::default();
@@ -372,6 +387,9 @@ fn compile_options(
             _ => return Err(site.unknown(key, saw_str(option))),
         };
         if slot.is_some_and(|stated| stated != value) {
+            if linked {
+                continue;
+            }
             return Err(site.err(AbiError::BadValue, key));
         }
         *slot = Some(value);

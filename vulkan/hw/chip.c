@@ -71,9 +71,10 @@ static int gr_ok(struct gpu *g, int initialized)
     if (faults(g) || rd(g,0x400100)) return 0;
     uint32_t trap=rd(g,0x400108), dispatch=rd(g,0x406800)&0x7fffffff;
     /* GR power-on residue: 6 measured by graphics-on.step, 4 on both starts
-     * after the panic of 2026-12-30. upload() acknowledges these like nouveau
+     * after the panic of 2026-12-30. Trap 2 with 2 is an M2MF fault that
+     * outlived a restart and kept the desktop off (2026-12-31). upload() acknowledges these like nouveau
      * and the check after it accepts none. */
-    if ((trap || dispatch) && (initialized || trap!=3 || dispatch>7)) return 0;
+    if ((trap || dispatch) && (initialized || !trap || trap>3 || dispatch>7)) return 0;
     if (initialized && (rd(g,0x400138) || rd(g,0x40013c))) return 0;
     return !(rd(g,0x1100)&8);
 }
@@ -106,6 +107,12 @@ static int fifo_init(struct gpu *g)
     if (rd(g,0x3210) || rd(g,0x3270) || rd(g,0x2604) || !gr_ok(g,0))
         return gpu_fault(g,0x114);
     return 0;
+}
+
+int gpu_fifo_clean(struct gpu *g)
+{
+    if (!g->s.up || g->s.lost || g->pending || g->s.bound) return gpu_fault(g,0xd008);
+    return fifo_init(g);
 }
 
 static int upload(struct gpu *g)
@@ -150,12 +157,13 @@ int gpu_up(struct gpu *g)
 int gpu_context(struct gpu *g)
 {
     if (!g->s.up || g->s.lost || g->s.bound || g->pending) return -1;
-    zero_mem(g,GPU_CTX,0x56000);
+    if (g->restoring) return 0; /* keep the evicted GR image */
+    zero_mem(g,gpu_private(g, GPU_CTX),0x56000);
     for (unsigned i=0; i<COUNT(context); ++i)
-        st(g,GPU_CTX+context[i].offset,context[i].value);
+        st(g,gpu_private(g, GPU_CTX)+context[i].offset,context[i].value);
     if (gpu_flush(g)) return gpu_fault(g,0x122);
     for (unsigned i=0; i<COUNT(context); ++i)
-        if (ld(g,GPU_CTX+context[i].offset)!=context[i].value)
+        if (ld(g,gpu_private(g, GPU_CTX)+context[i].offset)!=context[i].value)
             return gpu_fault(g,0x123);
     return 0;
 }
@@ -192,7 +200,7 @@ int gpu_restart(struct gpu *g, uint64_t ref)
         if (!g->s.up || !ref || ref != g->ref || rd(g,0)!=0x0af000a2 ||
             rd(g,MC)!=(0xc0912111u|GR) || rd(g,0x1540)!=UNITS ||
             rd(g,0x100e10)!=GPU_PHYS>>12 || rd(g,0x100e14)!=0x10000 ||
-            rd(g,0x2600) || rd(g,0x2604)!=(0x80000000u|((GPU_INST+0x4200)>>8)) ||
+            rd(g,0x2600) || rd(g,0x2604)!=(0x80000000u|((gpu_private(g,GPU_INST)+0x4200)>>8)) ||
             rd(g,0x32f4)!=GPU_LIST>>12 || faults(g) || (rd(g,0x1100)&8))
             return -1;
         for (unsigned i=2; i<128; ++i)

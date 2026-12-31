@@ -11,11 +11,22 @@ static uint32_t read_reg(void *p,uint32_t a) {
    if (hw.inject==MMU) R(FAULT)|=1u<<31;
    else execute();
  }
+#ifdef TVK_SHARE_TEST
+ extern unsigned reads;
+ ++reads;
+#endif
  return R(a);
 }
 
 static void write_reg(void *p,uint32_t a,uint32_t v) {
  assert(p==&hw && !(a&3) && a<sizeof(hw.regs));
+#ifdef TVK_SHARE_TEST
+ extern unsigned regWrites,fifoResets;
+ ++regWrites;
+ extern unsigned deathAt,deathQueued;
+ if (regWrites==deathAt) deathQueued=1; /* close waits on the outer device lock */
+ if (a==0x200 && !(v&256)) ++fifoResets;
+#endif
  trace('W',a,v);
  hw.writes++;
  if (a>=0x2600 && a<0x2800) {
@@ -34,6 +45,9 @@ static void write_reg(void *p,uint32_t a,uint32_t v) {
      memset(hw.sub,0,sizeof(hw.sub));
      R(GET)=R(PUT)=0;
    } else if (a==SLOT) {
+#ifdef TVK_SHARE_TEST
+     if (!R(0x2500) && !v) hw.scheduled=0; /* reset cancels pending PUT */
+#endif
      assert(!hw.scheduled);
      hw.bind=0;
    }
@@ -61,7 +75,13 @@ static void write_reg(void *p,uint32_t a,uint32_t v) {
    R(a)&=~v; return;
  case 0x400324: hw.uploads=v; break;
  case 0x400328: ++hw.uploads; break;
- case 0x100c80: v=hw.inject==HANG_TLB ? 1 : 0; break;
+ case 0x100c80:
+#ifdef TVK_SHARE_TEST
+   extern unsigned invalidations;
+   assert(v==1);
+   ++invalidations;
+#endif
+   v=hw.inject==HANG_TLB ? 1 : 0; break;
  case 0x70000: v=0; break;
  case PUT:
    assert(hw.bind && R(0x32ec)==1 && !hw.scheduled && hw.uploads==152);

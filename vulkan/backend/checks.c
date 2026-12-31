@@ -171,9 +171,15 @@ long CFDataGetLength(CFTypeRef obj) { assert(obj == pci); return property_error 
 const uint8_t *CFDataGetBytePtr(CFTypeRef obj) { return obj; }
 void CFRelease(CFTypeRef obj) { assert(obj == pci); references--; }
 
+static unsigned open_calls, open_busy;
 int IOServiceOpen(io_service_t service, uint32_t task, uint32_t type, io_connect_t *port)
 {
    assert(service && task == 99 && !type);
+   open_calls++;
+   if (open_busy) {
+      open_busy--;
+      return kIOReturnBusy;
+   }
    if (open_error)
       return open_error;
    if (tvk_client_open(&core, port))
@@ -386,6 +392,21 @@ TEST(test_failed_probes_release_the_iterator_property_service_and_port)
    malformed = 0;
    core.config.chipset = 0xa3;
    assert(tvk_platform_open(PATH_A, &dev) == -ENODEV && dev == -1);
+}
+
+TEST(test_a_busy_chip_is_asked_again_but_a_refusal_is_final)
+{
+   tvk_dev_t dev;
+   open_busy = 19;
+   OK(tvk_platform_open(PATH_A, &dev));
+   assert(open_calls == 20 && ports == 1);
+   tvk_platform_close(dev);
+   open_calls = 0;
+   open_busy = 1000;
+   assert(tvk_platform_open(PATH_A, &dev) == -EBUSY && dev == -1 && open_calls == 20 && !ports);
+   open_calls = open_busy = 0;
+   open_error = kIOReturnNotPrivileged;
+   assert(tvk_platform_open(PATH_A, &dev) == -EACCES && open_calls == 1);
 }
 
 TEST(test_system_query_accepts_only_bounded_pages_and_legacy_stays_usable)

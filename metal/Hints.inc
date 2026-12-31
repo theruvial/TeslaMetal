@@ -62,13 +62,20 @@
 - (id<MTLTexture>)remoteStorageTexture{return nil;}
 - (BOOL)allowGPUOptimizedContents{return YES;}
 - (MTLTextureSwizzleChannels)swizzle{
+    if(swizzled)return map;
     return (MTLTextureSwizzleChannels){MTLTextureSwizzleRed,MTLTextureSwizzleGreen,MTLTextureSwizzleBlue,MTLTextureSwizzleAlpha};
 }
-- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)f textureType:(MTLTextureType)t levels:(NSRange)l slices:(NSRange)s swizzle:(MTLTextureSwizzleChannels)map{
-    if(map.red!=MTLTextureSwizzleRed||map.green!=MTLTextureSwizzleGreen||map.blue!=MTLTextureSwizzleBlue||map.alpha!=MTLTextureSwizzleAlpha){
-        problem(@"swizzled texture view");return nil;
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)f textureType:(MTLTextureType)t levels:(NSRange)l slices:(NSRange)s swizzle:(MTLTextureSwizzleChannels)want{
+    TVTexture *v=(TVTexture *)[self newTextureViewWithPixelFormat:f textureType:t levels:l slices:s];
+    if(!v||(want.red==MTLTextureSwizzleRed&&want.green==MTLTextureSwizzleGreen&&
+            want.blue==MTLTextureSwizzleBlue&&want.alpha==MTLTextureSwizzleAlpha))return v;
+    if(swizzled||want.red>MTLTextureSwizzleAlpha||want.green>MTLTextureSwizzleAlpha||
+       want.blue>MTLTextureSwizzleAlpha||want.alpha>MTLTextureSwizzleAlpha){
+        problem(@"unsupported swizzled texture view");return nil;
     }
-    return [self newTextureViewWithPixelFormat:f textureType:t levels:l slices:s];
+    vkDestroyImageView(gpu,v->view,NULL);v->view=VK_NULL_HANDLE;
+    v->map=want;v->swizzled=YES;
+    return createView(v,NO)?v:nil;
 }
 @end
 @interface TVQueue(Hints)@end

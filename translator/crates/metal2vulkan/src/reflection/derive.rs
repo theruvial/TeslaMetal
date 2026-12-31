@@ -423,7 +423,13 @@ impl Cx<'_> {
         b: &BufferArg,
         argument_buffer: bool,
     ) -> Result<BufferBinding, Error> {
-        let (size, natural) = self.size_align(arg, ty)?;
+        // Apple's OpenGL front end declares a uniform block as `uchar[]` and states only
+        // `air.buffer_size`: no element size or alignment (seen 2026-12-30). Bytes align to 1.
+        let bytes = ty.name.as_ref().is_some_and(|n| n.to_string() == "uchar");
+        let (size, natural) = match (ty.size, ty.align, b.buffer_size) {
+            (None, None, Some(size)) if bytes && b.layout.is_none() => (u64::from(size), 1),
+            _ => self.size_align(arg, ty)?,
+        };
         // A `constant` buffer's reported alignment has a floor of 4; a `device` buffer's is the
         // pointee's own. Measured on an Apple M3 Max under Metal 27.0.1, over the four shapes that
         // separate the two variables: `constant half&` answers 4 and `device half*` answers 2;

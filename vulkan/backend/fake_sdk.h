@@ -8,7 +8,7 @@ typedef void *CFMutableDictionaryRef;
 enum {
    KERN_SUCCESS, kIOReturnNoMemory, kIOReturnNoDevice, kIOReturnNotPermitted,
    kIOReturnBusy, kIOReturnTimeout, kIOReturnUnsupported, kIOMapAnywhere,
-   kIOMainPortDefault, CLOCK_MONOTONIC
+   kIOMainPortDefault, CLOCK_MONOTONIC, kIOReturnNotPrivileged
 };
 uint32_t mach_task_self(void);
 uint64_t clock_gettime_nsec_np(int);

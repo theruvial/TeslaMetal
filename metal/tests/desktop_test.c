@@ -7,8 +7,43 @@
 #include "../CacheIdentity.h"
 #include "../DescriptorReuse.h"
 #include "../InlineBytes.h"
+#include "../Slab.h"
 #include <math.h>
 
+static void test_small_buffer_slabs_are_given_back_and_never_share_a_place(void){
+    static SlabBook b;
+    static unsigned char taken[SLABS*SLAB_PLACES+1];
+    assert(!slabTake(&b)&&slabAdd(&b,2)==1&&slabAdd(&b,2)==2&&!slabAdd(&b,2));
+    for(unsigned i=1;i<=128;i++)assert(slabTake(&b)==i);
+    assert(!slabTake(&b));
+    for(unsigned i=1;i<=64;i++)assert(!slabGive(&b,i)); // one empty slab stays
+    for(unsigned i=65;i<128;i++)assert(!slabGive(&b,i));
+    assert(slabGive(&b,128)==2&&slabTake(&b)==1&&!slabGive(&b,1)); // the higher one goes
+    assert(slabAdd(&b,2)==2);
+    memset(&b,0,sizeof b);
+    unsigned live=0,slabsNow=0,most=0,rng=1;
+    for(unsigned step=0;step<200000;step++){
+        rng=rng*1664525u+1013904223u;
+        unsigned grow=step/20000%2==0;
+        if((rng>>8)%8<(grow?6u:2u)){
+            unsigned p=slabTake(&b);
+            if(!p&&slabAdd(&b,SLABS)){slabsNow++;p=slabTake(&b);}
+            assert(p&&!taken[p]);taken[p]=1;live++;
+        }else if(live){
+            unsigned p=(rng>>12)%(SLABS*SLAB_PLACES)+1;
+            while(!taken[p])p=p%(SLABS*SLAB_PLACES)+1;
+            taken[p]=0;live--;
+            unsigned gone=slabGive(&b,p);
+            if(gone){
+                slabsNow--;
+                for(unsigned i=1;i<=SLAB_PLACES;i++)assert(!taken[(gone-1)*SLAB_PLACES+i]);
+            }
+        }
+        if(slabsNow>most)most=slabsNow;
+    }
+    for(unsigned p=1;p<=SLABS*SLAB_PLACES;p++)if(taken[p]&&slabGive(&b,p))slabsNow--;
+    assert(most>50&&slabsNow==1);
+}
 static void test_surface_stride_cannot_escape_allocation(void){
     assert(tvPackedLayout(3,2,4,64,128));
     assert(tvPackedLayout(3,2,8,24,48));
@@ -37,6 +72,11 @@ static void test_viewport_checks_both_edges_and_finite_coordinates(void){
     assert(!tvViewport(0,1,8,8,0,1,-8,8,8,8));
     assert(!tvViewport(NAN,0,8,8,0,1,-8,8,8,8));
     assert(!tvViewport(0,0,8,8,0,INFINITY,-8,8,8,8));
+    // Apple's OpenGL turns the picture over with a negative height (2026-12-30).
+    assert(tvViewport(0,8,8,-8,0,1,-8,8,8,8));
+    assert(!tvViewport(0,9,8,-8,0,1,-8,8,8,8));
+    assert(!tvViewport(0,-1,8,-8,0,1,-8,8,8,8));
+    assert(!tvViewport(0,0,8,0,0,1,-8,8,8,8));
 }
 static void test_sampler_ids_and_nearest_lod_ties(void){
     // Same numbers as tesla_heap_index in the translator.
@@ -180,6 +220,7 @@ int main(void){
     test_truncated_and_foreign_cache_headers_are_ignored();
     test_sampler_ids_and_nearest_lod_ties();
     test_viewport_checks_both_edges_and_finite_coordinates();
+    test_small_buffer_slabs_are_given_back_and_never_share_a_place();
     test_surface_stride_cannot_escape_allocation();
     test_partial_region_leaves_padding_and_neighbors_alone();
 }

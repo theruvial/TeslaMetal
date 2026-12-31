@@ -34,6 +34,20 @@ static int argument(const char *name) {
     return PE_parse_boot_argn(name, &value, sizeof value) ? value : 0;
 }
 
+// TVKGPU can register after this accelerator. Look up the live service
+// for a new app rather than caching a boot-time guess.
+static bool sharingAvailable() {
+    auto match=IOService::serviceMatching("TVKGPU");
+    auto services=match ? IOService::getMatchingServices(match) : nullptr;
+    if (match) match->release();
+    auto gpu=services ? OSDynamicCast(IOService,services->getNextObject()) : nullptr;
+    auto value=gpu && !gpu->isInactive() ? gpu->copyProperty("TVKShare") : nullptr;
+    bool ok=value==kOSBooleanTrue && !services->getNextObject();
+    if (value) value->release();
+    if (services) services->release();
+    return ok;
+}
+
 int tvkDirect;
 static bool parentsVerified;
 static TVKMode mode() {
@@ -274,7 +288,9 @@ public:
         tvkStartSee();
         const bool server = tvkEqual(name, "WindowServer");
         if (server) { bootWait(); bootServer(proc_selfpid()); }
-        if (!__atomic_load_n(&published, __ATOMIC_ACQUIRE) || !tvkProbe(name, __atomic_load_n(&desktop, __ATOMIC_ACQUIRE)))
+        int desk=__atomic_load_n(&desktop, __ATOMIC_ACQUIRE);
+        if (!__atomic_load_n(&published, __ATOMIC_ACQUIRE) ||
+            (!tvkProbe(name,desk) && !(tvkProbeShared(name,desk,1) && sharingAvailable())))
             return kIOReturnUnsupported;
         if (server) tvkScanServer(proc_selfpid());
         const IOReturn r = IOGraphicsAccelerator2::newUserClient(task, security, type, out);

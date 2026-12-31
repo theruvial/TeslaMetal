@@ -764,12 +764,45 @@ static int resume_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
 }
 
 /* An optional probe name stops the run after it, so each GPU step can be run alone. */
+// More small buffers at once than the chip driver has places for (1024). Each must keep its own bytes
+// through copies, fills and reuse, though many now live in one allocation (2026-12-30).
+static int small_buffers_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
+{
+    enum { COUNT=1500, WORDS=25 };
+    for(unsigned round=0;round<2;round++)@autoreleasepool{
+        NSMutableArray *all=[NSMutableArray array];
+        id<MTLBuffer> out=[d newBufferWithLength:COUNT*WORDS*4 options:0];
+        if(!out)return 0;
+        for(unsigned i=0;i<COUNT;i++){
+            id<MTLBuffer> b=[d newBufferWithLength:WORDS*4+4 options:0];
+            if(!b||!b.contents||b.length!=WORDS*4+4)return 0;
+            uint32_t *w=b.contents;
+            for(unsigned k=0;k<=WORDS;k++){if(w[k])return 0;w[k]=(round+1)*1000003u*i+k;} // a reused place starts zeroed
+            [all addObject:b];
+        }
+        id<MTLCommandBuffer> cmd=[q commandBuffer];
+        id<MTLBlitCommandEncoder> e=[cmd blitCommandEncoder];
+        if(!e)return 0;
+        for(unsigned i=0;i<COUNT;i++){
+            id<MTLBuffer> b=all[i];
+            if(i%7==3)[e fillBuffer:b range:NSMakeRange(4,8) value:0x5a];
+            [e copyFromBuffer:b sourceOffset:4 toBuffer:out destinationOffset:i*WORDS*4 size:WORDS*4];
+        }
+        [e endEncoding];
+        if(!submit(cmd))return 0;
+        const uint32_t *got=out.contents;
+        for(unsigned i=0;i<COUNT;i++)for(unsigned k=0;k<WORDS;k++)
+            if(got[i*WORDS+k]!=(i%7==3&&k<2?0x5a5a5a5au:(round+1)*1000003u*i+k+1))return 0;
+    }
+    return 1;
+}
+
 int main(int argc,char **argv)
 {
     @autoreleasepool {
         const struct {const char *name;int (*run)(id<MTLDevice>,id<MTLCommandQueue>);} extra[]={
             {"frame118",test_frame_preserves_sampled_pixels},
-            {"resume",resume_probe},
+            {"resume",resume_probe},{"small_buffers",small_buffers_probe},
             {"compute_sample",compute_sample},{"compute_images",compute_images},{"compute_spread",compute_spread},{"compute_tail",compute_tail},
             {"compute_api",compute_api},{"compute_groups",compute_groups},
             {"compute_threads",compute_threads},{"compute_indirect",compute_indirect},
@@ -808,7 +841,7 @@ int main(int argc,char **argv)
         if (argc>1) {
             for (last=DEVICE;last<=BLEND && strcmp(argv[1],names[last]);last++) {}
             if (argc>2 || last>BLEND) {
-                fprintf(stderr,"usage: tvk-metal-tests [compute_images|compute_spread|compute_sample|compute_tail|compute_api|compute_groups|compute_threads|compute_indirect|constants|planes|device|nocopy|nocopy_draw|buffer_copy|clear|triangle|cube|texture|blend|desktop|flight|heaps|events|commands|passes|blits|views|faces|alpha|stencil|samplers|formats]\n");
+                fprintf(stderr,"usage: tvk-metal-tests [small_buffers|compute_images|compute_spread|compute_sample|compute_tail|compute_api|compute_groups|compute_threads|compute_indirect|constants|planes|device|nocopy|nocopy_draw|buffer_copy|clear|triangle|cube|texture|blend|desktop|flight|heaps|events|commands|passes|blits|views|faces|alpha|stencil|samplers|formats]\n");
                 return 2;
             }
         }

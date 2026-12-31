@@ -39,11 +39,21 @@ static BOOL allowed(io_service_t port) {
     id on = CFBridgingRelease(IORegistryEntryCreateCFProperty(
         port, CFSTR("TVKDesktop"), kCFAllocatorDefault, 0));
     int desktop = [on isEqual:@YES];
-    if (!tvkProbe(getprogname(), desktop)) return NO;
+    int sharing=0;
+    if (!tvkProbe(getprogname(),desktop)) {
+        if (!tvkProbeShared(getprogname(),desktop,1)) return NO;
+        io_service_t gpu=IOServiceGetMatchingService(kIOMainPortDefault,IOServiceMatching("TVKGPU"));
+        if (!gpu) return NO;
+        CFTypeRef flag=IORegistryEntryCreateCFProperty(gpu,CFSTR("TVKShare"),kCFAllocatorDefault,0);
+        sharing=flag==kCFBooleanTrue;
+        if (flag) CFRelease(flag);
+        IOObjectRelease(gpu);
+        if (!sharing) return NO;
+    }
     char path[PROC_PIDPATHINFO_MAXSIZE] = {};
     if (proc_pidpath(getpid(), path, sizeof path) <= 0) return NO;
     const char *leaf = strrchr(path, '/');
-    if (!leaf || !tvkProbe(leaf + 1, desktop) || !IOObjectConformsTo(port, "TVKAccel")) return NO;
+    if (!leaf || !tvkProbeShared(leaf + 1, desktop,sharing) || (sharing && !tvkEqual(leaf+1,getprogname())) || !IOObjectConformsTo(port, "TVKAccel")) return NO;
     id cls = CFBridgingRelease(IORegistryEntryCreateCFProperty(
         port, CFSTR("MetalPluginClassName"), kCFAllocatorDefault, 0));
     return [cls isEqual:@"TVKAccelDevice"];

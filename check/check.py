@@ -185,7 +185,12 @@ def main():
             if name == 'TVKMetal':
                 if os.environ.get('TVK_PRESSURE') == '1':
                     allowed.add('__tlv_bootstrap')  # worker recursion guard
-                allowed.update({'_flock','_futimens','_fsync','___error'})
+                if (root/'metal/GLBridge.inc').exists():  # Apple's OpenGL, GPL file, absent from the public copy
+                    allowed.update({'_objc_autorelease','_OBJC_CLASS_$_NSLock','_dlerror','_dlopen','_dlsym','_sel_registerName',
+                        '_objc_setAssociatedObject','_objc_getAssociatedObject','_OBJC_CLASS_$_NSMutableData'})
+                else:
+                    allowed.update({'_OBJC_CLASS_$_NSLock','_objc_getAssociatedObject'})
+                allowed.update({'___NSDictionary0__struct','_flock','_futimens','_fsync','___error'})
                 allowed.update({'_sysctlbyname','_getprogname','_strstr','_OBJC_CLASS_$_MTLLinkedFunctions',
                     '_OBJC_CLASS_$_MTLFunctionStitchingInputNode','_OBJC_CLASS_$_MTLFunctionStitchingFunctionNode',
                     '_OBJC_CLASS_$_MTLFunctionStitchingAttributeAlwaysInline','_OBJC_CLASS_$_MTLFunctionStitchingGraph','_OBJC_CLASS_$_NSMutableDictionary'})
