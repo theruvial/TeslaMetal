@@ -133,6 +133,7 @@ struct gpu {
  uint32_t recover, resets, binding_count, rebind, reset_failed;
  uint64_t reset_time[3];
  uint32_t video_mc; /* PMC enable before the video engines came on, 0 when they are off */
+ uint32_t video_hung; /* watchdog killed the engines for a guest hang: decoding stays off until restart */
     uint32_t video_idle[3]; /* what each engine's busy register (0x04c) read when it had nothing to do */
  uint32_t video_seen[3][4]; /* per engine at the last start: 0x12c, 0x108, 0x008, 0x100c90 */
  uint32_t video_clock[6];  /* at the last start: 0x41a4, 0x471c, 0xe820, 0xe824, 0xe8a0, 0xe8a4 */

@@ -268,6 +268,7 @@ static int sample(struct gpu *g)
         /* A hung video engine: switch the engines off and fail only the guest that used them.
          * A stalled queue still needs the channel reset, which gpu_poll does for these. */
         if (gpu_guest(g) && g->video_mc && gpu_video_bound(g)) {
+            g->video_hung = 1; /* record the cause here: failed alone does not mean a hang */
             gpu_video_kill(g);
             if (reason != IB_GET && reason != 0x3270) {
                 g->share.owner[gpu_active_role(g)].failed=1;

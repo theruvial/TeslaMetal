@@ -888,6 +888,28 @@ extern "C" __declspec(dllexport) int check(){
     CHECK(startsWithMemory(false));
     registryCase=0;
     sysArg=sysBefore;
+    // Display sleep parks through gpu_power, which needs the sleep image.
+    // Sharing without recovery must still park and wake, not lose the device.
+    {
+        static uint32_t savedRegs[0x400000];
+        for (unsigned i=0;i<0x400000;++i) savedRegs[i]=regs[i];
+        recoveryArg=0; shareArg=1; desktopArg=consoleOK=showArg=1; sysArg=16;
+        mbArg=64; uid=88; holdArg=0;
+        s=new TVKGPU;
+        CHECK(s->start(&pci) && panelAction && !s->newUserClient(task,nullptr,0,&c));
+        a={}; a.structureInput=&create; a.structureInputSize=sizeof(create);
+        a.structureOutput=&bo; a.structureOutputSize=sizeof(bo);
+        a.scalarOutputCount=1; a.scalarOutput=out;
+        CHECK(!call() && !out[0] && !device->recover && device->share.mode);
+        panelAction(s,nullptr,kIOMessageDeviceWillPowerOff,s,nullptr,0);
+        CHECK(!device->s.lost && s->parked);
+        panelAction(s,nullptr,kIOMessageDeviceHasPoweredOn,s,nullptr,0);
+        CHECK(!device->s.lost && device->s.up && !s->parked);
+        CHECK(!c->clientClose()); c->release();
+        s->stop(&pci); s->release();
+        CHECK(!opens && !tasks && !allocated && !pinned);
+        for (unsigned i=0;i<0x400000;++i) regs[i]=savedRegs[i];
+    }
     // Both clients use the real externalMethod dispatch. Test admission
     // again on an open connection, and keep import tied to the caller.
     for (int mode=1;mode<=2;mode++) {
@@ -965,19 +987,42 @@ extern "C" __declspec(dllexport) int check(){
             int startsBefore=videoStarts;
             CHECK(!loader->externalMethod(3,&a,nullptr,nullptr,nullptr) && videoStarts==startsBefore+1 && !out[0]);
             CHECK(invoke(loader,&create,sizeof create)==kIOReturnNotOpen);
-            // A hung engine: guest failed, engines off. The latch sets on the
-            // media client's next request and stays until restart.
-            device->video_mc=1;
+            // A manual stop does not latch: engines may start again.
+            a={}; a.scalarOutput=out; a.scalarOutputCount=1;
+            CHECK(!loader->externalMethod(3,&a,nullptr,nullptr,nullptr) && !out[0]);
+            a={}; a.scalarOutput=out; a.scalarOutputCount=1; a.structureInputDescriptor=&d;
+            CHECK(!loader->externalMethod(3,&a,nullptr,nullptr,nullptr) && !out[0] &&
+                  videoStarts==startsBefore+2);
+            // A guest that merely failed (bad fence) with engines off does
+            // not latch either: only a watchdog hang-kill does.
             device->share.owner[GPU_MEDIA].failed=1;
             device->video_mc=0;
             uid=501; consoleOK=1; processName="plugin-container";
             CHECK(!invoke(media,&create,sizeof create) && out[0]==TVK_E_DEVICE);
+            device->share.owner[GPU_MEDIA].failed=0;
+            uid=0; consoleOK=0; processName="tvk-metal-video";
+            a={}; a.scalarOutput=out; a.scalarOutputCount=1; a.structureInputDescriptor=&d;
+            CHECK(!loader->externalMethod(3,&a,nullptr,nullptr,nullptr) && !out[0] &&
+                  videoStarts==startsBefore+3);
+            // A hung engine: the kill site records video_hung. The media
+            // client closes before any further request; the latch must
+            // still set, and stays until restart.
+            device->video_hung=1;
+            device->share.owner[GPU_MEDIA].failed=1;
+            device->video_mc=0;
+            uid=501; consoleOK=1; processName="plugin-container";
+            CHECK(!media->clientClose()); media->release(); media=nullptr;
+            uid=0; consoleOK=0; processName="tvk-metal-video";
+            a={}; a.scalarOutput=out; a.scalarOutputCount=1; a.structureInputDescriptor=&d;
+            CHECK(!loader->externalMethod(3,&a,nullptr,nullptr,nullptr) && out[0]==6 &&
+                  videoStarts==startsBefore+3);
+            // A fresh media client is refused decode work while latched.
+            uid=501; consoleOK=1; processName="plugin-container";
+            CHECK(!s->newUserClient(task,nullptr,0,&media));
             tvk_channel_create_req mediaLine={HEADER(CHANNEL_CREATE,tvk_channel_create_req),1};
             mediaLine.objects[0]={1,TVK_CLASS_MSVLD};
             CHECK(!invoke(media,&mediaLine,sizeof mediaLine) && out[0]==TVK_E_PERM);
             uid=0; consoleOK=0; processName="tvk-metal-video";
-            a={}; a.scalarOutput=out; a.scalarOutputCount=1; a.structureInputDescriptor=&d;
-            CHECK(!loader->externalMethod(3,&a,nullptr,nullptr,nullptr) && out[0]==6 && videoStarts==startsBefore+1);
             a={}; a.scalarOutput=out; a.scalarOutputCount=1; // stop stays allowed
             int stopsBefore=videoStops;
             CHECK(!loader->externalMethod(3,&a,nullptr,nullptr,nullptr) && videoStops==stopsBefore+1 && !out[0]);

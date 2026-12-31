@@ -32,6 +32,8 @@ mutants = [
  ('video latch never sets', 'kext/TVKGPU.cpp', '            videoOff = true;', '            videoOff = false;'),
  ('latched video starts again', 'kext/TVKGPU.cpp', 'if (images && dev->videoOff) {', 'if (0) {'),
  ('latched media submits anyway', 'kext/TVKGPU.cpp', 'if (media && dev->videoOff && (q->op==TVK_OP_SUBMIT || q->op==TVK_OP_CHANNEL_CREATE))', 'if (0)'),
+ ('bad fence latches video', 'kext/TVKGPU.cpp', 'if (!videoOff && g->share.mode && g->video_hung) {', 'if (!videoOff && g->share.mode && (g->video_hung || g->share.owner[GPU_MEDIA].failed)) {'),
+ ('display sleep parks without image', 'kext/TVKGPU.cpp', 'if (ok && (g->recover || sharing)) {', 'if (ok && g->recover) {'),
 ]
 with tempfile.TemporaryDirectory() as tmp:
     t = Path(tmp)

@@ -277,14 +277,14 @@ class TVKGPU : public IOService, public Apertures {
     size_t imageBytes = GPU_FULL_PT+0x4000;
     unsigned queued[GPU_OWNERS] = {}, streak = 0;
     // Video-off latch: a hung engine killed by the watchdog turns decoding off
-    // until restart. Set when a guest owner fails with the engines newly off;
-    // never cleared in code, so only a reboot or kext reload re-enables video.
-    bool videoOff = false, videoWasOn = false;
+    // until restart. The kill site records video_hung on the gpu, so the latch
+    // cannot be missed when the failed client closes first, and a guest that
+    // merely failed (bad fence) or a manual stop never latches. Never cleared
+    // in code, so only a reboot or kext reload re-enables video.
+    bool videoOff = false;
     unsigned refusedLines = 0;
     void noteVideo() {
-        if (g->video_mc) { videoWasOn = true; return; }
-        if (videoWasOn && !videoOff && g->share.mode &&
-            (g->share.owner[GPU_APP].failed || g->share.owner[GPU_MEDIA].failed)) {
+        if (!videoOff && g->share.mode && g->video_hung) {
             videoOff = true;
             IOLog("TVKGPU: video decoding off until restart (hung engine)\n");
         }
@@ -1148,6 +1148,7 @@ void TVKGPU::closeID(uint32_t client) {
             return;
         }
         finish(true);
+        noteVideo(); // latch before depart wipes the owner record
         if (g->share.owner[role].initialized && !choose(client)) { keepLost(); return; }
         if (role==GPU_DESKTOP) releasePictures();
         for (Shadow *s=shadows,*next; s; s=next) {
@@ -1540,11 +1541,15 @@ bool TVKGPU::start(IOService *provider) {
             allowDirect=false;
             imageBytes=(arg("tvkmove")==1 ? 9u : 6u)<<20; // GPU_OWNERS banks of 3/2 MiB
         }
-        if (ok && g->recover) {
+        if (ok && (g->recover || sharing)) {
+            // Sharing parks on display sleep through gpu_power, which needs
+            // the image even when recovery is off; without it park lost the
+            // device. 6/9 MiB is the price of the three banks.
             vmImage = static_cast<uint32_t *>(IOMalloc(imageBytes));
             if (!vmImage) {
                 g->recover = 0;
-                IOLog("TVKGPU: no VM snapshot memory, recovery disabled\n");
+                sharing = 0; // park would lose the device without the image
+                IOLog("TVKGPU: no VM snapshot memory, recovery and sharing disabled\n");
             }
         }
         if (ok) {
@@ -1996,6 +2001,7 @@ IOReturn TVKGPUClient::video(IOExternalMethodArguments *a) {
     IOLockLock(dev->lock);
     if (dev->available() && (id || loader) && !isInactive() && !dev->isInactive()) {
         int rc;
+        dev->noteVideo(); // a hang the failed client closed over still latches
         if (images && dev->videoOff) {
             // Off until restart after a hung engine; stop stays allowed.
             rc = GPU_VIDEO_OFF_UNTIL_RESTART;
@@ -2011,8 +2017,6 @@ IOReturn TVKGPUClient::video(IOExternalMethodArguments *a) {
             rc = gpu_video_start(dev->g, fw);
         } else
             rc = gpu_video_stop(dev->g);
-        if (images && (rc==GPU_VIDEO_OK || rc==GPU_VIDEO_ALREADY_ON)) dev->videoWasOn=true;
-        if (!images && !rc) dev->videoWasOn=false;
         IOLog("TVKGPU: video %s rc=%d\n", images ? "start" : "stop", rc);
         for (unsigned e = 0; images && e < 3; e++)
             IOLog("TVKGPU: video engine %u caps %08x limits %08x intr %08x fault %08x\n", e,

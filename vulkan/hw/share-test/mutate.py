@@ -25,8 +25,8 @@ mutants=[
  ('wrong RAMFC','hw/channel.c','gpu_private(g, FC) >> 8','FC >> 8'),
  ('missing reservation',dispatch,'i = (d->stride-(1u<<20))>>18','i = 5'),
  ('shared semaphore','hw/memory.c','gpu_private(g, GPU_SEM)','GPU_SEM'),
- ('object starvation',dispatch,'count >= (role==MEDIA ? MEDIA_OBJECTS : APP_OBJECTS)','count > (role==MEDIA ? MEDIA_OBJECTS : APP_OBJECTS)'),
- ('media object cap',dispatch,'role==MEDIA ? MEDIA_OBJECTS : APP_OBJECTS','APP_OBJECTS'),
+ ('object starvation',dispatch,'count >= (role==MEDIA ? MEDIA_OBJECTS :','count > (role==MEDIA ? MEDIA_OBJECTS :'),
+ ('media object cap',dispatch,'role==MEDIA ? MEDIA_OBJECTS :','0 ? MEDIA_OBJECTS :'),
  ('media graphics channel',dispatch,'if (o[i].oclass!=TVK_CLASS_MSVLD','if (0 && o[i].oclass!=TVK_CLASS_MSVLD'),
  ('media imports',dispatch,'if (role==MEDIA && h->op==TVK_OP_IMPORT) return TVK_E_PERM;','/* missing */'),
  ('media takes the desktop fifth',dispatch,'uint64_t keep=g->core.config.vram_size/5;','uint64_t keep=0;'),
@@ -37,6 +37,8 @@ mutants=[
  ('wake ignores later tables',dispatch,'i<OWNERS*d->stride/4','i<d->stride/4'),
  ('watchdog doubled','hw/submit.c','WATCHDOG_NS = 1000000000','WATCHDOG_NS = 2000000000'),
  ('quota subtraction wraps',dispatch,'(c->system_used>=app_system(g) ? 0 : app_system(g)-c->system_used)','app_system(g)-c->system_used'),
+ ('desktop starves the guests',dispatch,'role==DESKTOP ? DESKTOP_OBJECTS : APP_OBJECTS','APP_OBJECTS+MEDIA_OBJECTS+DESKTOP_OBJECTS'),
+ ('media charge wraps',dispatch,'q->size>UINT64_MAX-(GPU_CHUNK-1) ? UINT64_MAX :','0 ? UINT64_MAX :'),
 ]
 run(root)
 with tempfile.TemporaryDirectory() as tmp:

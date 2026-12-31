@@ -512,7 +512,28 @@ static void test_quota_subtraction_never_wraps(void) {
     CHECK(CALL(d.owner[1].id,import,r)==TVK_E_QUOTA);
     CHECK(dev.share.refused==2);
     dev.clients[index].system_used=0;
-    CHECK(!depart(&dev,&d,1) && !depart(&dev,&d,0));
+    /* The media tiled charge saturates too: an absurd size refuses. */
+    CHECK(!enroll(&dev,&d,MEDIA));
+    struct tvk_buffer_create_req huge={.hdr=HEADER(huge,BUFFER_CREATE),
+        .size=UINT64_MAX-4095,.align=4096,.domain=TVK_DOMAIN_VRAM,.kind=0x70};
+    CHECK(CALL(d.owner[MEDIA].id,huge,r)==TVK_E_QUOTA);
+    CHECK(dev.share.refused==3);
+    CHECK(!depart(&dev,&d,MEDIA) && !depart(&dev,&d,1) && !depart(&dev,&d,0));
+}
+/* The desktop is capped at the objects left after the guests' reserve:
+ * opening its fill first must not starve the media decoder or the app. */
+static void test_desktop_cannot_starve_the_guests_of_objects(void) {
+    setup(2);
+    CHECK(!enroll(&dev,&d,MEDIA));
+    struct tvk_buffer_create_req q={.hdr=HEADER(q,BUFFER_CREATE),.size=4096,.align=4096,
+        .domain=TVK_DOMAIN_VRAM};
+    struct tvk_buffer_reply r;
+    for (unsigned i=0;i<448;i++) CHECK(!CALL(d.owner[0].id,q,r));
+    CHECK(CALL(d.owner[0].id,q,r)==TVK_E_QUOTA);
+    CHECK(dev.share.refused==1 && dev.share.held_objects==448);
+    for (unsigned i=0;i<11;i++) CHECK(!CALL(d.owner[MEDIA].id,q,r)); /* the decoder's buffers */
+    CHECK(!CALL(d.owner[1].id,q,r)); /* the app's reserve is intact */
+    CHECK(!depart(&dev,&d,MEDIA) && !depart(&dev,&d,1) && !depart(&dev,&d,0));
 }
 int main(void) {
     test_engines_attached_once_survive_every_switch();
@@ -530,6 +551,7 @@ int main(void) {
     test_sleep_preserves_every_owner_or_rejects_a_changed_table();
     test_three_owners_never_map_each_others_pages();
     test_media_quotas_and_restrictions();
+    test_desktop_cannot_starve_the_guests_of_objects();
     test_quota_subtraction_never_wraps();
     test_a_failed_media_owner_costs_the_others_nothing();
     test_a_failed_invalidation_prevents_binding_the_next_owner();

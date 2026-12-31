@@ -2,9 +2,12 @@
  * one app and the media process. The device lock covers drain, eviction,
  * invalidate and bind, including close and PM. */
 enum { DESKTOP=GPU_DESKTOP, APP=GPU_APP, MEDIA=GPU_MEDIA, OWNERS=GPU_OWNERS,
-       APP_OBJECTS=512, APP_IMPORTS=2, /* half of the objects stay the desktop's. It was a quarter for the app until Patina
+       APP_OBJECTS=512, APP_IMPORTS=2, /* the app cap was a quarter of the pool until Patina
                                            * was refused 4 KiB with 45 MiB free and aborted (2026-12-31) */
-       MEDIA_OBJECTS=64, MEDIA_ARENA=48u<<20, MEDIA_SYSTEM=16u<<20 };
+       MEDIA_OBJECTS=64, MEDIA_ARENA=48u<<20, MEDIA_SYSTEM=16u<<20,
+       /* 512+64 of 1024 objects are the guests' reserve; the desktop is
+        * capped at the rest while sharing, or it can starve both guests. */
+       DESKTOP_OBJECTS=1024-APP_OBJECTS-MEDIA_OBJECTS };
 /* The decoder holds eleven buffers. At 1080p it wants about 39 MiB of arena
  * with its pictures there, 6 MiB of wired window with them in system
  * memory, so the media caps sit well under the app's share. It never
@@ -182,7 +185,7 @@ int gpu_shared_request(struct gpu *g, uint32_t id,
             if (!media_objects(q->objects,objects)) return TVK_E_PERM;
         }
     }
-    if (role>DESKTOP && n >= sizeof(*h) &&
+    if (n >= sizeof(*h) &&
         (h->op == TVK_OP_BUFFER_CREATE || h->op == TVK_OP_IMPORT)) {
         unsigned count = 0, imports = 0;
         unsigned index = (id & 0xffffu) - 1;
@@ -198,7 +201,9 @@ int gpu_shared_request(struct gpu *g, uint32_t id,
         d->refused = 0;
         d->held_objects = count;
         d->held_arena = (uint32_t)(arena>>10);
-        if (count >= (role==MEDIA ? MEDIA_OBJECTS : APP_OBJECTS)) { d->refused = 1; return TVK_E_QUOTA; }
+        if (count >= (role==MEDIA ? MEDIA_OBJECTS :
+                      role==DESKTOP ? DESKTOP_OBJECTS : APP_OBJECTS)) { d->refused = 1; return TVK_E_QUOTA; }
+        if (role==DESKTOP) return gpu_request(g,id,in,n,out,m); /* object cap only; no arena quota */
         if (h->op == TVK_OP_IMPORT && n == sizeof(struct tvk_import_req)) {
             const struct tvk_import_req *q=in;
             if (d->mode != 2) return TVK_E_PERM;
@@ -208,7 +213,10 @@ int gpu_shared_request(struct gpu *g, uint32_t id,
         if (h->op == TVK_OP_BUFFER_CREATE && n == sizeof(struct tvk_buffer_create_req)) {
             const struct tvk_buffer_create_req *q=in;
             if (role==MEDIA) {
-                uint64_t charge=q->kind ? (q->size+GPU_CHUNK-1)&~(uint64_t)(GPU_CHUNK-1) : q->size;
+                /* Saturate: an absurd size must refuse, never wrap small. */
+                uint64_t charge=!q->kind ? q->size :
+                    q->size>UINT64_MAX-(GPU_CHUNK-1) ? UINT64_MAX :
+                    (q->size+GPU_CHUNK-1)&~(uint64_t)(GPU_CHUNK-1);
                 int fits = q->flags & TVK_BUF_SYSTEM ?
                     c->system_used<MEDIA_SYSTEM && q->size<=MEDIA_SYSTEM-c->system_used :
                     media_fits(g,arena,charge);
