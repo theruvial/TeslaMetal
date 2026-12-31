@@ -208,8 +208,8 @@ int gpu_submit(void *ctx, uint64_t cookie, uint64_t seq,
     uint32_t slot = g->s.put;
     if (slot >= IB_COUNT || rd(g, IB_GET) != slot) return gpu_fault(g, IB_GET);
     if (ld(g, gpu_private(g, GPU_SEM)) != g->fence) {
-        if (!gpu_app(g)) return gpu_fault(g,GPU_SEM);
-        g->share.owner[GPU_APP].failed=1;
+        if (!gpu_guest(g)) return gpu_fault(g,GPU_SEM);
+        g->share.owner[gpu_active_role(g)].failed=1;
         return -1;
     }
 
@@ -228,7 +228,7 @@ static uint32_t waiting_for(struct gpu *g)
     static const uint32_t idle[] = { 0x400380, 0x400384, 0x400388, 0x400700 };
     if (rd(g, IB_GET) != g->s.put) return IB_GET;
     int wrong = ld(g, gpu_private(g, GPU_SEM)) != g->fence;
-    if (wrong && !gpu_app(g)) return GPU_SEM;
+    if (wrong && !gpu_guest(g)) return GPU_SEM;
     if (rd(g, 0x3210) != rd(g, 0x3270)) return 0x3270;
     for (unsigned i = 0; i < sizeof idle / sizeof idle[0]; ++i)
         if (rd(g, idle[i])) return idle[i];
@@ -261,16 +261,16 @@ static int sample(struct gpu *g)
     /* Unsigned subtraction tolerates rollover of the monotonic clock. */
     if (now_ns(g) - (g->deadline - WATCHDOG_NS) >= WATCHDOG_NS) {
         /* Only the client's payload is missing. GET, CACHE1 and GR are idle. */
-        if (gpu_app(g) && reason==GPU_SEM) {
-            g->share.owner[GPU_APP].failed=1;
+        if (gpu_guest(g) && reason==GPU_SEM) {
+            g->share.owner[gpu_active_role(g)].failed=1;
             return 0;
         }
-        /* A hung video engine: switch the engines off and fail only the app that used them.
+        /* A hung video engine: switch the engines off and fail only the guest that used them.
          * A stalled queue still needs the channel reset, which gpu_poll does for these. */
-        if (gpu_app(g) && g->video_mc && gpu_video_bound(g)) {
+        if (gpu_guest(g) && g->video_mc && gpu_video_bound(g)) {
             gpu_video_kill(g);
             if (reason != IB_GET && reason != 0x3270) {
-                g->share.owner[GPU_APP].failed=1;
+                g->share.owner[gpu_active_role(g)].failed=1;
                 return 0;
             }
         }
@@ -304,8 +304,8 @@ int gpu_poll(struct gpu *g)
     if (rc < 0) {
         uint64_t seq = g->pending, now = now_ns(g);
         unsigned slot = g->resets % 3;
-        int app=gpu_app(g);
-        int hang=app && (g->s.reason==IB_GET || g->s.reason==0x3270 ||
+        int role=gpu_active_role(g), guest=role>GPU_DESKTOP;
+        int hang=guest && (g->s.reason==IB_GET || g->s.reason==0x3270 ||
             g->s.reason==0x400380 || g->s.reason==0x400384 ||
             g->s.reason==0x400388 || g->s.reason==0x400700);
         if (!g->recover || g->reset_failed || !seq || !g->s.bound ||
@@ -320,10 +320,10 @@ int gpu_poll(struct gpu *g)
             g->s.lost = 1;
             return -1;
         }
-        if (app) g->share.owner[GPU_APP].failed=1;
+        if (guest) g->share.owner[role].failed=1;
         g->reset_time[slot] = now;
         ++g->resets;
-        ++g->share.owner[app ? GPU_APP : GPU_DESKTOP].resets;
+        ++g->share.owner[role<0 ? GPU_DESKTOP : role].resets;
         g->s.completed = seq;
         if (tvk_failed(&g->core, g->ref, seq)) return gpu_fault(g, IB_GET);
         return g->s.lost ? -1 : 0;
@@ -332,7 +332,7 @@ int gpu_poll(struct gpu *g)
         uint64_t seq = g->pending;
         g->pending = 0;
         g->s.completed = seq;
-        if ((gpu_app(g) && g->share.owner[GPU_APP].failed ? tvk_failed : tvk_completed)(&g->core, g->ref, seq)) return gpu_fault(g, IB_GET);
+        if ((gpu_guest(g) && g->share.owner[gpu_active_role(g)].failed ? tvk_failed : tvk_completed)(&g->core, g->ref, seq)) return gpu_fault(g, IB_GET);
     }
     return g->s.lost ? -1 : 0;
 }
@@ -401,7 +401,7 @@ int gpu_show(struct gpu *g, uint64_t src, uint32_t tile, uint32_t slot)
     };
     _Static_assert(SHOW_PUSH + sizeof setup + 512 <= GPU_PUSH + TVK_PAGE_SIZE,
                    "display commands fit read-only private page");
-    if (gpu_app(g) || g->shutdown || g->s.lost || !g->s.up || !g->s.bound || !g->ref ||
+    if (gpu_guest(g) || g->shutdown || g->s.lost || !g->s.up || !g->s.bound || !g->ref ||
         g->s.level != 3 || (g->first && !g->share.mode) || g->pending || g->rebind ||
         slot >= g->show_slots ||
         !show_source(g, src, tile)) return -1;

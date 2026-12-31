@@ -65,7 +65,7 @@ struct gpu_io {
  void (*delay)(void*,uint32_t); /* us */
  int (*safe)(void*); /* 0 safe */
 };
-enum { GPU_DESKTOP, GPU_APP, GPU_OWNERS };
+enum { GPU_DESKTOP, GPU_APP, GPU_MEDIA, GPU_OWNERS };
 struct gpu_owner {
     uint32_t id, initialized, count, rebind, failed, resets;
     uint64_t ref, submitted, completed;
@@ -88,7 +88,7 @@ static inline int gpu_hold_app(uint64_t now,uint64_t asked,uint64_t quiet,unsign
 struct gpu_dispatch {
     struct gpu_owner owner[GPU_OWNERS];
     uint32_t mode, sleeping, stride;
-    uint32_t refused, held_objects, held_arena; /* why the app got nothing: 1 objects, 2 imports, 3 its share, 4 system */
+    uint32_t refused, held_objects, held_arena; /* why the guest got nothing: 1 objects, 2 imports, 3 its share, 4 system */
 };
 
 struct gpu {
@@ -150,6 +150,25 @@ int gpu_shared_request(struct gpu *,uint32_t,const void *,size_t,void *,size_t);
 int gpu_finish_mapping(struct gpu *,uint64_t);
 static inline int gpu_app(const struct gpu *g) {
  return g->share.mode && g->s.active && g->s.active == g->share.owner[GPU_APP].id;
+}
+/* The role an enrolled client holds, or -1 outside sharing. The media
+ * process is a guest like the app: its own bank, quotas and failure, never
+ * the desktop's. */
+static inline int gpu_role_of(const struct gpu *g, uint32_t id) {
+ if (!g->share.mode || !id) return -1;
+ for (unsigned i = 0; i < GPU_OWNERS; i++)
+  if (g->share.owner[i].id == id) return (int)i;
+ return -1;
+}
+static inline int gpu_active_role(const struct gpu *g) {
+ return gpu_role_of(g, g->s.active);
+}
+static inline int gpu_media(const struct gpu *g) {
+ return gpu_active_role(g) == GPU_MEDIA;
+}
+static inline int gpu_guest(const struct gpu *g) {
+ int role = gpu_active_role(g);
+ return role == GPU_APP || role == GPU_MEDIA;
 }
 static inline uint32_t gpu_scatter_base(const struct gpu *g) {
  return g->limit > GPU_96_END ? GPU_HIGH_SCATTER : GPU_SCATTER;
