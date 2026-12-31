@@ -36,6 +36,7 @@ mutants=[
  ('import in mode one',dispatch,'d->mode != 2) return TVK_E_PERM;', 'd->mode == 0) return TVK_E_PERM;'),
  ('wake ignores later tables',dispatch,'i<OWNERS*d->stride/4','i<d->stride/4'),
  ('watchdog doubled','hw/submit.c','WATCHDOG_NS = 1000000000','WATCHDOG_NS = 2000000000'),
+ ('quota subtraction wraps',dispatch,'(c->system_used>=app_system(g) ? 0 : app_system(g)-c->system_used)','app_system(g)-c->system_used'),
 ]
 run(root)
 with tempfile.TemporaryDirectory() as tmp:

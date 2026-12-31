@@ -20,6 +20,7 @@ enum {
     GPU_VIDEO_NOT_READY,    /* graphics side down or lost */
     GPU_VIDEO_ENGINE,       /* an engine did not come up; the chip is as before */
     GPU_VIDEO_ALREADY_ON,   /* started before and left running */
+    GPU_VIDEO_OFF_UNTIL_RESTART, /* hung engine; kext latch, reboot only */
 };
 
 /* The engines as a channel sees them, in the order MSVLD, MSPDEC, MSPPP. id is the engine's

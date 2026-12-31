@@ -497,6 +497,23 @@ static void test_a_failed_media_owner_costs_the_others_nothing(void) {
     CHECK(!gpu_sync(&dev) && hw.draws==4 && !dev.s.lost);
     CHECK(!depart(&dev,&d,1) && !depart(&dev,&d,0));
 }
+/* Quota subtraction must saturate: if used ever passes the quota (a
+ * future share change, a bug), the wrapped left must not admit sizes. */
+static void test_quota_subtraction_never_wraps(void) {
+    setup(2);
+    unsigned index=(d.owner[1].id&0xffffu)-1;
+    dev.clients[index].system_used=UINT64_MAX/2; /* past any share */
+    struct tvk_buffer_create_req q={.hdr=HEADER(q,BUFFER_CREATE),.size=4096,.align=4096,
+        .domain=TVK_DOMAIN_GART,.flags=TVK_BUF_SYSTEM};
+    struct tvk_buffer_reply r;
+    CHECK(CALL(d.owner[1].id,q,r)==TVK_E_QUOTA);
+    CHECK(dev.share.refused==4);
+    struct tvk_import_req import={.hdr=HEADER(import,IMPORT),.address=0x10000,.size=4096};
+    CHECK(CALL(d.owner[1].id,import,r)==TVK_E_QUOTA);
+    CHECK(dev.share.refused==2);
+    dev.clients[index].system_used=0;
+    CHECK(!depart(&dev,&d,1) && !depart(&dev,&d,0));
+}
 int main(void) {
     test_engines_attached_once_survive_every_switch();
     test_looking_the_device_up_takes_no_turn();
@@ -513,6 +530,7 @@ int main(void) {
     test_sleep_preserves_every_owner_or_rejects_a_changed_table();
     test_three_owners_never_map_each_others_pages();
     test_media_quotas_and_restrictions();
+    test_quota_subtraction_never_wraps();
     test_a_failed_media_owner_costs_the_others_nothing();
     test_a_failed_invalidation_prevents_binding_the_next_owner();
     test_clients_draw_in_turn_and_never_map_each_others_pages();

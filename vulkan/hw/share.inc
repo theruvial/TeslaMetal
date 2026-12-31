@@ -202,7 +202,8 @@ int gpu_shared_request(struct gpu *g, uint32_t id,
         if (h->op == TVK_OP_IMPORT && n == sizeof(struct tvk_import_req)) {
             const struct tvk_import_req *q=in;
             if (d->mode != 2) return TVK_E_PERM;
-            if (imports >= APP_IMPORTS || q->size > app_system(g)-c->system_used) { d->refused = 2; return TVK_E_QUOTA; }
+            if (imports >= APP_IMPORTS || c->system_used > app_system(g) ||
+                q->size > app_system(g)-c->system_used) { d->refused = 2; return TVK_E_QUOTA; }
         }
         if (h->op == TVK_OP_BUFFER_CREATE && n == sizeof(struct tvk_buffer_create_req)) {
             const struct tvk_buffer_create_req *q=in;
@@ -213,8 +214,10 @@ int gpu_shared_request(struct gpu *g, uint32_t id,
                     media_fits(g,arena,charge);
                 if (!fits) { d->refused = q->flags & TVK_BUF_SYSTEM ? 4 : 3; return TVK_E_QUOTA; }
             } else {
-                uint64_t left = q->flags & TVK_BUF_SYSTEM ? app_system(g)-c->system_used :
-                                app_arena(g)-arena;
+                /* Saturate: used past the quota must refuse, never wrap. */
+                uint64_t left = q->flags & TVK_BUF_SYSTEM ?
+                    (c->system_used>=app_system(g) ? 0 : app_system(g)-c->system_used) :
+                    (arena>=app_arena(g) ? 0 : app_arena(g)-arena);
                 if (q->kind) left &= ~(uint64_t)(GPU_CHUNK-1);
                 /* The core can move this app's old pictures out, or put a new one
                  * in system memory. alloc_cb and relocate_cb hold the same limits,

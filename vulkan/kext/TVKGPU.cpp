@@ -1997,9 +1997,8 @@ IOReturn TVKGPUClient::video(IOExternalMethodArguments *a) {
     if (dev->available() && (id || loader) && !isInactive() && !dev->isInactive()) {
         int rc;
         if (images && dev->videoOff) {
-            // 6: off until restart after a hung engine. Named in video.h by the
-            // core lane as GPU_VIDEO_OFF_UNTIL_RESTART; stop stays allowed.
-            rc = 6;
+            // Off until restart after a hung engine; stop stays allowed.
+            rc = GPU_VIDEO_OFF_UNTIL_RESTART;
             IOLog("TVKGPU: video start refused, off until restart\n");
         } else if (images) {
             gpu_video_fw fw[3];
