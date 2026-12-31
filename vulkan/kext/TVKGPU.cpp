@@ -30,7 +30,7 @@
 extern "C" {
 extern kern_return_t _start(kmod_info_t *, void *);
 extern kern_return_t _stop(kmod_info_t *, void *);
-KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.52", _start, _stop);
+KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.53", _start, _stop);
 __private_extern__ kmod_start_func_t *_realmain = nullptr;
 __private_extern__ kmod_stop_func_t *_antimain = nullptr;
 __private_extern__ int _kext_apple_cc = __APPLE_CC__;
@@ -1882,8 +1882,9 @@ int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
         IOLog("TVKGPU: create rc=%d arena_used_KiB=%u largest_free_KiB=%u tiled=%u\n",
               rc, used*4, largest*4, images);
         if (rc==TVK_E_QUOTA && g->share.refused)
-            IOLog("TVKGPU: app refused, limit %u (1 objects 2 imports 3 its share 4 system), holds %u objects %u KiB\n",
-                  g->share.refused, g->share.held_objects, g->share.held_arena);
+            IOLog("TVKGPU: app refused %llu KiB (domain %u kind %x), limit %u (1 objects 2 imports 3 its share 4 system), holds %u objects %u KiB\n",
+                  ((const tvk_buffer_create_req *)q)->size>>10, ((const tvk_buffer_create_req *)q)->domain,
+                  ((const tvk_buffer_create_req *)q)->kind, g->share.refused, g->share.held_objects, g->share.held_arena);
         if (g->core.move_images) {
             struct tvk_move_report r;
             tvk_move_report(&g->core, &r);

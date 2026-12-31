@@ -23,6 +23,8 @@ mutants = [
  ('app takes the whole arena', 'hw/share.inc', 'return most<third ? third : most>2*third+spare ? 2*third+spare : most&~65535ull;', '(void)most; return all;'),
  ('app takes all wired memory', 'hw/share.inc', 'return g->core.system_limit/2;', 'return g->core.system_limit;'),
  ('refused before moving anything', 'hw/share.inc', 'q->size > left && !movable', 'q->size > left && (!movable || 1)'),
+ ('command memory refused by the share', 'hw/share.inc', 'int movable = !(q->flags', 'int movable = q->domain==TVK_DOMAIN_VRAM && !(q->flags'),
+ ('command memory moves nothing out', 'core/tvk_core.c', 'TVK_ALLOC_FULL && !sys', 'TVK_ALLOC_FULL && vram'),
  ('nothing kept free for the desktop', 'hw/share.inc', 'keep=all/5-spare', 'keep=0*spare'),
  ('no spare room for small buffers', 'hw/device.c', '8u<<20 : 0', '0 : 0'),
  ('nothing lent', 'hw/share.inc', 'if (all < 128ull<<20) return third;', 'if (all) return third;'),
