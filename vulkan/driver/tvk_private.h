@@ -223,6 +223,7 @@ struct tvk_device {
    struct tvk_bo tls;
    struct tvk_bo uniforms;   /* 64 KiB para PCP (constantes de empuje) y 64 KiB para AUX; los UBO van directos */
    struct tvk_bo txc;        /* tablas TIC/TSC */
+   uint32_t txc_dirty;       /* written since a batch last named txc, see tvk_device_run */
    struct tvk_bo ceros;      /* 256 bytes a cero: los UBO nulos (nullDescriptor) */
    struct vk_meta_device meta;   /* blits que el motor 2D no hace (tvk_meta.c) */
    uint32_t tls_bytes;       /* por hilo */
@@ -236,7 +237,9 @@ struct tvk_device {
    /* Reuse only after the backend has retired the batch. TVK1 maps
     * every GPU VA to its identical stolen offset, including on reuse. */
    struct tvk_bo ring;
-   uint32_t ring_used;
+   struct tvk_bo big;        /* for a batch that ring cannot hold, made when the first one comes */
+   struct tvk_bo *running;   /* the one of the two that the last batch lies in */
+   uint32_t ring_used;       /* of that one */
    bool restoring;
 
    simple_mtx_t code_lock;
@@ -516,6 +519,11 @@ struct tvk_shader {
 void tvk_watch_draw(const struct tvk_shader *sh, int missing);
 
 extern const struct vk_device_shader_ops tvk_device_shader_ops;
+
+/* What the shaders of this run hold besides the build: 2 = a direct constant variant, 4 = also the literal one. Part of
+ * the cache identity. Without the 4, shaders saved while TVK_LITERAL_FS was off are loaded without that variant for as
+ * long as the cache lives, and switching it on changes nothing (2026-12-30). */
+uint8_t tvk_cache_abi(void);
 struct tvk_shader *tvk_fs_vacio(struct tvk_device *dev);
 
 /* ---- Imágenes ---- */
@@ -664,6 +672,8 @@ struct tvk_draw_cache {
 struct tvk_cmd_buffer {
    struct vk_command_buffer vk;
    struct tvk_draw_cache reuse;
+   /* TVK_LAZY_FLUSH: what has been flushed for this command buffer. Whatever lets the chip write memory clears code. */
+   struct { bool on, code, tables; } lazy;
    uint32_t batch_failed; /* published before the Metal submission fence */
    /* push descriptors (0 gráficos, 1 cálculo): los juegos se leen al grabar, así que basta uno mutable */
    struct tvk_descriptor_set *push_set[2];
@@ -674,6 +684,9 @@ struct tvk_cmd_buffer {
    uint32_t serialized_end;   /* byte offset after a real GRAPH_SERIALIZE */
    bool global_write;            /* compute g[] can store through addresses */
    bool usa_global;              /* algún shader usa direcciones de buffer (todas las memorias con dirección) */
+   /* Whether the caller named the memory behind every address it gave the shaders (tvk_MetalNames1). One draw
+    * without names, or one address nobody knows, and the batch lists all addressable memory as before. */
+   bool names, nameless;
    struct util_dynarray ibs;     /* struct tvk_cmd_ib: trozos que el FIFO lee de otro BO */
    struct util_dynarray indirect; /* struct tvk_cmd_indirect: draws que se completan al enviar */
    struct tvk_bo *upload;

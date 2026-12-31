@@ -52,8 +52,10 @@ tvk_traza(int sig)
 
 /* ---- Anillo de órdenes ---- */
 
-/* A submit always completes before reuse. Start with 64 KiB and grow
- * on demand instead of merging a 1 MiB command shadow every frame. */
+/* A submit always completes before reuse. The ring stays at 64 KiB: the
+ * kernel compares all of it with its last copy for every batch. It used to
+ * grow for good, so one redraw of the whole desktop made every later batch
+ * pay for 512 KiB (2026-12-30). A batch that does not fit gets the big one. */
 #define TVK_RING_SIZE (64u << 10)
 
 #ifdef __APPLE__
@@ -94,7 +96,7 @@ tvk_wake_setup(struct tvk_device *dev)
 }
 
 static int
-tvk_ring_new(struct tvk_device *dev, uint32_t size)
+tvk_ring_new(struct tvk_device *dev, struct tvk_bo *ring, uint32_t size)
 {
    uint32_t domain = (dev->chan.pushbuf_domains & TVK_DOMAIN_GART) ?
                      TVK_DOMAIN_GART : TVK_DOMAIN_VRAM;
@@ -106,9 +108,9 @@ tvk_ring_new(struct tvk_device *dev, uint32_t size)
       return ret;
    /* The previous batch has completed WAIT_WRITE before resize. Release
     * its pages immediately because all BOs share the 15 MiB arena. */
-   if (dev->ring.handle)
-      tvk_bo_free(dev->fd, &dev->ring);
-   dev->ring = bo;
+   if (ring->handle)
+      tvk_bo_free(dev->fd, ring);
+   *ring = bo;
    dev->ring_used = 0;
    return 0;
 }
@@ -118,7 +120,7 @@ tvk_device_wait_idle(struct tvk_device *dev)
 {
    if (!dev->ring_used)
       return 0;
-   int ret = tvk_bo_wait(dev->fd, &dev->ring, true, false);
+   int ret = tvk_bo_wait(dev->fd, dev->running, true, false);
    if (!ret || ret == TVK_BATCH_FAILED)
       dev->ring_used = 0;
    return ret;
@@ -171,24 +173,25 @@ tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
    /* que el anillo no crezca por los índices: sería otro BO nuevo para el FIFO */
    /* Preserve the original copying policy up to the old 1 MiB capacity.
     * Larger indirect draws still need no extra allocation for indices. */
-   const uint64_t capacity = dev->ring.size < (1u << 20) ? (1u << 20) : dev->ring.size;
+   const uint64_t capacity = dev->big.size < (1u << 20) ? (1u << 20) : dev->big.size;
    if (bytes > (1u << 31))
       return tvk_submit_error("command-size", -E2BIG, planned, bo_count);
    const bool copy = align(bytes, 64) + host + extra <= capacity;
    const uint64_t total = align(bytes, 64) + host + (copy ? extra : 0);
    if (total > (1ull << 31))
       return tvk_submit_error("ring-size", -E2BIG, planned, bo_count);
-   if (dev->ring_used + total > dev->ring.size) {
+   struct tvk_bo *ring = total > dev->ring.size ? &dev->big : &dev->ring;
+   if (dev->ring_used && (ring != dev->running || dev->ring_used + total > ring->size)) {
       if ((ret = tvk_device_wait_idle(dev)))
          return tvk_submit_error("ring-wait", ret, planned, bo_count);
-      if (total > dev->ring.size &&
-          (ret = tvk_ring_new(dev, util_next_power_of_two(total))))
-         return tvk_submit_error("ring-grow", ret, planned, bo_count);
    }
+   if (total > ring->size &&
+       (ret = tvk_ring_new(dev, ring, util_next_power_of_two(total))))
+      return tvk_submit_error("ring-grow", ret, planned, bo_count);
 
    uint32_t off = dev->ring_used;
    if (bytes)
-      memcpy((char *)dev->ring.map + off, words, bytes);
+      memcpy((char *)ring->map + off, words, bytes);
    uint32_t data = off + align(bytes, 64);
 
    /* trozos: anillo, IB, anillo, IB… */
@@ -207,21 +210,21 @@ tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
    uint32_t np = 0, at = 0;
    for (uint32_t i = 0; i < ib_count; i++) {
       if (ibs[i].at > at)
-         push[np++] = (struct tvk_push_entry) { &dev->ring, off + at * 4, (ibs[i].at - at) * 4 };
+         push[np++] = (struct tvk_push_entry) { ring, off + at * 4, (ibs[i].at - at) * 4 };
       struct tvk_bo *bo = ibs[i].bo;
       bool copied = false;
       if (bo->host) {
-         memcpy((char *)dev->ring.map + data, (const char *)bo->host + ibs[i].offset, ibs[i].bytes);
-         push[np++] = (struct tvk_push_entry) { &dev->ring, data, ibs[i].bytes };
+         memcpy((char *)ring->map + data, (const char *)bo->host + ibs[i].offset, ibs[i].bytes);
+         push[np++] = (struct tvk_push_entry) { ring, data, ibs[i].bytes };
          data += align(ibs[i].bytes, 64);
          copied = true;
       } else if (copy && !tvk_bo_written(bo, bos, bo_count)) {
          bool mapped = bo->map != NULL;
          if (mapped || !tvk_bo_map(dev->fd, bo)) {
-            memcpy((char *)dev->ring.map + data, (const char *)bo->map + ibs[i].offset, ibs[i].bytes);
+            memcpy((char *)ring->map + data, (const char *)bo->map + ibs[i].offset, ibs[i].bytes);
             if (!mapped)
                tvk_bo_unmap(bo);
-            push[np++] = (struct tvk_push_entry) { &dev->ring, data, ibs[i].bytes };
+            push[np++] = (struct tvk_push_entry) { ring, data, ibs[i].bytes };
             data += align(ibs[i].bytes, 64);
             copied = true;
          }
@@ -231,7 +234,7 @@ tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
       at = ibs[i].at;
    }
    if (bytes > at * 4)
-      push[np++] = (struct tvk_push_entry) { &dev->ring, off + at * 4, bytes - at * 4 };
+      push[np++] = (struct tvk_push_entry) { ring, off + at * 4, bytes - at * 4 };
 
    if (bo_count)
       memcpy(all, bos, bo_count * sizeof(*all));
@@ -240,8 +243,15 @@ tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
    tvk_device_bos(dev, devbos);
    uint32_t n = bo_count;
    /* WAIT_WRITE on this handle covers every batch, even an IB-only one. */
-   all[n++] = (struct tvk_submit_bo){ &dev->ring, false };
+   all[n++] = (struct tvk_submit_bo){ ring, false };
+   /* The kernel compares all of a mapped buffer with its last copy, for every batch that names it: 192 KiB twice for
+    * the texture tables, though most batches make no new view (2026-12-30). Naming a buffer is only a request to copy
+    * it, the chip reaches it anyway, and this one lives as long as the device. So name it when it was written.
+    * Cleared before the copy: an entry written meanwhile sets it again for the next batch. */
+   const bool tables = __atomic_exchange_n(&dev->txc_dirty, 0, __ATOMIC_SEQ_CST);
    for (uint32_t i = 0; i < TVK_DEVICE_BO_COUNT; i++) {
+      if (devbos[i].bo == &dev->txc && !tables)
+         continue;
       if (devbos[i].bo->handle)
          all[n++] = devbos[i];
    }
@@ -324,6 +334,8 @@ tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
             ret = tvk_channel_submit_checked(&dev->chan, push, np, all, n, &dev->published);
       }
    }
+   if (ret && tables) /* not known to be copied */
+      __atomic_store_n(&dev->txc_dirty, 1, __ATOMIC_SEQ_CST);
    if (dev->run_global)
       simple_mtx_unlock(&dev->bda_lock);
    free(push);
@@ -332,6 +344,7 @@ tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
       return tvk_submit_error(step, ret, np, n);
    /* One outstanding batch on CHID 1. Wait before another command buffer
     * can submit, and before vk_sync_signal can make this work visible. */
+   dev->running = ring;
    dev->ring_used = data ? data : 1;
    ret = tvk_device_wait_idle(dev);
    return ret ? tvk_submit_error("wait", ret, np, n) : 0;
@@ -599,7 +612,8 @@ tvk_run_cmd(struct tvk_device *dev, struct tvk_cmd_buffer *cmd)
 {
    uint32_t from = 0, ib = 0;
    int ret;
-   dev->run_global = cmd->usa_global;
+   /* Not when every address was named while recording: those memories are in cmd->refs already. */
+   dev->run_global = cmd->usa_global && (cmd->global_write || !cmd->names || cmd->nameless);
    dev->run_global_write = cmd->global_write;
    /* invocaciones de cálculo de las estadísticas: lo de los directos; los indirectos suman al resolverse */
    util_dynarray_foreach(&cmd->stat_cells, struct tvk_stat_cell, c)
@@ -823,6 +837,8 @@ tvk_device_free_ring(struct tvk_device *dev)
 {
    if (dev->ring.handle)
       tvk_bo_free(dev->fd, &dev->ring);
+   if (dev->big.handle)
+      tvk_bo_free(dev->fd, &dev->big);
 }
 
 #define OUT_MTHD(subc, mthd, n) (p[c++] = tvk_pkhdr((subc), (mthd), (n)))
@@ -866,6 +882,7 @@ tvk_device_init_engines(struct tvk_device *dev)
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "memoria del dispositivo");
    }
    memset(dev->txc.map, 0, 3 << 16);
+   dev->txc_dirty = 1;
    /* TVK1 zeroes new allocations. The null UBO has no CPU writer. */
    simple_mtx_init(&dev->code_lock, mtx_plain);
    simple_mtx_init(&dev->txc_lock, mtx_plain);
@@ -1165,7 +1182,7 @@ tvk_CreateDevice(VkPhysicalDevice physicalDevice,
                          strerror(-ret));
       goto fail_fd;
    }
-   if (tvk_ring_new(dev, TVK_RING_SIZE)) {
+   if (tvk_ring_new(dev, &dev->ring, TVK_RING_SIZE)) {
       result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       goto fail_chan;
    }

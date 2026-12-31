@@ -173,9 +173,11 @@ static IOReturn drainPresent() {
         IOSleep(1);
     }
 }
-IOReturn tvkPresentOff() { return drainPresent(); }
+static bool laterIdle(); // a copy that has begun must not switch the screen again after this
+IOReturn tvkPresentOff() { laterIdle(); return drainPresent(); }
 IOReturn tvkPresentStop() { // root's "noshow": until the next restart
     __atomic_store_n(&disabled, true, __ATOMIC_RELEASE);
+    laterIdle();
     return drainPresent();
 }
 
@@ -207,6 +209,13 @@ static IOReturn tryPresent(IOSurface *s, bool allow) {
         if (rc != kIOReturnBusy || i >= 150) return rc;
         IOSleep(1);
     }
+}
+static bool tvkPresentReady() {
+    if (!tvkPresentMode || !pointerReady || __atomic_load_n(&disabled, __ATOMIC_ACQUIRE)) return false;
+    IOLockLock(panelLock);
+    const bool ready = presentDevice != nullptr;
+    IOLockUnlock(panelLock);
+    return ready;
 }
 static void switchCount() {
     if (tvkPresentMode && switches.shown)

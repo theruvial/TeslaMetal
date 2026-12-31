@@ -14,6 +14,7 @@ program = """
 #include <string.h>
 struct tvk_cmd_buffer {
     struct { struct { bool active,reuse_tables,tables_flushed; } rp; } gfx;
+    struct { bool on,code,tables; } lazy;
     unsigned words;
 };
 enum { S3D=3,NV50_3D_TIC_FLUSH=4,NV50_3D_TSC_FLUSH=5 };

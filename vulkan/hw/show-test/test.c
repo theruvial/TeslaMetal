@@ -8,6 +8,7 @@
 static struct gpu g;
 static uint32_t arena[0x300000/4], ctrl, get, puts_seen, waits, slot, source, tile;
 static uint64_t ticks;
+static unsigned reads, plain, trap;
 static uint32_t load(void *p, uint32_t a) {
     (void)p;
     assert(a >= GPU_BASE && a-GPU_BASE < sizeof arena && !(a&3));
@@ -25,7 +26,9 @@ static void zeros(void *p, uint32_t a, uint32_t n) {
 }
 static uint32_t read_reg(void *p,uint32_t a) {
     (void)p;
+    ++reads;
     switch(a) {
+    case 0x400100: return trap;
     case 0x200: return 0x201100;
     case 0x2604: return 0x80000000u | ((GPU_INST+0x4200)>>8);
     case 0x400500: return ctrl;
@@ -47,6 +50,7 @@ static void write_reg(void *p,uint32_t a,uint32_t v) {
     if(a==0x400500) ctrl=v;
     if(a!=0xc0208c) return;
     ++puts_seen;
+    if(plain) return;
     check_leaves();
     assert(v==((get+2)&1023));
     uint32_t at=load(0,GPU_IB+get*8), stop=at+(load(0,GPU_IB+get*8+4)>>8);
@@ -147,7 +151,33 @@ static void test_window_is_in_reach_and_screen_pictures_stay_out(void) {
     assert(va>=GPU_MOVE_BASE && va+65536<=gpu_vm_end(&g));
     assert(!gpu_alloc(&g,65537,5120*800,4096,TVK_DOMAIN_VRAM,0x70,0,&c,&va) && va<g.limit);
 }
+static void test_a_running_batch_costs_no_register_read_until_its_fence_or_a_millisecond(void) {
+    const struct tvk_resolved_buffer b={GPU_USER+0x200000,TVK_ACCESS_READ};
+    const struct tvk_resolved_push p={GPU_USER+0x200000,8};
+    for(unsigned fault=0;fault<2;++fault) {
+        memset(&g,0,sizeof g);
+        g.io=(struct gpu_io){0,read_reg,write_reg,load,store,zeros,clock_ns,delay,0};
+        g.limit=GPU_SHORT_END; g.s.level=3; g.s.up=g.s.bound=1; g.ref=1;
+        get=0; trap=0; plain=1; ticks=5000000;
+        store(0,GPU_SEM,0);
+        assert(!gpu_submit(&g,1,1,&b,1,&p,1) && g.pending==1);
+        reads=0;
+        assert(!gpu_poll(&g) && g.pending && reads);       /* the first look is a full one */
+        reads=0; ticks+=100000; trap=fault;
+        assert(!gpu_poll(&g) && g.pending && !reads && !g.s.lost);
+        ticks+=900000;
+        if(fault) { assert(gpu_poll(&g)<0 && g.s.lost && g.s.reason==0x400100); break; }
+        assert(!gpu_poll(&g) && g.pending && reads);
+        ticks+=100000; reads=0;
+        store(0,GPU_SEM,g.fence);                          /* the fence alone releases nothing */
+        assert(!gpu_poll(&g) && g.pending && reads);
+        get=g.s.put;
+        assert(!gpu_drain(&g) && !g.s.lost);
+    }
+    plain=trap=0;
+}
 int main(void) {
+    test_a_running_batch_costs_no_register_read_until_its_fence_or_a_millisecond();
     test_window_is_in_reach_and_screen_pictures_stay_out();
     test_present(0,0);
     test_present(2,1);

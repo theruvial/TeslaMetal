@@ -194,13 +194,20 @@ extern "C" __declspec(dllexport) int check(){
     CHECK(s->newUserClient(task,nullptr,0,&c));
     s->stop(&pci);s->release();
     CHECK(!opens && !tasks && !allocated);
-    recoveryArg=1;
+    auto &divider=regs[0x20064/4], &temp=regs[0x20400/4], &critical=regs[0x20480/4];
+    divider=0x40400002;
+    regs[0x20008/4]=0xc0083880;
+    regs[0x1540/4]=0xf7030003;
+    regs[0x200/4]=0xc0912111;
+    temp=60; critical=105;
+    recoveryArg=fullArg=1;
     s=new TVKGPU;
     CHECK(s->start(&pci) && panelAction && !s->newUserClient(task,nullptr,0,&c));
     a={}; a.structureInput=&create; a.structureInputSize=sizeof(create);
     a.structureOutput=&bo; a.structureOutputSize=sizeof(bo);
     a.scalarOutputCount=1; a.scalarOutput=out;
     CHECK(!call() && !out[0] && device->recover);
+    CHECK(!thermalWrites && divider==0x40400002); // a start never writes, not even with tvkfull=1
     auto client=device->s.active;
     panelAction(s,nullptr,kIOMessageDeviceWillPowerOff,s,nullptr,0);
     CHECK(!device->s.up && client);
@@ -216,18 +223,149 @@ extern "C" __declspec(dllexport) int check(){
     c->release();
     s->stop(&pci);s->release();
     CHECK(!opens && !tasks && !allocated);
-    recoveryArg=0;
+    CHECK(!thermalWrites);
+    auto control=[&](unsigned action, unsigned rc, unsigned field){
+        tvk_full_req q={HEADER(FULL,tvk_full_req),action,0};
+        tvk_full_reply r={};
+        a={}; a.structureInput=&q; a.structureInputSize=sizeof(q);
+        a.structureOutput=&r; a.structureOutputSize=sizeof(r);
+        a.scalarOutput=out; a.scalarOutputCount=1;
+        return !call() && out[0]==rc && r.field==field && (divider&~7u)==0x40400000;
+    };
+    auto begin=[&]{
+        s=new TVKGPU;
+        const int before=thermalWrites;
+        return s->start(&pci) && !s->newUserClient(task,nullptr,0,&c) && thermalWrites==before;
+    };
+    auto end=[&]{
+        c->release(); s->stop(&pci); s->release();
+        return divider==0x40400002 && !opens && !tasks && !allocated;
+    };
+    consoleArg=consoleOK=1;
+    for(int mode=0;mode<=4;mode+=2){ // not asked for, or a value nobody defined
+        fullArg=mode;
+        CHECK(begin() && control(TVK_FULL_HALF,TVK_E_PERM,0) && end() && !thermalWrites);
+    }
+    fullArg=1;
+    for(boot=1;boot<=2;++boot) CHECK(begin() && control(TVK_FULL_HALF,TVK_E_PERM,0) && end() && !thermalWrites);
+    boot=3;
+    divider=0x40400000; // not the state this was made for
+    CHECK(begin() && control(TVK_FULL_HALF,TVK_E_PERM,0) && !thermalWrites);
+    divider=0x40400002;
+    CHECK(end());
+    // Root only, and one step at a time.
+    CHECK(begin());
+    uid=1;
+    CHECK(control(TVK_FULL_HALF,TVK_E_PERM,0));
+    uid=0;
+    CHECK(control(TVK_FULL_STATE,0,2) && control(TVK_FULL_NONE,TVK_E_INVALID,2) && !thermalWrites);
+    CHECK(control(TVK_FULL_HALF,0,1) && control(TVK_FULL_NONE,0,0) && control(TVK_FULL_HALF,TVK_E_INVALID,0));
+    CHECK(control(TVK_FULL_BACK,0,2) && thermalWrites==3);
+    // Sleep puts it back and waking does not release it.
+    CHECK(control(TVK_FULL_HALF,0,1));
+    sleepAction(s,nullptr,kIOMessageSystemWillSleep,s,nullptr,0);
+    CHECK(divider==0x40400002);
+    sleepAction(s,nullptr,kIOMessageSystemHasPoweredOn,s,nullptr,0);
+    CHECK(control(TVK_FULL_STATE,0,2));
+    // It comes back by itself, later if it is asked for again.
+    CHECK(control(TVK_FULL_HALF,0,1));
+    for(int i=0;i<119;++i) thermalTimer->fire();
+    CHECK(control(TVK_FULL_HALF,0,1));
+    for(int i=0;i<119;++i) thermalTimer->fire();
+    CHECK(control(TVK_FULL_STATE,0,1));
+    thermalTimer->fire();
+    CHECK(control(TVK_FULL_STATE,0,2));
+    // Busy engine or running work: not now.
+    regs[0x2500/4]=1;
+    CHECK(control(TVK_FULL_HALF,TVK_E_BUSY,2));
+    regs[0x2500/4]=0;
+    // Refused before the first write: too warm, no believable reading, thresholds that protect nothing, a limiter at work.
+    struct Bad { uint32_t reg,value,good; };
+    const Bad bads[]={{0x20400,80,60},{0x20400,0,60},{0x20400,~0u,60},{0x20480,0,105},{0x20480,255,105},{0x20480,69,105},
+                      {0x20008,0x40083880,0xc0083880},{0x20048,0x2a00,0x2200},{0x20048,0x2300,0x2200}};
+    regs[0x20048/4]=0x2200;
+    for(auto &b:bads){
+        const int before=thermalWrites;
+        regs[b.reg/4]=b.value;
+        CHECK(control(TVK_FULL_HALF,TVK_E_DEVICE,2) && thermalWrites==before);
+        regs[b.reg/4]=b.good;
+    }
+    // Stopping puts it back.
+    CHECK(control(TVK_FULL_HALF,0,1) && end());
+    // Each of the same faults while released puts it back, and it stays back until the next start.
+    for(auto &b:bads){
+        CHECK(begin() && control(TVK_FULL_HALF,0,1));
+        regs[b.reg/4]=b.reg==0x20400 && b.value==80 ? 85 : b.value;
+        thermalTimer->fire();
+        CHECK(divider==0x40400002);
+        regs[b.reg/4]=b.good;
+        CHECK(control(TVK_FULL_HALF,TVK_E_DEVICE,2) && end());
+    }
+    // tvkfull=3: lifted by itself, in two steps, once she is cool and between submits.
+    fullArg=3;
+    auto look=[&](int times){ for(int i=0;i<times;++i){ clockExtra+=1000000000ull; deviceTimer->fire(); } };
+    temp=84; // as right after a start
+    CHECK(begin());
+    look(20);
+    CHECK(control(TVK_FULL_STATE,0,2));
+    temp=79;
+    look(2);
+    CHECK(control(TVK_FULL_STATE,0,2));
+    look(1);
+    CHECK(control(TVK_FULL_STATE,0,1));
+    look(1);
+    CHECK(control(TVK_FULL_STATE,0,0));
+    // Without a second passing nothing more is looked at, and there is no dead-man timer.
+    for(int i=0;i<300;++i) thermalTimer->fire();
+    CHECK(control(TVK_FULL_STATE,0,0));
+    // Plain heat puts it back until she has cooled down.
+    temp=85;
+    thermalTimer->fire();
+    look(20);
+    CHECK(control(TVK_FULL_STATE,0,2));
+    temp=70;
+    look(4);
+    CHECK(control(TVK_FULL_STATE,0,0));
+    // Sleep puts it back, waking lifts it again only after new cool looks.
+    sleepAction(s,nullptr,kIOMessageSystemWillSleep,s,nullptr,0);
+    look(20);
+    CHECK(divider==0x40400002);
+    sleepAction(s,nullptr,kIOMessageSystemHasPoweredOn,s,nullptr,0);
+    CHECK(divider==0x40400002);
+    look(4);
+    CHECK(control(TVK_FULL_STATE,0,0) && end());
+    // Anything but plain heat holds until the next start.
+    for(auto &b:bads){
+        if(b.reg==0x20400 && b.value==80) continue;
+        CHECK(begin());
+        look(4);
+        CHECK(control(TVK_FULL_STATE,0,0));
+        regs[b.reg/4]=b.value;
+        thermalTimer->fire();
+        regs[b.reg/4]=b.good;
+        look(20);
+        CHECK(control(TVK_FULL_STATE,0,2) && end());
+    }
+    regs[0x20048/4]=0;
+    consoleArg=consoleOK=fullArg=recoveryArg=0;
+    // Width 0: without the memory asked for there is no start (2026-12-30, was 32 MiB).
     // Unsupported widths must keep the old upper bound. A changing
     // last word in the extension must abort before *any* arena writes.
     struct Case { int mb,sys,width; };
     const Case cases[]={{33,0,16},{-1,0,16},{16,0,16},{32,0,32},{64,0,64},
-                        {128,0,32},{128,256,128},{184,0,32},{184,256,184},{96,0,32},{96,257,32},{96,1,96},{64,1,64},{160,0,16}};
+                        {128,0,0},{128,256,128},{184,0,0},{184,256,184},{96,0,0},{96,257,0},{96,1,96},{64,1,64},{160,0,16}};
     for (auto test : cases) {
-        wideReads=wideWrites=0;
+        wideReads=wideWrites=combined=0;
         scatterArg=test.width>16?2:0;
         mbArg=test.mb;
         sysArg=test.sys;
         s=new TVKGPU;
+        if(!test.width){
+            CHECK(s->probe(&pci,nullptr) && !s->start(&pci));
+            s->release();
+            CHECK(!opens && !tasks && !allocated && !wideWrites);
+            continue;
+        }
         CHECK(s->probe(&pci,nullptr) && s->start(&pci));
         CHECK(!s->newUserClient(task,nullptr,0,&c));
         tvk_hdr query=HEADER(GET_INFO,tvk_hdr);
@@ -266,12 +404,29 @@ extern "C" __declspec(dllexport) int check(){
         writeMem(aperture,device->limit,102);
         CHECK(readMem(aperture,device->limit)==~0u);
         CHECK(wideWrites==(test.width>16) && wideReads==(test.width>16?4:0));
+        // Only the writable arena map combines stores. Every refused start above made none.
+        CHECK(combined==1 && !mixedTypes);
         CHECK(!c->clientClose());
         c->release();
         s->stop(&pci);s->release();
         CHECK(!opens && !tasks && !allocated);
     }
     sysArg=0;
+    // A refused combining map falls back to the uncached one. With tvkdirect=1 it is never asked for.
+    for (int way=0; way<2; ++way) {
+        combined=0; mbArg=32; failCombined=!way; directArg=way;
+        s=new TVKGPU;
+        CHECK(s->start(&pci) && !s->newUserClient(task,nullptr,0,&c));
+        a={}; a.structureInput=&create; a.structureInputSize=sizeof(create);
+        a.structureOutput=&bo; a.structureOutputSize=sizeof(bo);
+        a.scalarOutputCount=1; a.scalarOutput=out;
+        CHECK(!call() && !out[0] && !combined && !mixedTypes);
+        CHECK(!c->clientClose());
+        c->release();
+        s->stop(&pci);s->release();
+        CHECK(!opens && !tasks && !allocated);
+    }
+    failCombined=directArg=0;
     // Neither an invalid switch nor the direct request authorizes a console
     // client. Recheck the privilege on an existing connection after logout.
     consoleArg=2; consoleOK=1; directArg=1; mbArg=32;
@@ -458,6 +613,25 @@ extern "C" __declspec(dllexport) int check(){
     }
     showArg=desktopArg=mbArg=sysArg=importArg=0;
     frontWords[0]=frontWords[1]=0;
+    // The registry changes while drivers still attach: look again, then start with all the memory (2026-12-30).
+    int sysBefore=sysArg;
+    auto startsWithMemory=[&](bool expected){
+        auto t=new TVKGPU;
+        bool ok=t->start(&pci);
+        if(ok){ t->stop(&pci); }
+        t->release();
+        return ok==expected;
+    };
+    sysArg=128;
+    registryBusy=3;
+    CHECK(startsWithMemory(true) && !registryBusy);
+    // No system memory for certain: no start at all, never a smaller desktop.
+    registryCase=1;
+    CHECK(startsWithMemory(false));
+    registryCase=2;
+    CHECK(startsWithMemory(false));
+    registryCase=0;
+    sysArg=sysBefore;
     // Last case deliberately pins the fake arena after a changed PTE.
     recoveryArg=1;
     s=new TVKGPU;

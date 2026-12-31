@@ -356,7 +356,7 @@ tvk_txc_alloc(struct tvk_device *dev, bool tsc, const uint32_t words[8])
    if (id) {
       uint32_t *dst = (uint32_t *)((char *)dev->txc.map + (tsc ? TVK_TSC_OFFSET : 0) + id * 32);
       memcpy(dst, words, 32);
-      __sync_synchronize();
+      __atomic_store_n(&dev->txc_dirty, 1, __ATOMIC_SEQ_CST);   /* after the words, never before */
    }
    return id;
 }

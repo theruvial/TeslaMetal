@@ -34,7 +34,9 @@ int raw_mac_kill(void) {
 
 int main(int argc, char **argv) {
     program = argv[0];
+    if (argc == 3 && !strcmp(argv[1], "--full")) return raw_full(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--clocks")) return raw_clocks();
+    if (argc == 2 && !strcmp(argv[1], "--heat")) return raw_heat();
     if (argc == 2 && !strcmp(argv[1], "--status")) return raw_metrics();
     if (argc == 2 && !strcmp(argv[1], "--import")) return raw_import();
     if (argc == 3 && (!strcmp(argv[1], "--system") || !strcmp(argv[1], "--require-system")))

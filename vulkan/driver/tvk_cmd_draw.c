@@ -993,6 +993,7 @@ tvk_emit_textures(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, const
       if (sh->tex[u].global) {
          const uint16_t tic = tvk_global_tic(dev);
          cmd->usa_global = true;
+         cmd->nameless |= !cmd->names;
          tvk_cmd_1(cmd, subc, bind_tic, tic ? (tic << 9) | (u << 1) | 1 : u << 1);
          continue;
       }
@@ -1201,11 +1202,25 @@ tvk_keep_changed(struct tvk_cmd_buffer *cmd, unsigned slot, uint32_t *start)
    *start = cmd->cmds.size;
 }
 
+/* Code and constants the CPU wrote are there before the batch runs. Only the chip writing them later needs more. */
+static void
+tvk_flush_code(struct tvk_cmd_buffer *cmd)
+{
+   if (cmd->lazy.on && cmd->lazy.code)
+      return;
+   tvk_cmd_1(cmd, S3D, NV50_3D_CODE_CB_FLUSH, 0);
+   cmd->lazy.code = true;
+}
+
 /* CPU-written table entries are resident before submission. Keep texture
  * data barriers and program flushes separate from descriptor invalidation. */
 static void
 tvk_flush_tables(struct tvk_cmd_buffer *cmd)
 {
+   /* The tables are only ever written by the CPU, so before the batch runs. */
+   if (cmd->lazy.on && cmd->lazy.tables)
+      return;
+   cmd->lazy.tables = true;
    if (cmd->gfx.rp.active && cmd->gfx.rp.reuse_tables && cmd->gfx.rp.tables_flushed)
       return;
    tvk_cmd_1(cmd, S3D, NV50_3D_TIC_FLUSH, 0);
@@ -1259,7 +1274,7 @@ tvk_flush_gfx(struct tvk_cmd_buffer *cmd, bool direct)
       cache->batch = batch;
    }
    cache->end = 0;
-   tvk_cmd_1(cmd, S3D, NV50_3D_CODE_CB_FLUSH, 0);
+   tvk_flush_code(cmd);
    uint32_t start = cmd->cmds.size;
    tvk_emit_programs(cmd, points, vs, fs);
    if (track) tvk_keep_changed(cmd, 0, &start);

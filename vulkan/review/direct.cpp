@@ -162,7 +162,7 @@ static int selective(TVKGPU *s) {
         gpu_status_clocks clocks={};
         CHECK(!request(&status,&clocks,sizeof(gpu_status)));
         CHECK(!request(&status,&clocks,sizeof(gpu_status_ext)));
-        CHECK(request(&status,&clocks,520)==TVK_E_INVALID);
+        CHECK(request(&status,&clocks,512)==TVK_E_INVALID); // 520 is the thermal reply
         CHECK(request(&status,&clocks,529)==-1);
         status.reserved=1;
         CHECK(request(&status,&clocks,528)==TVK_E_INVALID);
@@ -231,7 +231,7 @@ static int selective(TVKGPU *s) {
     client->release();
     return 0;
 }
-// Scenarios 4-8 refuse the system capability. Scenarios 9-13 check
+// Scenario 4 has no system capability. Scenarios 9-13 check
 // normal teardown, failed fences, failed shootdowns and late bad DMA.
 // 14-16 cover post-ack busy, loss during creation and aggregate quota.
 static int systemTrial(TVKGPU *s, int scenario) {
@@ -534,6 +534,18 @@ extern "C" __declspec(dllexport) int trial(int scenario) {
     regs[0x610a88/4]=regs[0x610a84/4]=0x100;
     auto pci=new IOPCIDevice;
     auto s=new TVKGPU;
+    // Asked for system memory and can't have it (bad size, no bus mastering, bad DMA answers, an IOMMU or an unreadable
+    // registry): no start since 1.3.25, never a quiet one with less. All that was taken is given back.
+    if((scenario>=5 && scenario<=8) || (scenario>=17 && scenario<=19) || scenario==35) {
+        CHECK(s->probe(pci,nullptr) && !s->start(pci) && !dmaLive);
+        CHECK((scenario!=8 && scenario!=35) || dmaChecks);
+        s->release();
+        // The arena is free again: with a sound request the next start works.
+        sysArg=0; dmaMode=0; pciCommand=6; registryCase=0; mbArg=32;
+        auto next=new TVKGPU;
+        CHECK(next->start(pci));
+        return 0;
+    }
     CHECK(s->probe(pci,nullptr) && s->start(pci));
     // The second service must fail even before the first client maps.
     auto competitor=new TVKGPU;

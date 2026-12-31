@@ -9,6 +9,7 @@
 #import <objc/runtime.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <unistd.h>
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
@@ -24,6 +25,9 @@ static int (*showImage)(VkDevice,uint32_t,uint32_t,uint32_t,uint64_t,VkImage,VkB
 static int delayPanel;
 void TVKMetalDelayPanelSchedule(void){__atomic_store_n(&delayPanel,1,__ATOMIC_RELEASE);}
 static void (*directBindings)(VkCommandBuffer,const struct tvk_direct_list *);
+// Tells the chip driver which memory a draw's buffer addresses lie in, or NULL with an older driver. Without it every
+// batch makes the kernel compare all buffers alive (2026-12-30). TVK_NAME_ALL, or the file name-all, keeps it that way.
+static void (*nameAddress)(VkCommandBuffer,uint64_t);
 #include "probe_check.h"
 #pragma clang diagnostic ignored "-Wprotocol"
 #pragma clang diagnostic ignored "-Wobjc-protocol-property-synthesis"
@@ -75,6 +79,15 @@ static uint64_t issuedTickets,retiredTickets;
 typedef struct TVCaller {struct TVCaller *next;} TVCaller;
 static TVCaller *waiting;
 static dispatch_queue_t submissions,completions;
+// Three switches for the time between WindowServer's four steps (2026-12-30), each off unless the environment variable is "1"
+// or, for WindowServer whose environment cannot be set, the file lies next to this library. Read once, at start.
+static BOOL inlineSubmit; // TVK_INLINE_SUBMIT, inline-submit: a command that is alone is submitted on the thread that commits
+static BOOL earlyFinish;  // TVK_EARLY_FINISH, early-finish: waiters wake after the handlers, not after the recording is freed
+static BOOL urgentQueues; // TVK_QUEUE_QOS, queue-qos: both queues ask for user-interactive priority
+static BOOL switchedOn(NSString *dir,const char *variable,NSString *file){
+    const char *s=getenv(variable);
+    return (s&&!strcmp(s,"1"))||!access([[dir stringByAppendingPathComponent:file] fileSystemRepresentation],F_OK);
+}
 static NSThread *callbackThread;
 static NSError *problem(NSString *s) {
     NSLog(@"TVKMetal %@",s);
@@ -89,12 +102,36 @@ static void (*lightClose)(VkCommandBuffer);
 // How large a threadgroup the registers of the bound kernel allow, or NULL with an older driver.
 static uint32_t (*computeThreads)(VkCommandBuffer);
 #define INIT(x) if(!(x)){problem(@#x);return NO;}
+const char *getprogname(void);
 static BOOL start(void) {
     Dl_info info;
     INIT(dladdr((void *)TVKMetalCreateDevice,&info))
     NSString *dir=[[NSString stringWithUTF8String:info.dli_fname] stringByDeletingLastPathComponent];
     void *lib=dlopen([[dir stringByAppendingPathComponent:@"libvulkan_tesla.dylib"] fileSystemRepresentation],RTLD_LOCAL|RTLD_NOW);
     INIT(lib)
+    // Switch for WindowServer, whose environment cannot be set: with a file named literal-fs beside this library its
+    // small fragment shaders get a third form that reads constants at fixed offsets. On our own colour shader that is
+    // a fifth to a quarter fewer instructions a pixel (2026-12-30). TVK_LITERAL_FS in the environment wins.
+    if(!strcmp(getprogname(),"WindowServer")&&switchedOn(dir,"TVK_LITERAL_FS",@"literal-fs"))
+        setenv("TVK_LITERAL_FS","1",0);
+    // WindowServer only, as above: a file lazy-flush sets TVK_LAZY_FLUSH (flush caches only when something changed).
+    if(!strcmp(getprogname(),"WindowServer")&&switchedOn(dir,"TVK_LAZY_FLUSH",@"lazy-flush"))
+        setenv("TVK_LAZY_FLUSH","1",0);
+    // WindowServer only, as above: a file wide-half sets TVK_WIDE_HALF (no 16-bit rounding of half numbers).
+    if(!strcmp(getprogname(),"WindowServer")&&switchedOn(dir,"TVK_WIDE_HALF",@"wide-half"))
+        setenv("TVK_WIDE_HALF","1",0);
+#ifdef TVK_TIMELINE
+    if(!strcmp(getprogname(),"WindowServer")&&switchedOn(dir,"TVK_QUIET_TIME",@"quiet-time"))setenv("TVK_QUIET_TIME","1",0);
+#endif
+    // WindowServer only, as above: a file named group-tex-N (2 to 15) sets TVK_GROUP_TEX.
+    if(!strcmp(getprogname(),"WindowServer")){
+        // (Only its name is read: the import check allows no fread.)
+        for(int i=2;i<=15;++i){
+            NSString *file=[NSString stringWithFormat:@"group-tex-%d",i];
+            if(!access([[dir stringByAppendingPathComponent:file] fileSystemRepresentation],F_OK))
+                setenv("TVK_GROUP_TEX",[NSString stringWithFormat:@"%d",i].UTF8String,0);
+        }
+    }
 #ifdef TVK_WATCH
     // Test switch for programs whose environment cannot be set (WindowServer): bake constant texture indexes.
     // A shader from the disk cache has no template to bake from, so the cache stays shut.
@@ -107,8 +144,12 @@ static BOOL start(void) {
     // Optional private ABI. Older drivers keep the normal address fetches.
     if(!getenv("TVK_NO_FAST_CONSTANTS"))
         directBindings=(__typeof__(directBindings))dlsym(lib,"tvk_MetalDirectBindings1");
-    const char *light=getenv("TVK_LIGHT_SUBMIT");
-    if(light&&!strcmp(light,"1"))
+    // The same for shaders without the per-fetch sampler checks (drawn with only when every bound sampler allows it).
+    if(switchedOn(dir,"TVK_NORMALIZED_FS",@"normalized-fs"))setenv("TVK_NORMALIZED_FS","1",0);
+    if(switchedOn(dir,"TVK_STATE_REUSE",@"state-reuse"))setenv("TVK_STATE_REUSE","1",0);
+    if(!switchedOn(dir,"TVK_NAME_ALL",@"name-all"))
+        nameAddress=(__typeof__(nameAddress))dlsym(lib,"tvk_MetalNames1");
+    if(switchedOn(dir,"TVK_LIGHT_SUBMIT",@"light-submit"))
         lightClose=(__typeof__(lightClose))dlsym(lib,"tvk_MetalClose1");
     showImage=(__typeof__(showImage))dlsym(lib,"tvk_MetalShow1");
     batchFailed=(__typeof__(batchFailed))dlsym(lib,"tvk_MetalBatchFailed1");
@@ -149,8 +190,13 @@ static BOOL start(void) {
     retirement=[NSCondition new];
     if(!retirement)return NO;
 #endif
-    submissions=dispatch_queue_create("org.thea.TVKMetal.submit",DISPATCH_QUEUE_SERIAL);
-    completions=dispatch_queue_create("org.thea.TVKMetal.complete",DISPATCH_QUEUE_SERIAL);
+    inlineSubmit=switchedOn(dir,"TVK_INLINE_SUBMIT",@"inline-submit");
+    earlyFinish=switchedOn(dir,"TVK_EARLY_FINISH",@"early-finish");
+    urgentQueues=switchedOn(dir,"TVK_QUEUE_QOS",@"queue-qos");
+    dispatch_queue_attr_t order=DISPATCH_QUEUE_SERIAL;
+    if(urgentQueues)order=dispatch_queue_attr_make_with_qos_class(order,QOS_CLASS_USER_INTERACTIVE,0);
+    submissions=dispatch_queue_create("org.thea.TVKMetal.submit",order);
+    completions=dispatch_queue_create("org.thea.TVKMetal.complete",order);
     return queue&&gate&&submissions&&completions;
 }
 
@@ -344,6 +390,46 @@ static TVBuffer *buffer(NSUInteger n,const void *data){return allocateBuffer(n,d
 // Begin to commit is mostly WindowServer's own code; these spans say how much of it is ours (2026-12-30).
 typedef struct { double *sum,start; } TVSpan;
 static void spanEnd(TVSpan *s){*s->sum+=CACurrentMediaTime()-s->start;}
+#include <pthread.h>
+typedef struct { unsigned name; double at[7],ours[3]; unsigned long given; unsigned surface,w,h; bool stored; } TVTimeLine;
+static void timePrint(const TVTimeLine *l){
+    const double *at=l->at;
+    NSLog(@"TVKtime %04x %.1f begin, commit +%.1f submit +%.1f record +%.1f chip +%.1f told +%.1f handlers(%lu) +%.1f, writes 0x%x %ux%u%s, ours make %.1f pass %.1f draw %.1f",
+        l->name,1e3*at[0],1e3*(at[1]-at[0]),1e3*(at[2]-at[1]),1e3*(at[3]-at[2]),1e3*(at[4]-at[3]),1e3*(at[5]-at[4]),l->given,
+        1e3*(at[6]-at[5]),l->surface,l->w,l->h,l->stored?" stored":"",1e3*l->ours[0],1e3*l->ours[1],1e3*l->ours[2]);
+}
+// Does the logging itself slow the picture down (2026-12-30)? With TVK_QUIET_TIME=1 the lines wait in
+// memory and are printed only once no command has finished for two seconds. The two ways can then be compared.
+static void timeKeep(const TVTimeLine *l){
+    enum { Room=16384 };
+    static TVTimeLine kept[Room];
+    static unsigned used,newest;
+    static int quiet=-1;
+    static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    if(quiet<0){const char *e=getenv("TVK_QUIET_TIME");quiet=e&&!strcmp(e,"1");}
+    if(!quiet){pthread_mutex_unlock(&lock);timePrint(l);return;}
+    if(used<Room)kept[used++]=*l;
+    unsigned mine=++newest;
+    pthread_mutex_unlock(&lock);
+    if(mine%256&&mine!=1)return;
+    // One waiting printer at a time would need more state; an extra one finds nothing left to print.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND,0),^{
+        for(unsigned seen=0;;){
+            sleep(2);
+            pthread_mutex_lock(&lock);
+            bool still=seen==newest;seen=newest;
+            if(!still){pthread_mutex_unlock(&lock);continue;}
+            unsigned n=used;TVTimeLine *copy=n?malloc(n*sizeof *copy):NULL;
+            if(copy)memcpy(copy,kept,n*sizeof *copy);
+            used=0;
+            pthread_mutex_unlock(&lock);
+            for(unsigned i=0;copy&&i<n;i++){timePrint(copy+i);if(i%64==63)usleep(20000);}
+            free(copy);
+            return;
+        }
+    });
+}
 #define SPAN(command,part) __attribute__((cleanup(spanEnd),unused)) TVSpan span={&(command)->ours[part],CACurrentMediaTime()}
 #else
 #define SPAN(command,part) ((void)0)
@@ -1611,6 +1697,11 @@ static BOOL bindResources(TVEncoder *e,VkImage *targets,TVTexture *depthTarget){
         default:return NO;
         }
         if(a.size>8)return NO;
+        // Not for a command with unretained references: nothing keeps its buffers until the driver submits.
+        if(nameAddress&&!compute&&!c->borrowed){
+            if(a.kind==TVK_ADDRESS)nameAddress(c->cb,b?b->addr+s->offset[i]:none->addr);
+            else if(a.kind==TVK_CONSTANTS||a.kind==TVK_ZEROS||a.kind==TVK_TABLE)nameAddress(c->cb,value);
+        }
         if(directBindings&&a.size==8&&direct[f].count<TVK_DIRECT_MAX&&
            (a.kind==TVK_ADDRESS||a.kind==TVK_CONSTANTS||a.kind==TVK_ZEROS||a.kind==TVK_TABLE)){
             uint32_t bias=a.kind==TVK_ADDRESS?0x80000000u:0;
@@ -2457,13 +2548,20 @@ static TVTexture *attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAtt
     NSUInteger given=handlers.count;
     for(MTLCommandBufferHandler block in handlers)block(self);
     watchStage(self,"handled");
+    // The handlers have run and the results were settled before them. What follows only logs and frees. The ticket is
+    // still retired at the end, so admission counts this command until then.
+    if(earlyFinish){
+        [gate lock];
+        finished=YES;
+        [gate broadcast];
+        [gate unlock];
+    }
 #ifdef TVK_TIMELINE // one line per command, in ms
     {
         TVTexture *t=writes.lastObject;
-        NSLog(@"TVKtime %04x %.1f begin, commit +%.1f submit +%.1f record +%.1f chip +%.1f told +%.1f handlers(%lu) +%.1f, writes 0x%x %ux%u%s, ours make %.1f pass %.1f draw %.1f",
-            (unsigned)((uintptr_t)(__bridge void *)self>>4)&0xffff,1e3*at[0],1e3*(at[1]-at[0]),1e3*(at[2]-at[1]),1e3*(at[3]-at[2]),
-            1e3*(at[4]-at[3]),1e3*(at[5]-at[4]),(unsigned long)given,1e3*(CACurrentMediaTime()-at[5]),
-            t?IOSurfaceGetID((__bridge IOSurfaceRef)t->backing):0,t?t->w:0,t?t->h:0,storing.count?" stored":"",1e3*ours[0],1e3*ours[1],1e3*ours[2]);
+        TVTimeLine line={(unsigned)((uintptr_t)(__bridge void *)self>>4)&0xffff,{at[0],at[1],at[2],at[3],at[4],at[5],CACurrentMediaTime()},
+            {ours[0],ours[1],ours[2]},(unsigned long)given,t?IOSurfaceGetID((__bridge IOSurfaceRef)t->backing):0,t?t->w:0,t?t->h:0,storing.count!=0};
+        timeKeep(&line);
     }
 #else
     (void)given;
@@ -2558,6 +2656,35 @@ static TVTexture *attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAtt
 #ifdef TVK_PRESSURE
         inFlightWorker--;
 #endif
+        return;
+    }
+    // Alone, without event boundaries or scheduled handlers (one that committed would be refused): the caller waits for the store anyway, so do the work here and save waking the
+    // submission thread. Admission stays shut (presenting) until the completion is queued, so nothing gets in front.
+    if(inlineSubmit&&!recursive&&writes.count&&!parts.count&&!scheduled.count&&flights.count==1){
+        flights.presenting=1;
+        [gate unlock];
+        dispatch_sync(submissions,^{ // an idle serial queue runs this on the calling thread
+#ifdef TVK_PRESSURE
+            inFlightWorker++;
+#endif
+            @autoreleasepool{[self submitPublic];[self storePublic];}
+#ifdef TVK_PRESSURE
+            inFlightWorker--;
+#endif
+        });
+        [gate lock];
+        dispatch_async(completions,^{
+#ifdef TVK_PRESSURE
+            inFlightWorker++;
+#endif
+            @autoreleasepool{[self completePublic];}
+#ifdef TVK_PRESSURE
+            inFlightWorker--;
+#endif
+        });
+        flights.presenting=0;
+        [gate broadcast];
+        [gate unlock];
         return;
     }
     // Enqueue under the admission lock so concurrent callers cannot invert

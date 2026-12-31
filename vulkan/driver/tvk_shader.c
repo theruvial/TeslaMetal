@@ -2755,6 +2755,115 @@ tvk_literal_fs(void)
    return mode && !strcmp(mode, "1");
 }
 
+/* TVK_GROUP_TEX=N (2 to 15): a fragment shader starts up to N texture reads before it uses the first result. Our code
+ * otherwise uses each result in the next instruction, so a thread waits for its reads one at a time (seen in the
+ * listing of our own 16-tap shader, 2026-12-30). The same instructions in another order; off by default. */
+static unsigned
+tvk_group_tex(void)
+{
+   const char *mode = getenv("TVK_GROUP_TEX");
+   const int n = mode ? atoi(mode) : 0;
+   return n < 2 ? 0 : MIN2(n, 15);
+}
+
+/* TVK_WIDE_HALF (2026-12-30): a half from a texture read or bound for an output keeps its 32 bits. The translator rounds
+ * it to 16 bits and back there as Metal would (fquantize2f16), two instructions a number: 16 of 94 in our own test
+ * shader. The arithmetic between already runs unrounded. Results can differ from Metal's in the last bit; off by default. */
+static bool
+tvk_wide_half(void)
+{
+   const char *mode = getenv("TVK_WIDE_HALF");
+   return mode && !strcmp(mode, "1");
+}
+
+static bool
+tvk_drop_half_rounding_instr(nir_builder *b, nir_alu_instr *alu, void *count)
+{
+   if (alu->op != nir_op_fquantize2f16)
+      return false;
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def_replace(&alu->def, nir_ssa_for_alu_src(b, alu, 0));
+   *(unsigned *)count += alu->def.num_components;
+   return true;
+}
+
+static void
+tvk_drop_half_rounding(nir_shader *nir)
+{
+   unsigned count = 0;
+   nir_shader_alu_pass(nir, tvk_drop_half_rounding_instr, nir_metadata_control_flow, &count);
+   /* a count only, never code: it says whether a shader had anything to gain */
+   if (count)
+      fprintf(stderr, "tesla: wide half: %u roundings left out\n", count);
+}
+
+uint8_t
+tvk_cache_abi(void)
+{
+   return (tvk_literal_fs() ? 2 | 4 : 2) | (tvk_wide_half() ? 8 : 0) | tvk_group_tex() << 4;
+}
+
+struct tvk_waiting { const nir_block *block; bool uses; };
+
+static bool
+tvk_src_is_pending(nir_src *src, void *data)
+{
+   struct tvk_waiting *w = data;
+   const nir_instr *from = nir_def_instr(src->ssa);
+   w->uses |= from->block == w->block && from->pass_flags;
+   return true;
+}
+
+static void
+tvk_place_held(struct util_dynarray *held, nir_cursor cursor, bool *progress)
+{
+   util_dynarray_foreach(held, nir_instr *, h) {
+      nir_instr_move(cursor, *h);
+      cursor = nir_after_instr(*h);
+      *progress = true;
+   }
+   util_dynarray_clear(held);
+}
+
+/* Holds back arithmetic on texture results until `limit` reads have started, or until something that is not
+ * arithmetic needs a result (a read at a computed place, an output, the end of the block). */
+static bool
+tvk_group_tex_reads(nir_shader *nir, unsigned limit)
+{
+   bool progress = false;
+   struct util_dynarray held = UTIL_DYNARRAY_INIT;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         unsigned started = 0;
+         nir_foreach_instr_safe(instr, block) {
+            instr->pass_flags = 0;
+            if (instr->type == nir_instr_type_phi)
+               continue;
+            struct tvk_waiting w = { block, false };
+            nir_foreach_src(instr, tvk_src_is_pending, &w);
+            const bool tex = instr->type == nir_instr_type_tex;
+            if (!tex && instr->type == nir_instr_type_alu && w.uses) {
+               instr->pass_flags = 1;
+               util_dynarray_append(&held, instr);
+               continue;
+            }
+            if (w.uses || instr->type == nir_instr_type_jump || (tex && started == limit)) {
+               tvk_place_held(&held, nir_before_instr(instr), &progress);
+               started = 0;
+            }
+            if (tex) {
+               instr->pass_flags = 1;
+               started++;
+            }
+         }
+         tvk_place_held(&held, nir_after_block_before_jump(block), &progress);
+      }
+      nir_progress(true, impl, nir_metadata_control_flow);
+   }
+   util_dynarray_fini(&held);
+   return progress;
+}
+
 static VkResult
 tvk_read_shader(struct vk_device *vk_dev, struct blob_reader *blob, unsigned fast,
                 const VkAllocationCallbacks *pAllocator, struct vk_shader **shader_out)
@@ -3156,6 +3265,10 @@ tvk_compile_variant(struct tvk_device *dev, struct vk_shader_compile_info *info,
    pi.type = stage;
    pi.target = pdev->chipset;
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_final_instr, nir_metadata_control_flow, NULL);
+   if (stage == MESA_SHADER_FRAGMENT && tvk_wide_half())
+      tvk_drop_half_rounding(nir);
+   if (stage == MESA_SHADER_FRAGMENT && tvk_group_tex())
+      tvk_group_tex_reads(nir, tvk_group_tex());
    pi.bin.nir = nir;
    pi.bin.smemSize = stage == MESA_SHADER_COMPUTE ? nir->info.shared_size + TVK_SHARED_BASE : 0;
    /* con memoria global (direcciones de buffer) alguna pasada del nivel 1 del codegen estropea los accesos (datos en

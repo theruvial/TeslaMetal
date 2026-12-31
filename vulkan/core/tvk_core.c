@@ -367,21 +367,23 @@ static void move_apply(struct tvk_client *c, struct tvk_object *o, int to_system
     move_note(c, o);
 }
 
-// Move cold pictures of this client to system memory until `target` bytes
-// have left the VRAM accounts or the per-create budget (4 victims) is spent.
-// Coldest first (largest age), ties broken by largest size. A victim is
+// Move one cold picture of this client to system memory, for a new one of `need` bytes.
+// Coldest first (largest age), ties broken by largest size, but a picture of
+// at least a quarter of `need` goes before any smaller one: the coldest were
+// 150 KiB icons while a window needed 3 MiB, so 60 windows used up every
+// create and WindowServer stopped (2026-12-30). A victim is
 // skipped when it would breach the system limit, with the same
 // underflow-safe comparison shape as the spill check in buffer_create.
 static uint32_t evict_cold(struct tvk_core *core, struct tvk_client *c, uint32_t client,
-                           uint64_t target) {
+                           uint64_t need) {
     // 60 windows filled the 128 MiB of system addresses as well as the arena, and WindowServer
     // stopped (2026-12-30). A moved picture keeps its own address, so it gets its own limit.
     const uint64_t limit = core->move_limit ? core->move_limit : core->system_limit;
     uint32_t moved = 0;
-    uint64_t freed = 0;
-    while (moved < 4 && freed < target) {
+    while (!moved) {
         struct tvk_object *best = 0;
         uint64_t best_age = 0;
+        int best_big = 0;
         for (uint32_t i = 0; i < core->object_count; i++) {
             struct tvk_object *o = &core->objects[i];
             // One refused picture ends the search, so one that can never move must not be chosen:
@@ -389,8 +391,11 @@ static uint32_t evict_cold(struct tvk_core *core, struct tvk_client *c, uint32_t
             if (o->client != client_index(core, c) || o->gpu_va < core->move_from || !move_candidate(c, o)) continue;
             if (o->size > limit || c->moved_used > limit - o->size) continue;
             uint64_t age = move_age(c, o);
-            if (!best || age > best_age || (age == best_age && o->size > best->size)) {
+            int big = o->size >= need / 4;
+            if (!best || big > best_big || (big == best_big &&
+                (age > best_age || (age == best_age && o->size > best->size)))) {
                 best = o;
+                best_big = big;
                 best_age = age;
             }
         }
@@ -398,7 +403,6 @@ static uint32_t evict_cold(struct tvk_core *core, struct tvk_client *c, uint32_t
         uint64_t cookie = 0, va = 0;
         if (core->ops->relocate(core->ctx, client, best->cookie, 1, &cookie, &va)) { core->moves_refused++; break; }
         core->moves_out++;
-        freed += best->size;
         move_apply(c, best, 1, cookie, va);
         moved++;
     }
@@ -468,9 +472,9 @@ static int buffer_create(struct tvk_core *core, struct tvk_client *c, uint32_t c
         // time, retrying the allocation after each: the back end, not the
         // core's accounts, knows when the request fits, and evicting to
         // an accounting target would move pictures that are hot. At most
-        // four victims per create; then today's spill path runs.
-        for (int attempt = 0; attempt < 4; attempt++) {
-            if (!evict_cold(core, c, client, 1)) break;
+        // sixteen victims per create; then today's spill path runs.
+        for (int attempt = 0; attempt < 16; attempt++) {
+            if (!evict_cold(core, c, client, size)) break;
             full = size > quota || c->vram_used > quota - size;
             if (full) continue; // the quota is still short; evict another
             rc = core->ops->alloc(core->ctx, client, size, q->align, q->domain, q->kind,

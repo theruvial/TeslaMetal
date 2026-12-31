@@ -32,17 +32,18 @@ enum {
     gIOFirstMatchNotification,gIOGeneralInterest,
     kIOMessageSystemWillSleep,kIOMessageSystemWillRestart,kIOMessageSystemWillPowerOff,
     THREAD_ABORTSAFE,THREAD_AWAKENED,kIODirectionOut,kIODirectionInOut,
-    kIOMapUnique=1,kIOMapInhibitCache=2,kIOMapAnywhere=4,kIOMapReadOnly=8,kIOMemoryKernelUserShared=32
+    kIOMapUnique=1,kIOMapInhibitCache=2,kIOMapAnywhere=4,kIOMapReadOnly=8,kIOMemoryKernelUserShared=32,kIOMapWriteCombineCache=64
 };
-static int recoveryArg,showArg;
+static int recoveryArg,showArg,fullArg,thermalWrites;
 static int directArg,consoleArg,consoleOK,directFlags,desktopArg;
 static int mbArg,mutateTail,wideReads,wideWrites;
+static int combined,failCombined,mixedTypes; // write-combining maps: made, refused on request, asked for wrongly
 static int scatterArg=-1;
 static int sysArg,importArg,pciCommand=6;
 static int boot,off,denyOpen,uid,unmaps,failMapping,opens,tasks,allocated;
 static task_t kernel_task=&boot,task=&uid;
 static unsigned pos;
-alignas(16) static char pool[16000000] /* bump-only fixture includes extra devices and larger page arrays; round 9: the move window slot table grows struct gpu by ~152 KiB per device (128 KiB of window slot records, ~24 KiB of per-object move fields) */;
+alignas(16) static char pool[96000000] /* bump-only fixture includes extra devices and larger page arrays; round 9: the move window slot table grows struct gpu by ~152 KiB per device (128 KiB of window slot records, ~24 KiB of per-object move fields) */;
 static uint64_t snapshot[184u<<17];
 static bool failSnapshot;
 static void *IOMalloc(size_t n){
@@ -61,6 +62,7 @@ void *operator new(size_t n){return IOMalloc(n);}
 void operator delete(void *p) noexcept {IOFree(p,0);}
 // "tvkdirect" and "tvkdesktop" share k[3]=='d'; k[4] separates them.
 static bool PE_parse_boot_argn(const char *k,int *v,unsigned){
+    if(k[3]=='f' && k[4]=='u') { *v=fullArg; return fullArg!=0; }
     if(k[3]=='f') { *v=showArg; return true; }
     if(k[3]=='s' && k[4]=='c') {
         if(scatterArg<0) return false;
@@ -78,7 +80,8 @@ static void task_deallocate(task_t){tasks--;}
 static int kauth_cred_get(){return uid;}
 static int kauth_cred_getuid(int v){return v;}
 // A deterministic, nonzero clock step detects missing duration accounting.
-static uint64_t mach_absolute_time(){static uint64_t t; return t+=73;}
+static uint64_t clockExtra; // a test may let seconds pass
+static uint64_t mach_absolute_time(){static uint64_t t; return (t+=73)+clockExtra;}
 static void absolutetime_to_nanoseconds(uint64_t v,uint64_t *p){*p=v;}
 static void nanoseconds_to_absolutetime(uint64_t v,uint64_t *p){*p=v;}
 alignas(8) static uint32_t regs[0x400000],frontWords[0x650000/4],arenaWords[184u<<18];
@@ -110,6 +113,7 @@ struct OSObject {
 };
 enum { kIORegistryIterateRecursively=1 };
 static int registryCase;
+static unsigned registryBusy; // so many walks end with a changed registry
 struct IORegistryIterator:OSObject {
     bool first=true;
     OSObject entry;
@@ -123,7 +127,7 @@ struct IORegistryIterator:OSObject {
         entry.mapper=registryCase==1;
         return &entry;
     }
-    bool isValid(){return registryCase!=2;}
+    bool isValid(){if(registryBusy){--registryBusy;return false;}return registryCase!=2;}
 };
 struct IOMemoryMap:OSObject {
     void *p;
@@ -139,6 +143,13 @@ struct IODeviceMemory:OSObject {
     size_t n=sizeof(regs);
     size_t getLength(){return n;}
     IOMemoryMap *map(int flags){
+        // One memory type a map, and only writable arena maps may combine: never registers or the screen.
+        if(!(flags & kIOMapWriteCombineCache)==!(flags & kIOMapInhibitCache)) ++mixedTypes;
+        if(flags & kIOMapWriteCombineCache){
+            if(p!=arenaWords || (flags & kIOMapReadOnly)) ++mixedTypes;
+            if(failCombined) return nullptr;
+            ++combined;
+        }
         if(p==arenaWords && n>=0x2000000){
             if(flags & kIOMapReadOnly) ++wideReads;
             else ++wideWrites;
@@ -363,12 +374,20 @@ static auto sleepAction=(IOReturn(*)(void*,void*,UInt32,IOService*,void*,vm_size
 static IONotifier *registerPrioritySleepWakeInterest(decltype(sleepAction) cb,void*,void*){
     sleepAction=cb;return new IONotifier;
 }
+struct IOTimerEventSource;
+static IOTimerEventSource *thermalTimer, *newestTimer, *deviceTimer; // the device's own is made just before the thermal one
 struct IOTimerEventSource:OSObject {
-    static IOTimerEventSource *timerEventSource(OSObject*,void(*)(OSObject*,IOTimerEventSource*)){
-        return new IOTimerEventSource;
+    OSObject *owner;
+    void (*action)(OSObject*,IOTimerEventSource*);
+    void fire(){action(owner,this);}
+    static IOTimerEventSource *timerEventSource(OSObject *o,void(*fn)(OSObject*,IOTimerEventSource*)){
+        auto t=new IOTimerEventSource;
+        t->owner=o; t->action=fn;
+        deviceTimer=newestTimer; newestTimer=t;
+        return t;
     }
     void cancelTimeout(){}
-    int setTimeoutMS(int){return 0;}
+    int setTimeoutUS(int us){if(us==1000000) thermalTimer=this; return 0;}
 };
 struct IOWorkLoop:OSObject {
     static IOWorkLoop *workLoop(){return new IOWorkLoop;}

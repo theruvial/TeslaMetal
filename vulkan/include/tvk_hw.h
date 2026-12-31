@@ -100,6 +100,7 @@ struct gpu {
  uint32_t refusals_logged; /* refusal lines emitted; hw/memory.c caps the total */
  void (*prepare_submit)(void *,const struct tvk_resolved_buffer *,uint32_t);
  uint64_t ref,pending,deadline;
+ uint64_t looked; /* when a running batch last had its registers read, 0 before the first time */
  uint32_t fence,first,shutdown;
  uint32_t recover, resets, binding_count, rebind, reset_failed;
  uint64_t reset_time[3];
