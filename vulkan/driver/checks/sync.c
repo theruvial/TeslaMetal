@@ -28,7 +28,8 @@ struct tvk_device {
    struct vk_device vk;
    tvk_dev_t fd;
    struct tvk_channel chan;
-   struct tvk_bo ring, code;
+   struct tvk_bo ring, big, *running, code, txc;
+   uint32_t txc_dirty;
    int code_lock;
    uint32_t ring_used, bda_count;
    int bda_lock;
@@ -61,7 +62,7 @@ struct vk_queue_submit {
 #define simple_mtx_unlock(m) assert(--*(m) == 0)
 #define list_for_each_entry(t,m,l,f) for (t *m = NULL; m; m = NULL)
 #define TVK_DEVICE_BO_COUNT 1
-#define tvk_device_bos(d,b) ((b)[0].bo = &(struct tvk_bo){0})
+#define tvk_device_bos(d,b) ((b)[0] = (struct tvk_submit_bo){&(d)->txc, false})
 #define align(x,n) (((x)+(n)-1)&~((n)-1))
 #define util_next_power_of_two(x) (x)
 
@@ -75,7 +76,7 @@ static void host_signal(void)
 static unsigned allocated, submitted, waited;
 static bool fail_wait, fail_unmap, reject, partial, long_push;
 static struct tvk_device *active;
-static unsigned expected_handle = 1, expected_bytes = 4;
+static unsigned expected_handle = 1, expected_bytes = 4, tables;
 static int tvk_run_cmd(struct tvk_device *, struct tvk_cmd_buffer *);
 int tvk_bo_new(tvk_dev_t fd, uint64_t size, uint32_t alignment, uint32_t domain,
                uint32_t mode, uint32_t flags, struct tvk_bo *bo)
@@ -110,8 +111,10 @@ int tvk_channel_submit_checked(struct tvk_channel *chan, const struct tvk_push_e
       assert(count == 2 && push[0].bytes == 0x7ffffc && push[1].bytes == 4);
       assert(push[1].offset == 0x7ffffc && push[1].bo == push[0].bo);
    } else assert(!chan->fd && count == 1 && push->bytes == expected_bytes);
+   for (uint32_t i = 0; i < n; i++) tables += bos[i].bo == &active->txc;
    if (reject) { reject = false; return -ENOSPC; }
    assert(!active->code.map && !active->code_lock);
+   if (n && bos[n-1].bo == &active->txc) n--;
    assert(n && bos[n-1].bo->handle == expected_handle && !bos[n-1].write);
    assert(waited == submitted && !fence.value && !timeline.value);
    if (wake && !submitted) assert(*(uint32_t *)active->ring.map == 42);
@@ -184,7 +187,7 @@ int main(int argc, char **argv)
       assert(t->wait_many(d,2,waits,0,11000000000ULL) == VK_TIMEOUT);
       assert(now == 11000000000ULL && !d->lost);
    } else {
-      assert(!tvk_ring_new(&dev,TVK_RING_SIZE));
+      assert(!tvk_ring_new(&dev,&dev.ring,TVK_RING_SIZE));
       if (!strcmp(argv[1], "test_long_push_continues_without_an_intermediate_fence")) {
          long_push = true;
          expected_handle = 2;
@@ -203,12 +206,38 @@ int main(int argc, char **argv)
          memset(index.map, 0xa5, expected_bytes);
          struct tvk_cmd_ib ib = {.bo=&index,.bytes=expected_bytes};
          assert(!tvk_device_run(&dev, NULL, 0, &ib, 1, NULL, 0));
-         assert(dev.ring.size >= expected_bytes && !memcmp(index.map,dev.ring.map,expected_bytes));
-         assert(allocated == 1 && submitted == 1 && waited == 1);
+         assert(dev.big.size >= expected_bytes && !memcmp(index.map,dev.big.map,expected_bytes));
+         assert(dev.ring.size == 65536 && allocated == 2 && submitted == 1 && waited == 1);
          tvk_bo_unmap(&index);
+      } else if (!strcmp(argv[1], "test_texture_tables_are_named_only_after_a_write")) {
+         uint32_t word = 42;
+         dev.txc.handle = 77;
+         dev.txc_dirty = 1;
+         assert(!tvk_device_run(&dev, &word, 4, NULL, 0, NULL, 0) && tables == 1 && !dev.txc_dirty);
+         assert(!tvk_device_run(&dev, &word, 4, NULL, 0, NULL, 0) && tables == 1);
+         dev.txc_dirty = 1;
+         reject = true; /* refused: the kernel may not have copied, so the next batch asks again */
+         assert(tvk_device_run(&dev, &word, 4, NULL, 0, NULL, 0) && tables == 2 && dev.txc_dirty);
+         assert(!tvk_device_run(&dev, &word, 4, NULL, 0, NULL, 0) && tables == 3 && !dev.txc_dirty);
       } else if (!strcmp(argv[1], "growth")) {
-         assert(!tvk_ring_new(&dev,2*TVK_RING_SIZE));
-         assert(allocated == 1);
+         assert(!tvk_ring_new(&dev,&dev.big,2*TVK_RING_SIZE));
+         assert(!tvk_ring_new(&dev,&dev.big,4*TVK_RING_SIZE));
+         assert(allocated == 2);
+      } else if (!strcmp(argv[1], "test_one_big_batch_leaves_the_next_ones_small")) {
+         /* small, big, small, bigger, small: each names and waits on its own ring */
+         const uint32_t sizes[] = {4, 65540, 65536, 131072, 4};
+         const unsigned handles[] = {1, 2, 1, 3, 1};
+         uint32_t *words = calloc(1, 131072);
+         assert(words);
+         for (unsigned i = 0; i < 5; i++) {
+            expected_bytes = sizes[i];
+            expected_handle = handles[i];
+            words[0] = 42 + i;
+            assert(!tvk_device_run(&dev, words, sizes[i], NULL, 0, NULL, 0));
+            assert(*(uint32_t *)(handles[i] == 1 ? &dev.ring : &dev.big)->map == 42 + i);
+            assert(dev.ring.size == 65536 && !dev.ring_used && waited == i + 1);
+         }
+         free(words);
       } else {
          dev.code.handle = 101;
          dev.code.size = 4096;
@@ -241,6 +270,7 @@ int main(int argc, char **argv)
          }
       }
       tvk_bo_free(0,&dev.ring);
+      if (dev.big.handle) tvk_bo_free(0,&dev.big);
    }
    return 0;
 }

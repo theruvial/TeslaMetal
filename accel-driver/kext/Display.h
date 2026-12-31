@@ -166,5 +166,6 @@ IOReturn tvkPhoto(uint64_t address);
 OSObject *tvkMakeSurface();
 OSObject *tvkMake2DContext();
 extern int tvkGive;
+extern int tvkLater;
 extern TVKDisplayPipe *tvkFirstPipe;
 void tvkPointerConnect(bool on); // the screen driver hands the pointer over, or not any more

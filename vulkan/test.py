@@ -44,6 +44,7 @@ with tempfile.TemporaryDirectory(dir=root) as tmp:
     run('review/check.py','--trace',trace)
 run('driver/test_sync.py')
 run('driver/test_bda.py')
+run('driver/test_names.py')
 run('driver/test_block_threads.py')
 run('vulkan-tests/tests.py')
 run('build-tools/build.py','--cross')

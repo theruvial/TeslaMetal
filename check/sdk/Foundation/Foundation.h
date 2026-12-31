@@ -173,7 +173,10 @@ typedef long dispatch_once_t;
 #define QOS_CLASS_DEFAULT 0x15
 dispatch_queue_t dispatch_get_main_queue(void);
 dispatch_queue_t dispatch_get_global_queue(long,unsigned long);
-dispatch_queue_t dispatch_queue_create(const char *,void *);
+typedef NSObject *dispatch_queue_attr_t;
+#define QOS_CLASS_USER_INTERACTIVE 0x21
+dispatch_queue_attr_t dispatch_queue_attr_make_with_qos_class(dispatch_queue_attr_t,unsigned,int);
+dispatch_queue_t dispatch_queue_create(const char *,dispatch_queue_attr_t);
 dispatch_data_t dispatch_data_create(const void *,size_t,dispatch_queue_t,dispatch_block_t);
 dispatch_data_t dispatch_data_create_map(dispatch_data_t,const void **,size_t *);
 size_t dispatch_data_get_size(dispatch_data_t);

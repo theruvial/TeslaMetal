@@ -54,6 +54,7 @@ static kern_return_t validateParents(kmod_info_t *, void *) {
         const int scan = argument("tvkscan"); // 1: the screen's memory. 2: and "yes, the mode is accelerator backed"
         tvkScan = tvkPipeLevel == 2 && (scan == 1 || scan == 2) ? scan : 0;
         tvkPresentMode = tvkPipeLevel == 2 && argument("tvkflip") == 1;
+        tvkLater = tvkPresentMode && argument("tvklater") == 1;
         if (tvkScan) IOLog("TVKAccel tvkscan=%d\n", tvkScan);
     }
     return KERN_SUCCESS;
@@ -175,6 +176,7 @@ public:
             __atomic_store_n(&tvkGive, step == 6, __ATOMIC_RELEASE);
             machine->display_mode_will_change(0); machine->display_mode_did_change(0);
             break;
+        case 8: case 9: __atomic_store_n(&tvkLater, step == 8 && tvkPresentMode, __ATOMIC_RELEASE); break;
         default: return kIOReturnBadArgument;
         }
         if (tvkFirstPipe) tvkFirstPipe->report("after");

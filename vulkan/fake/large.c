@@ -30,8 +30,8 @@ struct tvk_device {
    int vk;
    tvk_dev_t fd;
    struct tvk_channel chan;
-   struct tvk_bo ring, code;
-   uint32_t ring_used, bda_count;
+   struct tvk_bo ring, big, *running, code, txc;
+   uint32_t ring_used, bda_count, txc_dirty;
    bool run_global, run_global_write, restoring, published;
 };
 typedef int VkResult;
@@ -121,7 +121,7 @@ void test_large_draws_preserve_fifo_order(void) {
    assert(tvk_platform_enumerate(open_gpu,&d.fd)==1);
    assert(!tvk_channel_new(d.fd,&d.chan));
    assert(!tvk_channel_object_new(&d.chan,0xbeef5097,TVK_CLASS_3D));
-   assert(!tvk_ring_new(&d,TVK_RING_SIZE));
+   assert(!tvk_ring_new(&d,&d.ring,TVK_RING_SIZE));
    assert(!tvk_bo_new(d.fd,1280*800*4,4096,TVK_DOMAIN_VRAM,0,0,&target));
    assert(!tvk_bo_new(d.fd,16384,4096,TVK_DOMAIN_VRAM,0,0,&index));
    assert(!tvk_bo_map(d.fd,&index));
@@ -170,7 +170,9 @@ void test_large_draws_preserve_fifo_order(void) {
    }
    assert(!failures);
    tvk_channel_free(&d.chan);
+   assert(d.ring.size==TVK_RING_SIZE && d.big.size>TVK_RING_SIZE);
    tvk_bo_free(d.fd,&d.ring);
+   tvk_bo_free(d.fd,&d.big);
    tvk_bo_free(d.fd,&index);
    tvk_bo_free(d.fd,&target);
    tvk_platform_close(d.fd);

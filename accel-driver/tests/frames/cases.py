@@ -105,6 +105,11 @@ a_failed_show_never_requeues_an_older_locked_picture
 the_switch_waits_for_the_pause_between_two_pictures
 a_screen_that_refuses_a_switch_gets_no_more
 a_place_the_panel_has_just_left_is_not_drawn_into
+the_answer_comes_before_the_copy_and_no_picture_overtakes_another
+a_late_copy_that_fails_lets_go_and_off_means_copy_first
+a_late_copy_never_covers_a_swap_made_after_the_answer
+a_failing_late_copy_gives_way_to_the_next_picture
+a_failed_late_copy_is_tried_again
 """.split(),101):
         lib=load()
         result=lib.test(n)

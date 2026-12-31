@@ -110,7 +110,7 @@ tvk_cmd_free_owned(struct tvk_cmd_buffer *cmd)
    memset(&cmd->stat, 0, sizeof(cmd->stat));
    memset(&cmd->cond, 0, sizeof(cmd->cond));
    memset(&cmd->gen, 0, sizeof(cmd->gen));
-   cmd->usa_global = false;
+   cmd->usa_global = cmd->names = cmd->nameless = false;
    cmd->serialized_end = 0;
    cmd->global_write = false;
    cmd->upload = NULL;
@@ -191,6 +191,9 @@ tvk_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBegin
    tvk_cmd_reset(&cmd->vk, 0);
    const char *reuse = getenv("TVK_STATE_REUSE");
    cmd->reuse = (struct tvk_draw_cache){ .enabled = reuse && !strcmp(reuse, "1") };
+   const char *lazy = getenv("TVK_LAZY_FLUSH");
+   cmd->lazy.on = lazy && !strcmp(lazy, "1");
+   cmd->lazy.code = cmd->lazy.tables = false;
    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
    return VK_SUCCESS;
 }
@@ -218,9 +221,40 @@ tvk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer, const VkDependencyInfo *p
 {
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
    tvk_cmd_serialize(cmd);
+   cmd->lazy.code = false;
    /* Waiting alone leaves old texels in the texture cache. Same value as Mesa's
     * nv50 texture barrier. WindowServer samples its target mid-pass (2026-12-28). */
    tvk_cmd_1(cmd, TVK_SUBC_3D, NV50_3D_TEX_CACHE_CTL, 0x20);
+}
+
+/* Metal calls this for each buffer address a graphics draw gets, before the draw (2026-12-30). A batch that uses
+ * addresses otherwise names every addressable memory alive, and the kernel compares each of those, whole, with its
+ * last copy: about 2 MB for the desktop, though a draw reads a few KB. The caller keeps the memory until the batch
+ * is done. Compute can store through any address, so its batches still name everything (tvk_run_cmd). */
+PUBLIC void
+tvk_MetalNames1(VkCommandBuffer commandBuffer, uint64_t address)
+{
+   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   struct tvk_device *dev = tvk_cmd_device(cmd);
+   struct tvk_bo *bo = NULL;
+   simple_mtx_lock(&dev->bda_lock);
+   list_for_each_entry(struct tvk_device_memory, m, &dev->bda, bda_link) {
+      if (address >= m->bo.offset && address - m->bo.offset < m->bo.size) {
+         bo = &m->bo;
+         break;
+      }
+   }
+   simple_mtx_unlock(&dev->bda_lock);
+   if (!bo) {
+      cmd->nameless = true;
+      return;
+   }
+   cmd->names = true;
+   /* (two memories can share a handle, which the kernel takes only once) */
+   util_dynarray_foreach(&cmd->refs, struct tvk_submit_bo, r)
+      if (r->bo->handle == bo->handle)
+         return;
+   tvk_cmd_ref_bo(cmd, bo, false);
 }
 
 /* Only for the synthetic Metal host-read barrier. A write may become
@@ -248,6 +282,7 @@ tvk_MetalClose1(VkCommandBuffer commandBuffer)
 void
 tvk_cmd_m2mf_copy(struct tvk_cmd_buffer *cmd, uint64_t dst, uint64_t src, uint64_t size)
 {
+   cmd->lazy.code = false;
    while (size) {
       uint32_t bytes = MIN2(size, 1u << 17);
       uint32_t *p = tvk_cmd_space(cmd, 11);
@@ -662,6 +697,7 @@ tvk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseX, uint32_t base
                     uint32_t gx, uint32_t gy, uint32_t gz)
 {
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   cmd->lazy.code = false;
    if (!gx || !gy || !gz)
       return;
    if (gx > 65535 || gy > 65535 || gz > 65535 ||
@@ -699,6 +735,7 @@ VKAPI_ATTR void VKAPI_CALL
 tvk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer, VkDeviceSize offset)
 {
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   cmd->lazy.code = false;
    VK_FROM_HANDLE(tvk_buffer, buf, _buffer);
    if (!buf->mem || (offset & 3) || offset > buf->vk.size || buf->vk.size - offset < 12) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);

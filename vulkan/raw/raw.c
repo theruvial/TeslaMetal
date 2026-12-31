@@ -47,6 +47,57 @@ static int connect_gpu(struct test *t)
 #ifndef TVK_FAKE_IOKIT
 #include "clocks.h"
 #include <IOSurface/IOSurface.h>
+#include <unistd.h>
+
+/* tvk-raw --full state|2|1|0: 2 = divided by 4 (as found), 1 = by 2, 0 = not divided. */
+int raw_full(const char *action)
+{
+    struct test t={0};
+    struct tvk_full_req q={{TVK_MAGIC,TVK_ABI_VERSION,TVK_OP_FULL,sizeof(q),0},TVK_FULL_STATE,0};
+    struct tvk_full_reply reply={0};
+    if (action[0]>='0' && action[0]<='2' && !action[1]) q.action=(uint32_t)(action[0]-'0');
+    else if (strcmp(action,"state")) return 2;
+    uint64_t rc=UINT64_MAX;
+    int err=0;
+    /* The engine is asked between two submits, so a busy answer is normal while the desktop draws. */
+    for (int i=0;i<200;i++) {
+        memset(&t,0,sizeof(t));
+        err=connect_gpu(&t);
+        if (!err) {
+            err=tvk_io_call(t.dev,&q.h,&reply,sizeof(reply),&rc);
+            tvk_platform_close(t.dev);
+        }
+        if (err || rc!=(uint64_t)TVK_E_BUSY) break;
+        usleep(5000);
+    }
+    if (err || rc) {
+        fprintf(stderr,"divider request failed (io %d, status %llu)\n",err,(unsigned long long)rc);
+        return 1;
+    }
+    printf("divider field=%u tripped=%u seconds=%u degrees=%u\n",reply.field,reply.tripped,reply.seconds,reply.degrees);
+    return 0;
+}
+
+/* The thermal registers as they are, one line a call. Decoding is left to the reader: no public source names MCP89. */
+int raw_heat(void)
+{
+    struct test t={0};
+    struct gpu_status_heat s={0};
+    struct tvk_hdr h={TVK_MAGIC,TVK_ABI_VERSION,TVK_OP_STATUS,sizeof(h),0};
+    uint64_t rc=UINT64_MAX;
+    int err=connect_gpu(&t);
+    if (!err) {
+        err=tvk_io_call(t.dev,&h,&s,sizeof(s),&rc);
+        tvk_platform_close(t.dev);
+    }
+    if (err || rc || s.reg[0]!=0x20048) {
+        fprintf(stderr,"Thermal STATUS requires TVKGPU 1.3.26 (io %d, status %llu)\n",err,(unsigned long long)rc);
+        return 1;
+    }
+    for (unsigned i=0;i<TVK_HEAT_REGS;i++) printf("%05x=%08x ",s.reg[i],s.value[i]);
+    printf("\n");
+    return 0;
+}
 
 int raw_clocks(void)
 {

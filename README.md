@@ -19,24 +19,27 @@ The kernel extension checks requests and memory pages. It does **not** check the
 
 ## Which version this is
 
-This is kext **1.3.21** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2026-12-30).
+This is kext **1.3.27** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2026-12-30).
 
 What the private build of this code did on the test Mac:
 
 - **The GPU now draws the whole desktop.** WindowServer puts the picture together with our Metal layer, the chip copies it into one of four pictures in graphics memory, and the screen switches to it between two refreshes.
-- A plain window that moves all the time ran at about 53 to 56 pictures a second. A see-through one with blur ran at about 34. Before, with the processor doing the last part, it was about 22 and 20.
+- **The chip ran at a quarter of its speed, and now it doesn't.** On this Mac the thermal block divides the core and shader clocks by 4 all the time, though the chip is cool. What sets it isn't known, probably the firmware. `tvkfull=3` takes the divider out. The chip's own rated clocks don't change.
+- With the divider out, a window with blur that moves all the time ran at 54 to 58 pictures a second for 15 minutes, at 57 to 76 °C. With it, the same window ran at about 30. A plain window ran at about 57.
+- If the chip can't have all the system memory you asked for with `tvksys`, the driver logs an error and doesn't start. It used to go on with less, and WindowServer crashed.
 - No tearing was seen by eye with four pictures. With three it tore.
 - 60 windows of 1000x700 stayed open with `tvkmove=1`. Without it WindowServer crashed at about 43.
 - Our own small screen driver, TVKScreen, stands in for macOS's boot framebuffer.
 
 Not proven on the chip:
 
+- Hours of load, or a hot room, with the divider out. The driver puts it back at 85 °C, but the chip has never got that warm in a test.
 - Going back to the processor's path after a fault, and recovery from a stalled shader (`tvkrecover=1`). The chip was not made to fail. `tvkrecover` also doesn't save the page table of the `tvkmove` range.
-- Video. In an earlier version a YouTube video froze to one picture every 12 to 26 seconds. It hasn't been tried again.
+- Video. In an earlier version a YouTube video froze to one picture every 12 to 26 seconds. It hasn't been tried again with this version.
 - Several programs using the driver at once, a second screen, mode changes and system sleep.
 - Compute. Its tests passed on the test Mac at earlier private builds, not at this one.
 
-**This published copy itself hasn't been built or run on the Mac.** It passed the checks that run on a PC.
+**This published copy itself hasn't been run on the Mac.** Its kernel extension, test tool and accelerator add-on were built there, but not its Vulkan driver, Metal layer or screen driver. All of it passed the checks that run on a PC. The private build also starts straight into the driver's desktop. That part isn't here.
 
 We measured the spinning cube on the same MacBook7,1 with the older 1.3.3 on 2026-12-28, without a frame limit.
 
@@ -93,7 +96,7 @@ bash build-on-mac.sh live
 
 The kernel extension has no Apple developer signature. Loading it requires weaker System Integrity Protection settings. macOS may also ask for approval in Security & Privacy. **Keep a recovery boot entry with `tvkoff=1`.**
 
-Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.21 for a first install or upgrade 1.3.13. Check the loaded version after a restart.
+Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.27 for a first install or upgrade 1.3.21. Check the loaded version after a restart.
 
 The driver leaves the chip alone unless you set a level. By default only root can open it. The demos check for root too.
 
@@ -116,6 +119,9 @@ The driver leaves the chip alone unless you set a level. By default only root ca
 | `tvklate=1` | With `tvkflip=1`: leave a finished picture in graphics memory and write it to normal memory only when something else needs it |
 | `tvkmove=1` | When graphics memory is full, copy pictures nobody is using to normal memory, at the same address for shaders. Pictures the size of the screen stay |
 | `tvkmoveout=384` | How many MiB of normal memory `tvkmove` may use, up to 448 |
+| `tvklater=1` | With `tvkflip=1`: tell macOS a picture is done before the chip copies it for the screen. macOS can then start the next one about 1.8 ms sooner |
+| `tvkfull=3` | Take out the thermal clock divider once the chip has been below 80 °C for three seconds. It goes back at 85 °C until the chip has cooled down, before sleep, and until the next start if a reading makes no sense. Needs level 3 |
+| `tvkfull=1` | Only let root take the divider out by hand with `tvk-raw --full 1`, then `--full 0`. It goes back after 120 seconds, and `--full 2` puts it back at once |
 | `tvkoff=1` | Keep the driver off, whatever else is set |
 
 For the full tests use `tvkgpu=3 tvkmb=32 tvksys=64 tvkimport=1`. Leave the other switches off. Run these checks from the repo root. Stop at the first failure. Use a new output directory each time.
@@ -143,7 +149,24 @@ sudo env DYLD_INSERT_LIBRARIES="$PWD/build/libTVKMetalInsert.dylib" TVK_PRESENT=
 
 ## Experimental switches
 
-These are environment variables for programs that use the libraries. All are off unless set to `1`. They passed checks on a PC and gave no proven gain on the test Mac: `TVK_STATE_REUSE`, `TVK_PASS_TABLES`, `TVK_TILE32`, `TVK_LIGHT_SUBMIT`, `TVK_NORMALIZED_FS`, `TVK_LITERAL_FS`, `TVK_CONST_INDEX`, `TVK_NO_DRAW_TIMESTAMPS` (only matters in watch builds).
+These are environment variables for programs that use the libraries. All are off unless set to `1`. WindowServer's environment can't be set, so for WindowServer an empty file in the folder of the Metal library switches some of them on.
+
+| Variable | File for WindowServer | What it does |
+|---|---|---|
+| `TVK_INLINE_SUBMIT` | `inline-submit` | Submit a lone command on the thread that commits it |
+| `TVK_EARLY_FINISH` | `early-finish` | Wake waiting threads before the finished command is cleaned up |
+| `TVK_QUEUE_QOS` | `queue-qos` | Ask for a high priority for the two work queues |
+| `TVK_LITERAL_FS` | `literal-fs` | Build small fragment shaders that read constants at fixed places |
+| `TVK_NORMALIZED_FS` | `normalized-fs` | Leave out sampler checks where no bound sampler needs them |
+| `TVK_STATE_REUSE` | `state-reuse` | Don't send state the chip already has |
+| `TVK_LIGHT_SUBMIT` | `light-submit` | Do less work around each submit |
+| `TVK_GROUP_TEX=N` | `group-tex-N` | Start up to N (2 to 15) texture reads before using the first. 4 was best |
+| `TVK_LAZY_FLUSH` | `lazy-flush` | Flush the chip's caches only when something changed |
+| `TVK_WIDE_HALF` | `wide-half` | Keep `half` numbers at 32 bits. The last bit of a color can differ |
+
+The measured desktop above ran with all of these except `TVK_WIDE_HALF`. Most of their gains weren't measured one by one.
+
+These passed checks on a PC and gave no proven gain on the test Mac: `TVK_PASS_TABLES`, `TVK_TILE32`, `TVK_CONST_INDEX`, `TVK_NO_DRAW_TIMESTAMPS` (only matters in watch builds).
 
 The Metal layer is built with a retry that frees idle memory and tries again when a request fails. `TVK_PRESSURE=0 bash build-on-mac.sh metal` leaves it out.
 

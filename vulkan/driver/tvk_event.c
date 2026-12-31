@@ -110,6 +110,7 @@ tvk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount, const VkE
    /* Un evento que pone la CPU después de enviar no puede llegar a tiempo con envíos síncronos: la
     * espera se queda en ordenar lo anterior con lo siguiente */
    tvk_cmd_serialize(cmd);
+   cmd->lazy.code = false;
 }
 
 /* ---- Buffer views (texel buffers uniformes) ---- */

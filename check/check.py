@@ -189,7 +189,7 @@ def main():
                 allowed.update({'_sysctlbyname','_getprogname','_strstr','_OBJC_CLASS_$_MTLLinkedFunctions',
                     '_OBJC_CLASS_$_MTLFunctionStitchingInputNode','_OBJC_CLASS_$_MTLFunctionStitchingFunctionNode',
                     '_OBJC_CLASS_$_MTLFunctionStitchingAttributeAlwaysInline','_OBJC_CLASS_$_MTLFunctionStitchingGraph','_OBJC_CLASS_$_NSMutableDictionary'})
-                allowed.update({'_OBJC_CLASS_$_NSCondition','_dispatch_queue_create'})
+                allowed.update({'_OBJC_CLASS_$_NSCondition','_dispatch_queue_create','_dispatch_queue_attr_make_with_qos_class','_access'})
                 allowed.update("""
                     _IOSurfaceGetWidth _IOSurfaceGetHeight _IOSurfaceGetPlaneCount
                     _IOSurfaceGetBytesPerElement _IOSurfaceGetPixelFormat _IOSurfaceGetAllocSize

@@ -167,6 +167,7 @@ struct IOSurface {
     unsigned getBytesPerRow(){return pitch;}
     unsigned getPixelFormat(){return TVK_BGRA;}
     unsigned getSurfaceID(){return 3;}
+    int held=0; // counted by OSObject below, as the real declaration has no retain or release of its own
     IOMemoryDescriptor *getMemoryDescriptor(){return &frame;}
 } surface;
 
@@ -174,7 +175,10 @@ class TVKDisplayPipe;
 class IOAccelResource2;
 static bool offer;
 static unsigned lookups;
-struct OSObject {void release(){}};
+struct OSObject {
+    void retain(){if((void*)this==(void*)&surface)++surface.held;}
+    void release(){if((void*)this==(void*)&surface)--surface.held;}
+};
 static OSObject screenResource;
 bool tvkIsScanout(OSObject *o){return o==&screenResource;}
 
@@ -206,6 +210,7 @@ int IOService::callPlatformFunction(const OSSymbol*,bool,void *ptr,void*,void*,v
     checkUnlocked();
     auto q=static_cast<TVKPresent*>(ptr);
     if (!q || q->size!=sizeof *q) return kIOReturnUnsupported;
+    if (action==4 && q->action!=TVK_PRESENT_CLOSE) return kIOReturnBusy; // the chip driver is not ready for either path
     if (locks[1]) ++errors;
     if (q->action==TVK_PRESENT_SHOW) {
         ++callsShow;
@@ -553,6 +558,51 @@ static int scan(int n){
         CHECK(uint8_t(stored[slot][0])==11 || uint8_t(stored[slot][0])==12);
         break;
     }
+    case 120: { // the answer comes before the copy, the picture is held until it is done, and none overtakes another
+        tvkLater=1;
+        CHECK(!copyLater(&surface) && surface.held==1 && !callsShow && later.busy);
+        asleep=[](){laterWork(nullptr,nullptr);};
+        b[0]=8; CHECK(!copyLater(&surface) && callsShow==1 && surface.held==1 && sleeps==1);
+        asleep=nullptr; laterWork(nullptr,nullptr); flipWork(nullptr,nullptr);
+        CHECK(callsShow==2 && !surface.held && !later.busy && later.copied==2 && panelPixel(0,0)==8);
+        laterWork(nullptr,nullptr); CHECK(callsShow==2); // nothing waits: nothing happens
+        break;
+    }
+    case 121: // a failed copy is counted and lets go; switched off or stopped, the copy comes before the answer again
+        tvkLater=1; action=3;
+        CHECK(!copyLater(&surface)); laterWork(nullptr,nullptr);
+        CHECK(later.failed==1 && !surface.held && !later.busy && !reads);
+        action=1; tvkLater=0; callsShow=1; // however often the late copy was tried
+        CHECK(!copyLater(&surface) && callsShow==2 && !surface.held);
+        tvkLater=1; CHECK(!tvkPresentStop());
+        CHECK(!copyLater(&surface) && callsShow==2 && !surface.held && reads);
+        break;
+    case 122: { // a swap made after the answer is newer: the late copy never covers it, whether the worker has run or not
+        tvkLater=1;
+        CHECK(!copyLater(&surface));
+        a[0]=3; publish(A,a);
+        laterWork(nullptr,nullptr);
+        CHECK(!callsShow && screen[0]==3 && !surface.held && !later.busy);
+        CHECK(!copyLater(&surface));
+        a[0]=5; A.begin(a); A.end(); A.swap();
+        laterWork(nullptr,nullptr); show();
+        CHECK(!callsShow && screen[0]==5 && !surface.held);
+        break;
+    }
+    case 123: // a picture that keeps failing gives way to the next one, which is never refused
+        tvkLater=1; action=4;
+        CHECK(!copyLater(&surface));
+        asleep=[](){laterWork(nullptr,nullptr);};
+        sleeps=0;
+        CHECK(!copyLater(&surface) && sleeps<=200);
+        break;
+    case 124: // the last picture before the desktop goes still is tried again after a failure
+        tvkLater=1; action=3;
+        CHECK(!copyLater(&surface));
+        asleep=[](){action=1;};
+        laterWork(nullptr,nullptr);
+        CHECK(later.copied==1 && !later.failed && !surface.held && !later.busy);
+        break;
     case 118: // a screen that does not take a switch: no more of them
         stuck=true;
         CHECK(!copyPicture(&surface)); flipWork(nullptr,nullptr); CHECK(disabled);

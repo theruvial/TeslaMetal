@@ -126,6 +126,7 @@ static struct {
     thread_call_t worker;
     task_t owner; // retained owner; fallback holds its own temporary reference
     uint64_t epoch, next, history, displayedHistory;
+    uint64_t swaps; // locked pictures and strokes taken so far: a late copy (laterWork) is older than any after its answer
     TVKSlot slots[TVK_SLOTS];
     TVKDamage unpainted, outgoing;
     // Only strokes after a matching full lock need replay at its swap.
@@ -720,6 +721,7 @@ void tvkPaintStroke(TVKCapture &c) {
     frames.outgoing.add(changed);
     frames.latest = to;
     frames.again = true;
+    ++frames.swaps;
     IOLockUnlock(frames.lock);
     static TVKBurst burst;
     if (tvkBurst(&burst, 3))
@@ -761,6 +763,7 @@ void tvkShow(TVKCapture &c) {
         frames.latest = i;
         frames.locked = true;
         frames.again = true;
+        ++frames.swaps;
         break;
     }
     const bool enter = frames.again && !frames.busy;
@@ -1060,7 +1063,8 @@ static void rememberShown(uint32_t number) {
     shown[next++ % 8] = number;
     if (tvkNode) tvkNode->setProperty("TVKShown", shown, sizeof(shown));
 }
-static IOReturn copyPicture(IOSurface *s) {
+// answered: frames.swaps when macOS got its answer for this picture, or ~0 if it has none yet.
+static IOReturn copyPicture(IOSurface *s, uint64_t answered = ~0ull) {
     if (!frames.lock) return kIOReturnNotReady;
     rememberShown(s->getSurfaceID());
     IOLockLock(frames.lock);
@@ -1075,6 +1079,10 @@ static IOReturn copyPicture(IOSurface *s) {
         IOLockUnlock(frames.lock);
         dropped("collision");
         return kIOReturnBusy;
+    }
+    if (answered != ~0ull && answered != frames.swaps) { // a newer one was swapped since: its worker shows it
+        IOLockUnlock(frames.lock);
+        return kIOReturnSuccess;
     }
     frames.busy = true;
     if (frames.trial && trialExpired()) frames.trial = 0;
@@ -1208,6 +1216,69 @@ static IOReturn stagePicture(IOSurface *s, uint64_t epoch, bool fallback, unsign
     IOLockUnlock(panelLock);
     pictureSpeed(began, staged, true, rows);
     return result;
+}
+
+// tvklater=1, or poke 8 and 9: macOS gets its answer before the picture is copied to the screen (2026-12-30). It starts its
+// next picture only after the answer. With the 1.8 ms of the copy in front of it, a picture had to be ready 14.3 ms after
+// the refresh, and those with effects were not. One picture at a time: the next transaction waits for the one before,
+// so none overtakes another. A picture that was drawn over meanwhile is refused by TVKGPU, not shown half done.
+int tvkLater;
+static struct { IOLock *lock; thread_call_t call; IOSurface *picture; bool busy, wanted; uint64_t swaps; unsigned copied, failed; } later;
+// wanted: someone waits for the copy to end, so a failing one is not tried again.
+static bool laterWanted() {
+    IOLockLock(later.lock);
+    const bool wanted = later.wanted;
+    IOLockUnlock(later.lock);
+    return wanted;
+}
+static void laterWork(thread_call_param_t, thread_call_param_t) {
+    IOLockLock(later.lock);
+    IOSurface *s = later.picture;
+    later.picture = nullptr;
+    const uint64_t answered = later.swaps;
+    IOLockUnlock(later.lock);
+    if (!s) return;
+    IOReturn rc = copyPicture(s, answered);
+    // macOS was told it worked and may send nothing more: try again, unless the next picture is already here.
+    for (unsigned i = 0; rc != kIOReturnSuccess && i < 8 && !laterWanted(); ++i) { IOSleep(16); rc = copyPicture(s, answered); }
+    reinterpret_cast<OSObject *>(s)->release();
+    IOLockLock(later.lock);
+    ++(rc == kIOReturnSuccess ? later.copied : later.failed);
+    if (rc != kIOReturnSuccess && later.failed <= 8) IOLog("TVKAccel later: a picture was not shown, 0x%x, %u of %u\n", rc, later.failed, later.copied + later.failed);
+    later.busy = false;
+    IOLockUnlock(later.lock);
+}
+// Also when it is off: a copy that has begun ends first.
+static bool laterIdle() {
+    if (!later.lock) return true;
+    for (unsigned i = 0; ; ++i) {
+        IOLockLock(later.lock);
+        const bool busy = later.busy;
+        if (busy) later.wanted = true;
+        IOLockUnlock(later.lock);
+        // One try can take 40 ms for the display and 150 for the chip, more than 200 with the sleeps' own lateness.
+        if (!busy || i >= 600) return !busy;
+        IOSleep(1);
+    }
+}
+static IOReturn copyLater(IOSurface *s) { // transactions come one at a time
+    if (!laterIdle()) return kIOReturnBusy;
+    if (!__atomic_load_n(&tvkLater, __ATOMIC_ACQUIRE) || !tvkPresentReady()) return copyPicture(s);
+    if (!later.lock) later.lock = IOLockAlloc();
+    if (!later.call) later.call = thread_call_allocate(laterWork, nullptr);
+    if (!later.lock || !later.call) return copyPicture(s);
+    IOLockLock(frames.lock);
+    const uint64_t swaps = frames.swaps;
+    IOLockUnlock(frames.lock);
+    IOLockLock(later.lock);
+    later.swaps = swaps;
+    later.wanted = false;
+    reinterpret_cast<OSObject *>(s)->retain();
+    later.picture = s;
+    later.busy = true;
+    IOLockUnlock(later.lock);
+    thread_call_enter(later.call);
+    return kIOReturnSuccess;
 }
 
 // A composed frame under tvkscan=1. A surface still changing is read again. Whatever fails is owed.
@@ -1362,7 +1433,7 @@ IOReturn TVKDisplayPipe::copyFrame(IOAccelDisplayPipeTransaction2 *txn) {
         if (rc != kIOReturnSuccess) return rc;
     }
     IOSurface *s = txn->getPlaneIOSurface(0, 0);
-    if (!scanning()) return s ? copyPicture(s) : kIOReturnSuccess; // a gamma or options change carries no picture
+    if (!scanning()) return s ? copyLater(s) : kIOReturnSuccess; // a gamma or options change carries no picture
     const IOReturn result = s ? copyScanned(s) : planeWithout(txn->getPlaneResource(0, 0));
     countTransactions();
     return result;

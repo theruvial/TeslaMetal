@@ -98,8 +98,7 @@ tvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
    if (note && build_id_length(note) >= VK_UUID_SIZE)
       memcpy(instance->driver_build_sha, build_id_data(note), VK_UUID_SIZE);
 
-   /* Cache ABI 2 includes an optional direct constant variant. */
-   instance->driver_build_sha[0] ^= 2;
+   instance->driver_build_sha[0] ^= tvk_cache_abi();
    *pInstance = tvk_instance_to_handle(instance);
    return VK_SUCCESS;
 }

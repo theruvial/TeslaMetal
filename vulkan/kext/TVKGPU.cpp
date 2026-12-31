@@ -1,5 +1,6 @@
 // TVKGPU for the measured MCP89. One sleepable lock protects core, mappings,
-// chip access and the workloop timer. No client controls the level or BAR.
+// chip access and the completion timer. Only the opt-in thermal monitor
+// uses a separate lock and loop, independent of submission and retirement.
 #ifdef TVK_OFFLINE
 #include "standins.h"
 #else
@@ -26,7 +27,7 @@
 extern "C" {
 extern kern_return_t _start(kmod_info_t *, void *);
 extern kern_return_t _stop(kmod_info_t *, void *);
-KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.21", _start, _stop);
+KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.27", _start, _stop);
 __private_extern__ kmod_start_func_t *_realmain = nullptr;
 __private_extern__ kmod_stop_func_t *_antimain = nullptr;
 __private_extern__ int _kext_apple_cc = __APPLE_CC__;
@@ -54,22 +55,27 @@ static uint64_t clockNS(void *) {
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns;
 }
+// How often a running batch is looked at. There is no completion interrupt: at 1 ms every batch was noticed up to
+// 1 ms late, and WindowServer waits for each of the four batches of a picture in turn (2026-12-30).
+enum { TICK_US = 100 };
 static void pauseUS(void *, uint32_t us) {
     if (us >= 1000) IOSleep(us / 1000);
     if (us % 1000) IODelay(us % 1000);
 }
-static IOMemoryMap *mapping(IODeviceMemory *range, bool writable, uint64_t bytes) {
+static IOMemoryMap *mapping(IODeviceMemory *range, bool writable, uint64_t bytes, bool combine = false) {
     if (!range || range->getLength() < bytes) return nullptr;
-    auto m = range->map(kIOMapUnique | kIOMapInhibitCache | (writable ? 0 : kIOMapReadOnly));
+    auto m = range->map(kIOMapUnique | (combine ? kIOMapWriteCombineCache : kIOMapInhibitCache) |
+                        (writable ? 0 : kIOMapReadOnly));
     if (m && (!m->getVirtualAddress() || m->getLength() < bytes)) {
         m->release();
         return nullptr;
     }
     return m;
 }
-static IOMemoryMap *physical(uint32_t offset, uint32_t length, bool writable) {
+static IOMemoryMap *physical(uint32_t offset, uint32_t length, bool writable, bool combine = false) {
     auto range = IODeviceMemory::withRange(GPU_PHYS + offset, length);
-    auto m = mapping(range, writable, length);
+    auto m = mapping(range, writable, length, combine);
+    if (!m && combine) m = mapping(range, writable, length);
     if (range) range->release();
     return m;
 }
@@ -88,6 +94,14 @@ static uint32_t readReg(void *c, uint32_t a) {
 static void writeReg(void *c, uint32_t a, uint32_t v) {
     auto m = static_cast<Apertures *>(c);
     if ((a & 3) || a >= 0x1000000 || !m->bar || m->level < 2) return;
+    // Arena stores may still sit in a write-combining buffer. A register can start the chip, so they go first.
+    __sync_synchronize();
+#ifdef TVK_OFFLINE
+    if (a >= 0x20000 && a < 0x21000) {
+        if (a != 0x20064) __builtin_trap();
+        ++thermalWrites;
+    }
+#endif
     words(m->bar)[a / 4] = v;
     __sync_synchronize();
 }
@@ -159,6 +173,7 @@ static int moveCopy(void *ctx, uint32_t stolen, gpu_system *entry, uint32_t off,
         return -1;
     auto raw = reinterpret_cast<volatile uint64_t *>(words(m->arena) + (stolen - GPU_BASE) / 4);
     auto sys = static_cast<uint64_t *>(buffer->getBytesNoCopy()) + off / 8;
+    __sync_synchronize(); // no arena read ahead of the register reads that found the chip idle
     if (toSystem)
         for (uint32_t i = 0; i < TVK_PAGE_SIZE / 8; i++) sys[i] = raw[i];
     else
@@ -199,6 +214,25 @@ class TVKGPU : public IOService, public Apertures {
     IODeviceMemory *barRange = nullptr;
     IOWorkLoop *loop = nullptr;
     IOTimerEventSource *timer = nullptr;
+    IOLock *heatLock = nullptr;
+    IOWorkLoop *heatLoop = nullptr;
+    IOTimerEventSource *heatTimer = nullptr;
+    bool heatAttached = false, fullActive = false, tripped = false;
+    bool heatParked = false;
+    bool always = false;  // tvkfull=3
+    bool hot = false;     // put back for plain heat, with everything else in order
+    uint32_t calm = 0;    // looks in a row that were cool enough
+    uint32_t seconds = 0; // left before the slowdown comes back by itself
+    static void monitor(OSObject *, IOTimerEventSource *);
+    bool divider(uint32_t);
+    bool cool(uint32_t);
+    int stepFull(uint32_t);
+    void keepLifted();
+    uint64_t nextLook = 0;
+    void restoreFull();
+    void suspendFull();
+    void wakeFull();
+    int controlFull(unsigned, tvk_full_reply *);
     IONotifier *power = nullptr, *displayMatch = nullptr, *displayPower = nullptr;
     bool sleeping = false, parked = false, dark = false;
     uint64_t resumeRef = 0;
@@ -296,20 +330,32 @@ OSDefineMetaClassAndStructors(TVKGPUClient, IOUserClient)
 // Reject even an apparently identity-mapped command if the service plane
 // contains a DMA mapper. A changing registry is inconclusive. This conservative
 // check can also reject mappers serving unrelated devices.
+// So look again instead of giving up: on 2026-12-30 the input drivers were still
+// attaching at start, one inconclusive walk refused all system memory, and the
+// desktop came up with 32 MiB and crashed.
 static bool mapperAbsent() {
-    auto it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively);
-    if (!it) return false;
-    bool ok = false;
-    while (auto entry = it->getNextObject()) {
-        if (entry->metaCast("IOMapper")) {
-            it->release();
-            return false;
+    for (unsigned attempt = 0; attempt < 200; ++attempt) {
+        if (attempt) IOSleep(5);
+        auto it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively);
+        if (!it) return false;
+        bool any = false;
+        while (auto entry = it->getNextObject()) {
+            if (entry->metaCast("IOMapper")) {
+                it->release();
+                IOLog("TVKGPU: a DMA mapper is present\n");
+                return false;
+            }
+            any = true;
         }
-        ok = true;
+        bool still = it->isValid();
+        it->release();
+        if (any && still) {
+            if (attempt) IOLog("TVKGPU: device registry settled after %u more looks\n", attempt);
+            return true;
+        }
     }
-    ok = ok && it->isValid();
-    it->release();
-    return ok;
+    IOLog("TVKGPU: device registry kept changing for a second, no DMA to system memory\n");
+    return false;
 }
 
 // Null unless the chip and the machine can do DMA to plain physical pages now.
@@ -483,7 +529,11 @@ int TVKGPU::safe(void *ctx) {
         s->arena->release();
         s->arena = nullptr;
     }
-    if (!s->arena) s->arena = physical(GPU_BASE, bytes, !wide);
+    // Stores to the arena are combined (2026-12-30): uncached, every changed word of a batch and every word of a new
+    // picture's clear was a bus transaction of its own. The chip sees them after the barrier in writeReg. Not beside
+    // tvkdirect=1: a program's own uncached mapping of the same pages must not meet a second memory type.
+    const bool combine = !s->allowDirect;
+    if (!s->arena) s->arena = physical(GPU_BASE, bytes, !wide, !wide && combine);
     if (!s->front || !s->arena || bus == ~0u) return refuse("memory mapping or bus status", bus);
     unsigned cause = scanout::display(d, s->observed);
     if (cause && cause != scanout::UnknownBase) {
@@ -517,7 +567,7 @@ int TVKGPU::safe(void *ctx) {
     if (after == ~0u || ((after & ~bus) & 8)) return refuse("new bus fault", after);
     if (wide) {
         s->arena->release();
-        s->arena = physical(GPU_BASE, bytes, true);
+        s->arena = physical(GPU_BASE, bytes, true, combine);
         if (!s->arena) return refuse("wider arena writable mapping", bytes);
     }
     if (changed) s->observed = true;
@@ -570,6 +620,7 @@ uint64_t TVKGPU::transfer(Shadow *s, bool upload) {
         // Page-aligned stolen RAM, never MMIO. One scalar 64-bit read per
         // pair of pixels. Do not touch SIMD/FPU state inside the kernel.
         bytes = s->grant.size;
+        __sync_synchronize(); // combined memory may be read early, so not before the chip was seen idle
         auto src = reinterpret_cast<volatile const uint64_t *>(vram);
         for (size_t k = 0; k < bytes / 8; ++k) {
             uint64_t pair = src[k];
@@ -620,8 +671,157 @@ void TVKGPU::prepare(void *ctx, const tvk_resolved_buffer *buffers, uint32_t cou
     stats.upload_ns = clockNS(nullptr) - start;
 }
 
+// The firmware leaves the graphics core divided by 4 (2026-12-30: 0x20048=0x2200,
+// 0x20064=0x40400002). tvkfull=1 only allows the run-time request: a release lasts
+// FULL_SECONDS unless it is asked for again, and heat puts it back until the next start.
+// tvkfull=3 lifts it by itself, in the same two steps, whenever the chip has been cooler
+// than FULL_ASK_BELOW for FULL_CALM looks (she reads 84 C right after a start), and
+// heat puts it back until she has cooled down. Any other reason to put it back (a
+// sensor that makes no sense, a limiter of the chip) holds until the next start. Voltage and clocks are never touched.
+// Only heatLock protects the field and the timer's MMIO lifetime.
+// Power and control paths take the device lock first. The monitor never
+// touches that lock, polls a fence, or schedules work on the submit loop.
+enum { FULL_SECONDS = 120, FULL_ASK_BELOW = 80, FULL_TRIP = 85, FULL_CALM = 3 };
+
+bool TVKGPU::divider(uint32_t field) {
+    uint32_t old = rd(g,0x20064);
+    if (old == ~0u) return false;
+    uint32_t next = (old & ~7u) | field;
+    if (next != old) wr(g,0x20064,next);
+    uint32_t value = rd(g,0x20064);
+    IOLog("TVKGPU: core divider 20064 %08x -> %08x, 20048 %08x, %u C\n",
+          old,value,rd(g,0x20048),rd(g,0x20400));
+    return value == next;
+}
+
+void TVKGPU::restoreFull() {
+    if (!fullActive) return;
+    if (identity() && rd(g,0)==g->s.boot0 && divider(TVK_FULL_BACK)) {
+        fullActive = false;
+        seconds = 0;
+    } else {
+        tripped = true;
+        IOLog("TVKGPU: core divider not confirmed back\n");
+    }
+}
+
+// The sensor must already be on, we never set it up. The chip's own critical
+// threshold must be plausible too, because it is the protection behind ours.
+bool TVKGPU::cool(uint32_t most) {
+    uint32_t sensor = rd(g,0x20008), degrees = rd(g,0x20400), critical = rd(g,0x20480),
+             status = rd(g,0x20048);
+    if (critical < most + 10 && critical >= 60) most = critical - 10;
+    if ((sensor & 0x80008000) == 0x80000000 && degrees >= 15 && degrees < most &&
+        critical >= 60 && critical <= 130 && status != ~0u && !(status & 0x900)) return true;
+    IOLog("TVKGPU: core divider refused: 20400=%08x 20480=%08x 20008=%08x 20048=%08x limit %u\n",
+          degrees,critical,sensor,status,most);
+    return false;
+}
+
+void TVKGPU::monitor(OSObject *owner, IOTimerEventSource *) {
+    auto s = static_cast<TVKGPU *>(owner);
+    IOLockLock(s->heatLock);
+    if (s->fullActive && !s->heatParked) {
+        if (!s->identity() || rd(s->g,0)!=s->g->s.boot0) {
+            s->tripped = true;
+            IOLog("TVKGPU: core divider: lost device access\n");
+        } else {
+            if (!s->tripped && !s->cool(FULL_TRIP)) {
+                const uint32_t degrees = rd(s->g,0x20400);
+                s->tripped = true;
+                // The same checks with a wider limit: does only the temperature stand in the way?
+                s->hot = degrees >= FULL_ASK_BELOW - 10 && s->cool(130);
+            }
+            if (s->tripped || (!s->always && s->seconds <= 1)) s->restoreFull();
+            else if (!s->always) --s->seconds;
+            // Without the next look there is no guard, so do not stay released.
+            if (s->fullActive && s->heatTimer->setTimeoutUS(1000000)) s->restoreFull();
+        }
+    }
+    IOLockUnlock(s->heatLock);
+}
+
+// Called with the device lock held from the ordinary once-in-a-while tick, because a step
+// needs the engine idle between submits. A busy engine only means: next time.
+void TVKGPU::keepLifted() {
+    if (!heatAttached || !always || g->s.lost || g->shutdown || g->pending) return;
+    const uint64_t now = clockNS(nullptr);
+    if (now < nextLook) return;
+    nextLook = now + 1000000000ull;
+    IOLockLock(heatLock);
+    const uint32_t field = heatParked ? 0u : rd(g,0x20064) & 7;
+    if (field && field <= TVK_FULL_BACK && (!tripped || (hot && !fullActive))) {
+        const uint32_t degrees = rd(g,0x20400);
+        calm = degrees >= 15 && degrees < FULL_ASK_BELOW ? calm + 1 : 0;
+        if (calm >= FULL_CALM) {
+            tripped = hot = false; // it has cooled down; cool() still decides
+            const int rc = stepFull(field - 1);
+            if (rc && rc != TVK_E_BUSY) calm = 0;
+        }
+    }
+    IOLockUnlock(heatLock);
+}
+
+// One step at a time: 2 to 1, 1 to 0. Only between submits, with the engine idle or off.
+int TVKGPU::stepFull(uint32_t field) {
+    if (tripped || heatParked || !identity() || !alone() ||
+        rd(g,0)!=g->s.boot0 || !scanout::boundsOK(g)) return TVK_E_DEVICE;
+    uint32_t now = rd(g,0x20064) & 7;
+    if (now > TVK_FULL_BACK || now > field + 1 || now < field) return TVK_E_INVALID;
+    if (g->pending) return TVK_E_BUSY;
+    if (now != field) {
+        // hw/chip.c preflight signature: never touch GR status when it is unpowered.
+        uint32_t mc = rd(g,0x200);
+        if (rd(g,0x1540)!=0xf7030003) return TVK_E_DEVICE;
+        if (!g->s.up) {
+            if (mc != 0xc0912111 || (rd(g,0x2500)&1)) return TVK_E_BUSY;
+        } else if ((mc & 0x201000)!=0x201000 || rd(g,0x400380) || rd(g,0x400384) ||
+                   rd(g,0x400388) || rd(g,0x400700)) return TVK_E_BUSY;
+    }
+    if (!cool(FULL_ASK_BELOW)) return TVK_E_DEVICE;
+    fullActive = true;
+    seconds = FULL_SECONDS;
+    if (!heatTimer->setTimeoutUS(1000000) && (now == field || divider(field))) return TVK_OK;
+    tripped = true;
+    restoreFull();
+    return TVK_E_DEVICE;
+}
+
+void TVKGPU::suspendFull() {
+    if (!heatAttached || heatParked) return;
+    IOLockLock(heatLock);
+    restoreFull();
+    heatParked = true;
+    calm = 0;
+    IOLockUnlock(heatLock);
+}
+
+// Never released again by itself: that takes a new request.
+void TVKGPU::wakeFull() {
+    if (!heatAttached || !heatParked || sleeping || !online || g->s.lost) return;
+    IOLockLock(heatLock);
+    heatParked = false;
+    restoreFull(); // only if the way back was not confirmed before
+    IOLockUnlock(heatLock);
+}
+
+int TVKGPU::controlFull(unsigned action, tvk_full_reply *reply) {
+    if (!heatAttached) return TVK_E_PERM;
+    if (g->s.lost || g->shutdown || heatParked) return TVK_E_DEVICE;
+    IOLockLock(heatLock);
+    int rc = TVK_OK;
+    if (action == TVK_FULL_BACK) {
+        restoreFull();
+        if (fullActive) rc = TVK_E_DEVICE;
+    } else if (action != TVK_FULL_STATE) rc = stepFull(action);
+    *reply = {rd(g,0x20064) & 7,tripped,seconds,rd(g,0x20400)};
+    IOLockUnlock(heatLock);
+    return rc;
+}
+
 void TVKGPU::keepLost() {
     if (g->s.lost && !pinned) {
+        suspendFull();
         // Hardware may still DMA. Keep this instance and its reservations until reboot.
         pinned = true;
         retain();
@@ -781,9 +981,10 @@ void TVKGPU::tick(OSObject *owner, IOTimerEventSource *source) {
     IOLockLock(s->lock);
     if (s->online && s->g->pending) {
         s->finish(false);
-        if (s->g->pending && !s->g->s.lost && source->setTimeoutMS(1))
+        if (s->g->pending && !s->g->s.lost && source->setTimeoutUS(TICK_US))
             s->finish(true);
     }
+    if (s->online) s->keepLifted();
     IOLockUnlock(s->lock);
 }
 
@@ -804,9 +1005,10 @@ bool TVKGPU::checkVM(bool compare) {
 }
 
 void TVKGPU::park() {
-    if (parked || !g->s.up || g->s.lost) return;
-    finish(true); // retire and merge under the same lock as the timer
-    if (g->s.lost) return;
+    if (parked || g->s.lost) return;
+    if (g->s.up) finish(true); // retire and merge under the same lock as the timer
+    suspendFull();
+    if (!g->s.up || g->s.lost) return;
     if (g->show_slots) settleAll();
     resumeRef = g->s.bound ? g->ref : 0;
     if ((resumeRef && !gpu_channel_stop(g, resumeRef)) || gpu_down(g)) {
@@ -821,7 +1023,11 @@ void TVKGPU::park() {
 }
 
 void TVKGPU::resume() {
-    if (!parked || sleeping) return;
+    if (sleeping) return;
+    if (!parked) {
+        wakeFull();
+        return;
+    }
     parked = false;
     // No access through a stale mapping after an ownership refusal.
     bool ok = !g->s.lost && identity() && alone() && rd(g,0)==g->s.boot0 &&
@@ -835,6 +1041,7 @@ void TVKGPU::resume() {
         keepLost();
     } else {
         g->rebind = resumeRef != 0;
+        wakeFull();
         IOLog("TVKGPU: resumed, active %u rebind %u\n", g->s.active, g->rebind);
     }
     if (deferredClose) {
@@ -895,6 +1102,10 @@ void TVKGPU::halt() {
     IOLockLock(lock);
     if (online) {
         online = false;
+        if (heatAttached && !heatParked) {
+            finish(true);
+            suspendFull();
+        }
         if (!g->s.active) releasePictures();
         if (parked) { parked = false; g->s.lost = 1; }
         if (g->s.active) closeID(g->s.active);
@@ -1010,15 +1221,19 @@ bool TVKGPU::start(IOService *provider) {
                     desktopImport = import == 2 && allowDesktop;
                     IOLog("TVKGPU: import of caller memory enabled%s\n", desktopImport ? ", WindowServer included" : "");
                 }
-            } else IOLog("TVKGPU: tvksys=%d refused, arena only\n", sys);
+            } else {
+                // 2026-12-30: rather fail loudly than run a desktop on less memory than asked for.
+                IOLog("TVKGPU: ERROR, tvksys=%d refused. NOT STARTING without the memory asked for\n", sys);
+                ok = false;
+            }
         }
         if (ok && level == 3 && allowDesktop && !allowConsole && arg("tvkflip") == 1 && !gpu_show_enable(g)) {
             enabled = true;
             IOLog("TVKGPU: the chip copies finished pictures for the screen, %u places\n", g->show_slots);
         }
         if (ok && arenaEnd != g->limit) {
-            arenaEnd = g->limit;
-            IOLog("TVKGPU: tvkmb=%d needs the full tvksys table, using 32 MiB\n", mb);
+            IOLog("TVKGPU: ERROR, tvkmb=%d needs the full tvksys table. NOT STARTING without the memory asked for\n", mb);
+            ok = false;
         }
         IOLockUnlock(lock);
         if (ok) loop = IOWorkLoop::workLoop();
@@ -1037,6 +1252,20 @@ bool TVKGPU::start(IOService *provider) {
                     if (match) displayMatch = addMatchingNotification(gIOFirstMatchNotification,
                         match,foundDisplay,this,nullptr);
                     if (!displayMatch) IOLog("TVKGPU: display power match failed\n");
+                }
+                const int full = arg("tvkfull");
+                if (level == 3 && (full == 1 || full == 3)) {
+                    IOLockLock(lock);
+                    // Allows the run-time request, writes nothing. Only for the state it was made for.
+                    bool known = (rd(g,0x20064) & 7) == TVK_FULL_BACK;
+                    if (known) heatLock = IOLockAlloc();
+                    if (heatLock) heatLoop = IOWorkLoop::workLoop();
+                    if (heatLoop) heatTimer = IOTimerEventSource::timerEventSource(this,monitor);
+                    if (heatTimer) heatAttached = !heatLoop->addEventSource(heatTimer);
+                    if (heatAttached) heatParked = sleeping || dark || !online;
+                    always = heatAttached && full == 3;
+                    IOLog("TVKGPU: tvkfull=%d, core divider request %s\n", full, heatAttached ? "allowed" : "unavailable");
+                    IOLockUnlock(lock);
                 }
                 registerService();
                 IOLog("TVKGPU: started, level %d, exclusive claim %d\n", int(level), opened);
@@ -1059,6 +1288,12 @@ void TVKGPU::cleanup() {
     if (displayPower) displayPower->remove();
     if (power) power->remove();
     if (vmImage) IOFree(vmImage,GPU_FULL_PT+0x4000);
+    if (heatAttached) {
+        heatTimer->cancelTimeout();
+        heatLoop->removeEventSource(heatTimer);
+    }
+    if (heatTimer) heatTimer->release();
+    if (heatLoop) heatLoop->release();
     if (armed) {
         timer->cancelTimeout();
         loop->removeEventSource(timer);
@@ -1079,6 +1314,7 @@ void TVKGPU::stop(IOService *provider) {
 }
 void TVKGPU::free() {
     if (g) IOFree(g, sizeof(*g));
+    if (heatLock) IOLockFree(heatLock);
     if (lock) IOLockFree(lock);
     IOService::free();
 }
@@ -1146,6 +1382,15 @@ int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
             q->op == TVK_OP_BUFFER_CLOSE || q->op == TVK_OP_CHANNEL_CREATE ||
             q->op == TVK_OP_CHANNEL_DESTROY || q->op == TVK_OP_IMPORT) dev->finish(true);
     }
+    if (q->op == TVK_OP_FULL) {
+        if (!privileged(owner,false,false)) return TVK_E_PERM;
+        if (n != sizeof(tvk_full_req) || n != q->size || q->reserved ||
+            m != sizeof(tvk_full_reply)) return TVK_E_INVALID;
+        if (q->magic != TVK_MAGIC || q->version != TVK_ABI_VERSION) return TVK_E_VERSION;
+        auto ctl = reinterpret_cast<const tvk_full_req *>(q);
+        if (ctl->reserved || ctl->action > TVK_FULL_STATE) return TVK_E_INVALID;
+        return dev->controlFull(ctl->action,static_cast<tvk_full_reply *>(out));
+    }
     if (q->op == TVK_OP_SHOW) {
         if (m || n != sizeof(tvk_show_req) || n != q->size || q->reserved) return TVK_E_INVALID;
         if (q->magic != TVK_MAGIC || q->version != TVK_ABI_VERSION) return TVK_E_VERSION;
@@ -1179,7 +1424,10 @@ int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
             }
         }
     }
-    if (q->op == TVK_OP_STATUS && (m == sizeof(gpu_status_ext) || m == sizeof(gpu_status_clocks))) {
+    static_assert(sizeof(gpu_status_heat) < sizeof(gpu_status_clocks) && sizeof(gpu_status_heat) != sizeof(gpu_status_ext),
+                  "STATUS sizes tell the requests apart");
+    if (q->op == TVK_OP_STATUS && (m == sizeof(gpu_status_ext) || m == sizeof(gpu_status_clocks) ||
+                                   m == sizeof(gpu_status_heat))) {
         auto &snapshot = dev->metrics;
         int rc = gpu_request(g, id, q, n, &snapshot.base, sizeof(snapshot.base));
         if (rc) return rc;
@@ -1197,6 +1445,20 @@ int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
             for (unsigned i = 0; i < sizeof(offsets)/sizeof(*offsets); ++i) {
                 clocks->reg[i] = offsets[i];
                 clocks->value[i] = rd(g, offsets[i]);
+            }
+        }
+        if (m == sizeof(gpu_status_heat)) {
+            if (g->shutdown || g->s.lost || !dev->identity()) return TVK_E_DEVICE;
+            static const uint32_t offsets[TVK_HEAT_REGS] = {
+                0x20048,0x20060,0x20064,0x20074,0x2004c,0x20008,0x20000,0x20004,
+                // temperature, critical threshold and hysteresis, threshold 2, then the GPIO lines
+                // that could select a voltage (nouveau nv50_gpio). All as they are, nothing is set up.
+                0x20400,0x20480,0x20484,0x204c0,0xe104,0xe108,0xe280,0xe284
+            };
+            auto heat = static_cast<gpu_status_heat *>(out);
+            for (unsigned i = 0; i < TVK_HEAT_REGS; ++i) {
+                heat->reg[i] = offsets[i];
+                heat->value[i] = rd(g, offsets[i]);
             }
         }
         bcopy(&snapshot, out, sizeof(snapshot));
@@ -1240,7 +1502,7 @@ int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
     }
     dev->importTask = nullptr;
     g->prefer_direct = 0;
-    if (!rc && q->op == TVK_OP_SUBMIT && dev->timer->setTimeoutMS(1)) {
+    if (!rc && q->op == TVK_OP_SUBMIT && dev->timer->setTimeoutUS(TICK_US)) {
         dev->finish(true);
         if (g->s.lost) {
             bzero(out, m);

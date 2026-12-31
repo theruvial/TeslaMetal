@@ -37,7 +37,7 @@ sources=sorted(p for d in ['driver','backend','generated','mesa'] for p in Path(
                and (p.parts[0]!='backend' or p.name.startswith('tvk_')) and re.search(args.only,p.as_posix()))
 reuse=None
 if args.reuse:
-    # A compiler or SDK update must rebuild everything. The SDK's own headers are not in the .d files.
+    # A compiler or SDK update must rebuild everything. -MD also lists the SDK's own headers.
     toolchain=subprocess.check_output([str(tools/'clang.exe') if args.cross else 'clang','--version'],text=True)
     if not args.cross:
         toolchain+=subprocess.check_output(['xcrun','--sdk','macosx','--show-sdk-build-version'],text=True)
@@ -60,7 +60,7 @@ def compile_source(p):
         return True
     cmd=[compiler]+extra+flags+['-c',str(p),'-o',str(obj)]
     if reuse:
-        cmd+=['-MMD','-MF',str(obj.with_suffix('.d'))]
+        cmd+=['-MD','-MF',str(obj.with_suffix('.d'))]
         if reuse.current(obj,cmd):
             kept.append(p)
             return True

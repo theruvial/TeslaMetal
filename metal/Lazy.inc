@@ -21,6 +21,10 @@ extern id CFBridgingRelease(const void *);
 #include "Show.h"
 static NSMutableArray *owedList;
 static double lastDrawn;
+// Copying a shown picture back costs about 4 MB of page work. With a pause of 0.1 s the menu bar's Wi-Fi animation (5
+// pictures a second) paid it for every picture: 38% of a processor core on a still desktop (2026-12-30). A blinking text
+// cursor redraws about twice a second, so the pause is longer than that.
+#define QUIET 1.0
 static BOOL lazyStores(void){
     static int on=-1;
     if(on<0){const char *v=getenv("TVK_LAZY_STORE");on=v&&!strcmp(v,"1");}
@@ -83,7 +87,7 @@ static BOOL settle(TVTexture *t){
 }
 static void settleQuiet(void){
     if(!owedList.count)return;
-    double left=lastDrawn+.1-CACurrentMediaTime();
+    double left=lastDrawn+QUIET-CACurrentMediaTime();
     if(left>0){
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)((left+.005)*1e9)),submissions,^{settleQuiet();});
         return;
@@ -130,7 +134,7 @@ static BOOL holdPicture(TVTexture *t){
     if(!owedList)owedList=[NSMutableArray array];
     while(owedList.count>=8)if(!settle(owedList.firstObject))return NO;
     [owedList addObject:t];
-    if(owedList.count==1)dispatch_after(dispatch_time(DISPATCH_TIME_NOW,105000000),submissions,^{settleQuiet();});
+    if(owedList.count==1)dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)((QUIET+.005)*1e9)),submissions,^{settleQuiet();});
     return YES;
 }
 static BOOL eligible(TVTexture *t,IOSurfaceRef s){

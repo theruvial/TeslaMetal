@@ -11,7 +11,7 @@ enum {
     IB_GET = 0xc02088, IB_PUT = 0xc0208c, IB_COUNT = 1024,
     FIFO_ON = 0x100, GR_ON = 0x201000,
     SKIP = 128, SUFFIX = GPU_PUSH + SKIP,
-    WATCHDOG_NS = 1000000000, POLL_US = 1000
+    WATCHDOG_NS = 1000000000, POLL_US = 1000, LOOK_NS = 1000000
 };
 _Static_assert(TVK_MAX_PUSHES + 2 < IB_COUNT, "reserve one empty IB slot");
 _Static_assert(GPU_IB + 8 * IB_COUNT <= GPU_PUSH, "IB overlaps fence commands");
@@ -131,6 +131,7 @@ static int kick(struct gpu *g, uint32_t slot, uint64_t seq)
     g->fence = fence;
     if (seq) g->pending = g->s.submitted = seq;
     g->deadline = now_ns(g) + WATCHDOG_NS;
+    g->looked = 0;
     wr(g, IB_PUT, slot);
     return 0;
 }
@@ -190,6 +191,14 @@ static int sample(struct gpu *g)
     if (g->s.lost) return -1;
     if (!g->s.up || !g->s.bound)
         return g->pending ? gpu_fault(g, 0x2604) : 0;
+    /* Without its fence a batch is not done, and one word of memory says so.
+     * Faults and the watchdog are looked at once a millisecond, as when the
+     * timer ran at that rate. With the fence, everything below decides. */
+    if (g->pending && ld(g, GPU_SEM) != g->fence) {
+        uint64_t now = now_ns(g);
+        if (g->looked && now - g->looked < LOOK_NS) return 1;
+        g->looked = now;
+    }
     if (healthy(g)) return -1;
     if (!g->pending) return 0;
     uint32_t reason = waiting_for(g);
@@ -203,12 +212,16 @@ static int sample(struct gpu *g)
 /* Safe from a callback. Leave the pending reference for gpu_poll or stop. */
 int gpu_drain(struct gpu *g)
 {
-    for (unsigned i = 0; i <= WATCHDOG_NS / (1000 * POLL_US); ++i) {
+    /* A screen copy waits here for the picture before it, which is usually
+     * all but finished. Sleeping 1 ms at once made such pictures up to 1 ms
+     * late (found by the code read, 2026-12-30), so look ten times first. */
+    enum { SOON = 10, SOON_US = 100, TURNS = WATCHDOG_NS / (1000 * POLL_US) + SOON };
+    for (unsigned i = 0; i <= TURNS; ++i) {
         int rc = sample(g);
         if (rc <= 0) return rc;
-        if (i == WATCHDOG_NS / (1000 * POLL_US))
+        if (i == TURNS)
             return gpu_fault(g, 0x200); /* monotonic clock failed to advance */
-        delay_us(g, POLL_US);
+        delay_us(g, i < SOON ? SOON_US : POLL_US);
     }
     return -1;
 }

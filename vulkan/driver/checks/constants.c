@@ -55,7 +55,7 @@ static void check_fetch_fallback(void)
    ralloc_free(b.shader);
 }
 
-static unsigned compile(bool fast, bool table)
+static unsigned compile(unsigned fast, bool table, unsigned *size)
 {
    const nir_shader_compiler_options opts = tvk_nir_opts[MESA_SHADER_FRAGMENT];
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &opts, "constants");
@@ -106,12 +106,24 @@ static unsigned compile(bool fast, bool table)
    pi.io.auxCBSlot = 15;
    if (nv50_ir_generate_code(&pi, &po) || !po.bin.codeSize)
       abort();
-   printf("%s Tesla code: %u bytes\n", fast ? "Fast" : "Normal", po.bin.codeSize);
+   printf("%s Tesla code: %u bytes\n", fast == 2 ? "Literal" : fast ? "Fast" : "Normal", po.bin.codeSize);
+   *size = po.bin.codeSize;
    free(po.bin.code);
    free(po.bin.relocData);
    free(po.bin.fixupData);
    ralloc_free(b.shader);
    return fetches;
+}
+
+/* A cache written without literal variants must not serve a run that wants them. */
+static void check_cache_identity(void)
+{
+   unsetenv("TVK_LITERAL_FS");
+   const uint8_t off = tvk_cache_abi();
+   setenv("TVK_LITERAL_FS", "1", 1);
+   if (off != 2 || tvk_cache_abi() == off)
+      abort();
+   unsetenv("TVK_LITERAL_FS");
 }
 
 int main(void)
@@ -121,10 +133,12 @@ int main(void)
    tvk_init_nir_options();
    check_ranges();
    check_fetch_fallback();
-   unsigned before = compile(false, false), after = compile(true, false);
-   unsigned indirect = compile(true, true);
+   check_cache_identity();
+   unsigned normal, fast, literal, table;
+   unsigned before = compile(0, false, &normal), after = compile(1, false, &fast);
+   unsigned fixed = compile(2, false, &literal), indirect = compile(1, true, &table);
    printf("Table variant fetches: %u\n", indirect);
    printf("Fragment NIR fetches: %u before, %u after\n", before, after);
    glsl_type_singleton_decref();
-   return before != 18 || after != 1 || indirect != 1;
+   return before != 18 || after != 1 || indirect != 1 || fixed != 1 || literal >= fast;
 }

@@ -39,6 +39,8 @@ class Sync(unittest.TestCase):
                             "-I", HERE.parent / "backend", HERE / "checks/sync.c", "-o", exe],
                            env=env, cwd=tmp, timeout=45, check=True)
             for case in ("binary", "timeline", "future", "deadline", "bounded", "recover", "wake", "submit", "failure", "growth", "grow_indices", "publication",
+                         "test_texture_tables_are_named_only_after_a_write",
+                         "test_one_big_batch_leaves_the_next_ones_small",
                          "test_long_push_continues_without_an_intermediate_fence",
                          "test_refusal_only_fails_one_recording", "test_refusal_after_a_put_stays_terminal"):
                 with self.subTest(case=case):
