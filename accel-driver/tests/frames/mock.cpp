@@ -29,7 +29,7 @@ static unsigned used, written, callbacks, reads;
 static int failIn, failOut, badRead, failAlloc, taskA, taskB, lock, errors;
 static int family;
 static void (*hook)(), (*asleep)();
-static unsigned regs[0x617000/4], sleeps, beamStep;
+static unsigned regs[0x61e000/4], sleeps, beamStep;
 void IOSleep(unsigned){
     if(lock) ++errors;
     ++sleeps;
@@ -192,6 +192,8 @@ void IODelay(unsigned){++regs[0x616340/4];}
 struct IOPCIDevice : IOService {};
 struct IOMemoryMap {void *at; void *getVirtualAddress(){return at;} void release(){}};
 struct TVKFlip {
+    unsigned char *bar=(unsigned char *)regs;
+    void wr(unsigned a,unsigned v){regs[a/4]=v;}
     bool open(IOPCIDevice*){return true;}
     unsigned rd(unsigned a){return regs[a/4];}
     bool quick(unsigned at){if(stuck)return false;onPanel=at;return true;}
@@ -596,6 +598,19 @@ static int scan(int n){
         sleeps=0;
         CHECK(!copyLater(&surface) && sleeps<=200);
         break;
+    case 125: { // the display sleeps: light off and a black picture; it wakes: the same light, and new pictures show again
+        regs[0x61c880/4]=0x5000; regs[0x61c884/4]=0x40002000; b[4]=7;
+        CHECK(!copyPicture(&surface)); flipWork(nullptr,nullptr);
+        const unsigned lit=onPanel; CHECK(lit!=0x10000);
+        tvkPanelPower(false); panelWork(nullptr,nullptr); flipWork(nullptr,nullptr);
+        CHECK(!(regs[0x61c884/4]&0xffffff) && onPanel!=lit);
+        for(unsigned y=0;y<800;y+=7) for(unsigned x=0;x<1280;++x) CHECK(!panelPixel(x,y));
+        tvkPanelPower(true); panelWork(nullptr,nullptr);
+        CHECK((regs[0x61c884/4]&0xffffff)==0x2000);
+        const unsigned dark=onPanel; b[4]=9;
+        CHECK(!copyPicture(&surface)); flipWork(nullptr,nullptr); CHECK(onPanel!=dark);
+        break;
+    }
     case 124: // the last picture before the desktop goes still is tried again after a failure
         tvkLater=1; action=3;
         CHECK(!copyLater(&surface));

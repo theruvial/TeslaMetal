@@ -34,6 +34,18 @@ static inline unsigned surface(uint32_t size, uint32_t storage, uint32_t offset,
 static const uint32_t armed[] = {0x610a88, 0x610a94, 0x610b1c, 0x610b24, 0x610acc, 0x610a3c,
                                      0x610a28, 0x610c54, 0x610910, 0x610a0c, 0x61095c, 0x610c6c,
                                      0x610c60, 0x610a5c, 0x610870, 0x610804, 0x610810, 0x61081c};
+// The colour table (2026-12-31). Off as the firmware leaves it, or on as the screen's driver sets it: first head only,
+// 32-bit mode, read through the firmware's "core" object from one of two places past the present pictures and below the
+// arena. cl827d.h the methods 0x840, 0x844, 0x85c; engine/disp/g84.c where their armed values are read.
+enum : uint32_t { LutPlace = 0x2900000, LutStep = 0x1000, LutOn = 0xc0000000u };
+static_assert(LutPlace >= GPU_SHOW_BASE + GPU_SHOW_SLOTS * GPU_SHOW_BYTES && LutPlace + 2 * LutStep <= GPU_BASE,
+              "between the present pictures and the arena");
+static inline bool colourOK(gpu *d, uint32_t h) {
+    const uint32_t on = RD(0x610a28 + h), memory = RD(0x610c60 + h);
+    if (!(on & 0x80000000u)) return !memory;
+    const uint32_t at = RD(0x610a30 + h);
+    return !h && on == LutOn && memory == 0x636f7265 && (at == LutPlace >> 8 || at == (LutPlace + LutStep) >> 8);
+}
 static inline unsigned display(gpu *d, bool observed, uint32_t *iso = nullptr) {
     // Support only the captured core plane. Reject extra heads, formats and secondary users.
     uint32_t instance = RD(0x610010);
@@ -47,8 +59,8 @@ static inline unsigned display(gpu *d, bool observed, uint32_t *iso = nullptr) {
             if (pending != RD(a))
                 return Display;
         }
-        if ((RD(0x610a28 + h) & 0x80000000u) || RD(0x610910 + h) || RD(0x610a0c + h) ||
-            RD(0x61095c + h) || RD(0x610c6c + h) || RD(0x610c60 + h) || RD(0x610c54 + h) ||
+        if (!colourOK(d, h) || RD(0x610910 + h) || RD(0x610a0c + h) ||
+            RD(0x61095c + h) || RD(0x610c6c + h) || RD(0x610c54 + h) ||
             (RD(0x610a5c + h) & 0x80000000u) || RD(0x610870 + h) || RD(0x610804 + h) ||
             RD(0x610810 + h) || RD(0x61081c + h))
             return Display;

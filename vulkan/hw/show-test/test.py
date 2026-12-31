@@ -9,6 +9,6 @@ with tempfile.TemporaryDirectory(dir=root) as tmp:
         exe=Path(tmp)/'test.exe'
         subprocess.run([cc,opt,'-std=c11','-Wall','-Wextra','-Werror','-fsanitize=undefined',
                         '-fsanitize-trap=all','-I',v/'include','-I',v/'core',
-                        root/'test.c',v/'hw/memory.c',v/'hw/submit.c',v/'core/tvk_core.c',
+                        root/'test.c',v/'hw/memory.c',v/'hw/submit.c',v/'hw/video.c',v/'core/tvk_core.c',
                         '-o',exe],cwd=tmp,env=dict(os.environ,TMP=tmp,TEMP=tmp),check=True)
         subprocess.run([exe],cwd=tmp,check=True,timeout=10)

@@ -27,7 +27,13 @@ MTLPixelFormatRG8Unorm=30, MTLPixelFormatR32Float=55, MTLPixelFormatRG16Unorm=60
 MTLPixelFormatRGBA8Unorm_sRGB=71, MTLPixelFormatBGRA8Unorm=80, MTLPixelFormatBGRA8Unorm_sRGB=81, MTLPixelFormatRGB10A2Unorm=90,
 MTLPixelFormatRG11B10Float=92, MTLPixelFormatBGR10A2Unorm=94, MTLPixelFormatRGBA16Unorm=110, MTLPixelFormatRGBA16Float=115,
 MTLPixelFormatRG32Float=105, MTLPixelFormatRGBA32Float=125, MTLPixelFormatDepth16Unorm=250, MTLPixelFormatDepth32Float=252, MTLPixelFormatStencil8=253, MTLPixelFormatDepth24Unorm_Stencil8=255, MTLPixelFormatDepth32Float_Stencil8=260,
-MTLPixelFormatR8Uint=13, MTLPixelFormatR8Sint=14, MTLPixelFormatR16Uint=23, MTLPixelFormatR16Sint=24, MTLPixelFormatRG8Uint=33, MTLPixelFormatRG8Sint=34, MTLPixelFormatR32Uint=53, MTLPixelFormatR32Sint=54, MTLPixelFormatRG16Uint=63, MTLPixelFormatRG16Sint=64, MTLPixelFormatRGBA8Uint=73, MTLPixelFormatRGBA8Sint=74, MTLPixelFormatRG32Uint=103, MTLPixelFormatRG32Sint=104, MTLPixelFormatRGBA16Uint=113, MTLPixelFormatRGBA16Sint=114, MTLPixelFormatRGBA32Uint=123, MTLPixelFormatRGBA32Sint=124 };
+MTLPixelFormatR8Uint=13, MTLPixelFormatR8Sint=14, MTLPixelFormatR16Uint=23, MTLPixelFormatR16Sint=24, MTLPixelFormatRG8Uint=33, MTLPixelFormatRG8Sint=34, MTLPixelFormatR32Uint=53, MTLPixelFormatR32Sint=54, MTLPixelFormatRG16Uint=63, MTLPixelFormatRG16Sint=64, MTLPixelFormatRGBA8Uint=73, MTLPixelFormatRGBA8Sint=74, MTLPixelFormatRG32Uint=103, MTLPixelFormatRG32Sint=104, MTLPixelFormatRGBA16Uint=113, MTLPixelFormatRGBA16Sint=114, MTLPixelFormatRGBA32Uint=123, MTLPixelFormatRGBA32Sint=124,
+MTLPixelFormatR8Snorm=12, MTLPixelFormatR16Snorm=22, MTLPixelFormatRG8Snorm=32, MTLPixelFormatRG16Snorm=62,
+MTLPixelFormatRGBA8Snorm=72, MTLPixelFormatRGB10A2Uint=91, MTLPixelFormatRGB9E5Float=93, MTLPixelFormatRGBA16Snorm=112,
+MTLPixelFormatBC1_RGBA=130, MTLPixelFormatBC1_RGBA_sRGB=131, MTLPixelFormatBC2_RGBA=132, MTLPixelFormatBC2_RGBA_sRGB=133,
+MTLPixelFormatBC3_RGBA=134, MTLPixelFormatBC3_RGBA_sRGB=135, MTLPixelFormatBC4_RUnorm=140, MTLPixelFormatBC4_RSnorm=141,
+MTLPixelFormatBC5_RGUnorm=142, MTLPixelFormatBC5_RGSnorm=143, MTLPixelFormatBC6H_RGBFloat=150, MTLPixelFormatBC6H_RGBUfloat=151,
+MTLPixelFormatBC7_RGBAUnorm=152, MTLPixelFormatBC7_RGBAUnorm_sRGB=153 };
 typedef NSUInteger MTLTextureType;
 enum { MTLTextureType1D, MTLTextureType1DArray, MTLTextureType2D, MTLTextureType2DArray, MTLTextureType2DMultisample, MTLTextureType3D, MTLTextureTypeCube };
 typedef NSUInteger MTLTextureUsage;
@@ -66,6 +72,8 @@ typedef NSUInteger MTLLoadAction;
 enum { MTLLoadActionDontCare, MTLLoadActionLoad, MTLLoadActionClear };
 typedef NSUInteger MTLStoreAction;
 enum { MTLStoreActionDontCare, MTLStoreActionStore, MTLStoreActionMultisampleResolve, MTLStoreActionStoreAndMultisampleResolve, MTLStoreActionUnknown };
+enum { MTLMultisampleDepthResolveFilterSample0 };
+enum { MTLMultisampleStencilResolveFilterSample0 };
 typedef NSUInteger MTLBlendFactor;
 enum { MTLBlendFactorZero, MTLBlendFactorOne, MTLBlendFactorSourceColor, MTLBlendFactorOneMinusSourceColor, MTLBlendFactorSourceAlpha, MTLBlendFactorOneMinusSourceAlpha, MTLBlendFactorDestinationColor, MTLBlendFactorOneMinusDestinationColor, MTLBlendFactorDestinationAlpha, MTLBlendFactorOneMinusDestinationAlpha, MTLBlendFactorSourceAlphaSaturated, MTLBlendFactorBlendColor, MTLBlendFactorOneMinusBlendColor, MTLBlendFactorBlendAlpha, MTLBlendFactorOneMinusBlendAlpha };
 typedef NSUInteger MTLBlendOperation;
@@ -173,6 +181,7 @@ enum { MTLStencilOperationKeep, MTLStencilOperationZero, MTLStencilOperationRepl
 @end
 @interface MTLRenderPassAttachmentDescriptor : NSObject
 @property(strong) id<MTLTexture> texture,resolveTexture;
+@property NSUInteger resolveLevel,resolveSlice,resolveDepthPlane;
 @property NSUInteger level,slice,depthPlane;
 @property MTLLoadAction loadAction;
 @property MTLStoreAction storeAction;
@@ -181,9 +190,11 @@ enum { MTLStencilOperationKeep, MTLStencilOperationZero, MTLStencilOperationRepl
 @property MTLClearColor clearColor;
 @end
 @interface MTLRenderPassDepthAttachmentDescriptor : MTLRenderPassAttachmentDescriptor
+@property NSUInteger depthResolveFilter;
 @property double clearDepth;
 @end
 @interface MTLRenderPassStencilAttachmentDescriptor : MTLRenderPassAttachmentDescriptor
+@property NSUInteger stencilResolveFilter;
 @property uint32_t clearStencil;
 @end
 @interface MTLRenderPassColorAttachmentDescriptorArray : NSObject
@@ -334,6 +345,7 @@ enum { MTLAttributeFormatInvalid = 0 };
 - (BOOL)supportsFamily:(MTLGPUFamily)f;
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)f;
 - (BOOL)supportsTextureSampleCount:(NSUInteger)n;
+- (BOOL)supportsBCTextureCompression;
 - (id<MTLCommandQueue>)newCommandQueue;
 - (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)n;
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)n options:(MTLResourceOptions)o;

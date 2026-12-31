@@ -78,6 +78,13 @@ struct gpu_owner {
 static inline int gpu_yield_turn(unsigned app,unsigned rival,unsigned streak) {
     return rival && (app ? streak<8 : streak>=8);
 }
+/* The desktop draws one picture in several batches and waits for each. An app's
+ * call waits while the desktop is at it, or within `grace` of its last batch,
+ * and never longer than `most`. All in the caller's time units. */
+static inline int gpu_hold_app(uint64_t now,uint64_t asked,uint64_t quiet,unsigned busy,
+                               uint64_t grace,uint64_t most) {
+    return grace && now-asked<most && (busy || now-quiet<grace);
+}
 struct gpu_dispatch {
     struct gpu_owner owner[GPU_OWNERS];
     uint32_t mode, sleeping, stride;
@@ -124,6 +131,9 @@ struct gpu {
  uint32_t fence,first,shutdown;
  uint32_t recover, resets, binding_count, rebind, reset_failed;
  uint64_t reset_time[3];
+ uint32_t video_mc; /* PMC enable before the video engines came on, 0 when they are off */
+    uint32_t video_idle[3]; /* what each engine's busy register (0x04c) read when it had nothing to do */
+ uint32_t video_seen[3][4]; /* per engine at the last start: 0x12c, 0x108, 0x008, 0x100c90 */
  struct tvk_engine_object bindings[TVK_MAX_CHANNEL_OBJECTS];
 };
 static inline uint32_t gpu_private(const struct gpu *g, uint32_t address) {

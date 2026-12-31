@@ -13,6 +13,12 @@ static void blank(OSObject *, void *) { ++blanks; }
 
 static struct { int images, x, y; unsigned w, h; uint32_t second; bool visible; } sunk;
 static void sinkImage(const uint32_t *p, unsigned w, unsigned h) { ++sunk.images; sunk.w = w; sunk.h = h; sunk.second = p ? p[1] : 0; }
+static int lit = 1;
+static void setLight(bool on) { lit = on; }
+static uint32_t applied = 9999;
+static void setSlider(uint32_t v) { applied = v; }
+static struct { int tables, none; uint32_t blue; } coloured;
+static void setColour(const uint16_t *t) { if (t) { ++coloured.tables; coloured.blue = t[255 * 4 + 2]; } else ++coloured.none; }
 static void sinkMove(int x, int y, bool visible) { sunk.x = x; sunk.y = y; sunk.visible = visible; }
 
 static IOPCIDevice card; static IOService nub; static OSNumber dependent, head; static OSData edidData;
@@ -73,6 +79,7 @@ extern "C" __declspec(dllexport) int check() {
     SInt32 score = 0;
     static NVDA s;
     CHECK(!s.probe(&nub, &score));               // off without the argument
+    argColour = 1;
     argScreen = 1; argOff = 1; CHECK(!s.probe(&nub, &score)); // tvkoff wins
     argOff = 0; card.config[1] = 0x1234; CHECK(!s.probe(&nub, &score)); card.config[1] = 0x08a0;
     card.config[2] = 0; CHECK(!s.probe(&nub, &score)); card.config[2] = 2;
@@ -98,7 +105,39 @@ extern "C" __declspec(dllexport) int check() {
     uintptr_t v = 0;
     CHECK(s.getAttributeForConnection(0, kConnectionFlags, &v) == 0 && v == kIOConnectionBuiltIn);
     CHECK(s.getAttributeForConnection(1, kConnectionFlags, &v) != 0);
+    // Only with tvkbright=1 does it say "LCD panel", which gives macOS's built-in kind of display and its brightness keys.
+    UInt32 sense[4] = { 9, 9, 9, 9 };
+    CHECK(s.getAppleSense(0, sense, sense + 1, sense + 2, sense + 3) != 0 && sense[3] == 9);
+    argBright = 1;
+    CHECK(s.getAppleSense(1, sense, sense + 1, sense + 2, sense + 3) != 0);
+    CHECK(s.getAppleSense(0, sense, sense + 1, sense + 2, sense + 3) == 0 && !sense[0] && sense[3] == kPanelTFTConnect);
+    argBright = 0;
     CHECK(s.setGammaTable(3, 256, 8, nullptr) == 0);
+    // Colour tables: kept until the accelerator comes, handed on after, and a black one changes nothing.
+    static const OSSymbol colourName("TVKColourSink");
+    static uint16_t warm[768], black[768];
+    for (unsigned c = 0; c < 3; ++c) for (unsigned i = 0; i < 256; ++i) warm[c * 256 + i] = uint16_t((i * 257) >> (c == 2 ? 6 : 5));
+    CHECK(s.setGammaTable(3, 256, 11, warm) == 0 && !coloured.tables);
+    CHECK(s.callPlatformFunction(&colourName, false, reinterpret_cast<void *>(&setColour), nullptr, nullptr, nullptr) == 0);
+    CHECK(coloured.tables == 1 && coloured.blue == 1023u << 3);
+    CHECK(s.setGammaTable(3, 256, 11, black, false) == 0 && coloured.tables == 1 && !coloured.none);
+    for (unsigned c = 0; c < 3; ++c) for (unsigned i = 0; i < 256; ++i) warm[c * 256 + i] = uint16_t((i * 257) >> 5);
+    CHECK(s.setGammaTable(3, 256, 11, warm) == 0 && coloured.tables == 1 && coloured.none == 1);
+    CHECK(s.callPlatformFunction(&colourName, false, nullptr, nullptr, nullptr, nullptr) == 0);
+    CHECK(s.setGammaTable(3, 256, 11, warm) == 0 && coloured.none == 1);
+    // The login program's way in (colour/follow.c): refused without tvkcolour=1, then the same path as macOS's own table.
+    static uint16_t full[768];
+    for (unsigned c = 0; c < 3; ++c) for (unsigned i = 0; i < 256; ++i) full[c * 256 + i] = uint16_t((i * 16383 + 127) / 255 / (c == 2 ? 2 : 1));
+    static OSData values; values.p = reinterpret_cast<const uint8_t *>(full); values.n = sizeof full;
+    static OSDictionary asked; asked.values = &values;
+    CHECK(s.callPlatformFunction(&colourName, false, reinterpret_cast<void *>(&setColour), nullptr, nullptr, nullptr) == 0);
+    const int sent = coloured.tables;
+    CHECK(s.setProperties(&asked) == kIOReturnSuccess && coloured.tables == sent + 1 && coloured.blue == 1023u << 3);
+    values.n = 100; CHECK(s.setProperties(&asked) != kIOReturnSuccess && coloured.tables == sent + 1);
+    values.n = sizeof full;
+    static NVDA without; // tvkcolour was not read as 1
+    CHECK(without.setProperties(&asked) != kIOReturnSuccess);
+    CHECK(s.callPlatformFunction(&colourName, false, nullptr, nullptr, nullptr, nullptr) == 0);
     const IOSelect scales[] = { kIOFBRedGammaScaleAttribute, kIOFBGreenGammaScaleAttribute, kIOFBBlueGammaScaleAttribute };
     for (IOSelect a : scales)
         CHECK(s.getAttribute(a, &v) == 0 && v == 0x10000); // without an answer macOS made an empty colour table
@@ -125,6 +164,41 @@ extern "C" __declspec(dllexport) int check() {
     CHECK(s.callPlatformFunction(&pointerName, false, nullptr, nullptr, nullptr, nullptr) == 0);
     CHECK(s.setCursorImage(arrow) != 0 && sunk.images == 2);
 
+    // The panel's light follows macOS's power state once the accelerator is there, also when it comes late.
+    static const OSSymbol lightName("TVKPanelPower");
+    CHECK(s.callPlatformFunction(&lightName, false, reinterpret_cast<void *>(&setLight), nullptr, nullptr, nullptr) == 0 && !lit);
+    CHECK(s.setAttribute(kIOPowerStateAttribute, 2) == 0 && lit);
+    CHECK(s.setAttribute(kIOPowerStateAttribute, 1) == 0 && !lit && s.setAttribute(kIOPowerStateAttribute, 0) == 0 && !lit);
+    CHECK(s.setAttribute(kIOPowerStateAttribute, 2) == 0 && lit);
+    CHECK(s.callPlatformFunction(&lightName, false, nullptr, nullptr, nullptr, nullptr) == 0);
+    CHECK(s.setAttribute(kIOPowerStateAttribute, 1) == 0 && lit); // no accelerator: nothing is called
+
+    // Brightness: nothing without tvkbright=1; with it macOS's value reaches the accelerator, also when that comes late.
+    static const OSSymbol levelName("TVKPanelLevel"), brightKey("brightness"), otherKey("commit"),
+        linearKey("linear-brightness");
+    CHECK(s.callPlatformFunction(&levelName, false, reinterpret_cast<void *>(&setSlider), nullptr, nullptr, nullptr) != 0);
+    registers[0x61c080 / 4] = 0xb98; registers[0x61c084 / 4] = 0xb98 / 4;
+    static NVDA lit2; argBright = 1;
+    CHECK(lit2.probe(&nub, &score) && lit2.start(&nub));
+    TVKBrightness *b = lit2.brightness;
+    CHECK(b);
+    static IODisplay display;
+    CHECK(b->setDisplay(&display) && b->doUpdate() && display.kept.has && display.kept.max == 255);
+    CHECK(display.kept.value == 127); // a quarter of the duty is half the slider
+    CHECK(lit2.callPlatformFunction(&levelName, false, reinterpret_cast<void *>(&setSlider), nullptr, nullptr, nullptr) == 0);
+    CHECK(applied == 9999); // the accelerator coming does not change what nobody chose
+    CHECK(!b->doIntegerSet(nullptr, &otherKey, 3) && b->doIntegerSet(nullptr, &brightKey, 200) && applied == 200);
+    applied = 0; b->write(setSlider); CHECK(applied == 200);
+    CHECK(b->doIntegerSet(nullptr, &brightKey, 5000) && applied == 255);
+    // The linear entry is the light itself: a quarter of it is half the slider, and the two entries stay together.
+    CHECK(display.kept.linearMax == 1024);
+    CHECK(b->doIntegerSet(nullptr, &linearKey, 260) && applied == 128 && display.kept.value == 128);
+    CHECK(b->doIntegerSet(nullptr, &linearKey, 1024) && applied == 255 && b->doIntegerSet(nullptr, &linearKey, 0) && !applied);
+    CHECK(b->doIntegerSet(nullptr, &brightKey, 128) && display.kept.linear == 258);
+    CHECK(b->doIntegerSet(nullptr, &brightKey, 0) && !applied && display.kept.linear == 258); // switched off: not forgotten
+    lit2.stop(&nub); CHECK(!lit2.brightness);
+    argBright = 0;
+
     void *ref = nullptr;
     CHECK(s.registerForInterruptType(5, blank, nullptr, nullptr, &ref) != 0);
     CHECK(s.registerForInterruptType(kIOFBVBLInterruptType, blank, nullptr, nullptr, &ref) == 0 && ref);
@@ -133,6 +207,42 @@ extern "C" __declspec(dllexport) int check() {
     c->fn(c->arg, nullptr); CHECK(blanks == 1 && c->entered == 2);
     CHECK(s.setInterruptState(ref, 0) == 0); c->fn(c->arg, nullptr); CHECK(blanks == 1);
     CHECK(s.unregisterInterrupt(ref) == 0); c->fn(c->arg, nullptr); CHECK(c->entered == 3);
+
+    // Real sleep, only with tvkscreensleep=1: macOS is allowed to sleep, and a wake reports what the chip lost.
+    static NVDA z;
+    argSleep = 1;
+    CHECK(z.probe(&nub, &score) == &z && z.start(&nub) && z.enableController() == 0);
+    for (unsigned i = 0; i < 3; ++i) CHECK(!(z.states[i].v[1] & kIOPMPreventSystemSleep));
+    registers[0x610b24 / 4] = 0x8003; registers[0x61c004 / 4] = 1;
+    CHECK(z.setAttribute(kIOPowerStateAttribute, 0) == 0);
+    TVKSleepRecord r = z.asleep;
+    CHECK(r.taken);
+    registers[0x610b24 / 4] = 0; registers[0x61c004 / 4] = 0;
+    CHECK(z.setAttribute(kIOPowerStateAttribute, 2) == 0 && z.lost == 2 && !z.asleep.taken);
+    CHECK(z.setAttribute(kIOPowerStateAttribute, 0) == 0 && z.setAttribute(kIOPowerStateAttribute, 2) == 0 && z.lost == 0);
+    CHECK(z.setAttribute(kIOPowerStateAttribute, 1) == 0 && !z.asleep.taken); // a dark screen is not sleep
+    registers[0x610b24 / 4] = 0x8003; argSleep = 0;
+
+    // Without tvkvblidle=1 the timer keeps running while macOS has the interrupt off (checked above: entered 3).
+    // With it, the timer stops there and starts again with the interrupt.
+    argVblIdle = 1; blanks = 0; c->entered = 0;
+    CHECK(s.registerForInterruptType(kIOFBVBLInterruptType, blank, nullptr, nullptr, &ref) == 0 && c->entered == 1);
+    c->fn(c->arg, nullptr); CHECK(blanks == 1 && c->entered == 2);
+    CHECK(s.setInterruptState(ref, 0) == 0 && c->entered == 2);
+    c->fn(c->arg, nullptr); CHECK(blanks == 1 && c->entered == 2);   // stopped: nothing wakes the processor
+    CHECK(s.setInterruptState(ref, 1) == 0 && c->entered == 3);      // started again
+    CHECK(s.setInterruptState(ref, 1) == 0 && c->entered == 3);      // only once
+    c->fn(c->arg, nullptr); CHECK(blanks == 2 && c->entered == 4);
+    CHECK(s.setInterruptState(ref, 0) == 0 && s.setInterruptState(ref, 1) == 0 && c->entered == 4); // never stopped
+    CHECK(s.setInterruptState(ref, 0) == 0); c->fn(c->arg, nullptr); CHECK(c->entered == 4);
+    CHECK(s.unregisterInterrupt(ref) == 0);
+    CHECK(s.registerForInterruptType(kIOFBVBLInterruptType, blank, nullptr, nullptr, &ref) == 0 && c->entered == 5);
+    c->fn(c->arg, nullptr); CHECK(blanks == 3 && c->entered == 6);
+    CHECK(s.unregisterInterrupt(ref) == 0);
+    argVblIdle = 0;
+    // The gap: macOS switches the interrupt on after the timer call has seen it off.
+    TVKVblIdle vi; vi.begin(true); int on = 1;
+    CHECK(!vi.mayStop(&on) && vi.running == 1 && !vi.stops);
 
     static TVKScreenAsk a;
     a.provider_ = &s;

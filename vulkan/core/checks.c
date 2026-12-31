@@ -369,6 +369,8 @@ TEST test_huge_counts_and_dirty_unused_entries_are_refused(void) {
     q.object_count = 2; q.objects[1] = q.objects[0];  CHECK(channel_request(c, &q) == TVK_E_INVALID);
     q.object_count = 1; q.objects[1].handle = 0; q.objects[1].oclass = 0; q.objects[0].oclass = 0x506f;
     CHECK(channel_request(c, &q) == TVK_E_INVALID);
+    q.objects[0].oclass = TVK_CLASS_MSVLD; /* a video channel is a channel like any other here */
+    CHECK(channel_request(c, &q) == TVK_OK);
     CHECK(fake.submits == 0);
     return 0;
 }

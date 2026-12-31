@@ -19,7 +19,7 @@ The kernel extension checks requests and memory pages. It does **not** check the
 
 ## Which version this is
 
-This is kext **1.3.35** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2026-12-31).
+This is kext **1.3.38** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2026-12-31).
 
 What the private build of this code did on the test Mac:
 
@@ -35,6 +35,11 @@ What the private build of this code did on the test Mac:
 - The other program always gets a third of the graphics memory. It can now borrow up to two thirds while nobody else needs it. Before this, Firefox ran out during full-screen video and crashed.
 - **Firefox drew pages, video and WebGL on the chip beside the desktop, but only with test settings** that keep its drawing out of its sandboxed graphics process. An ordinary Firefox still draws with the processor.
 - A compute job now tells the kernel extension which memory it uses. Before, the extension copied all mapped memory back after each one, about 50 ms. A WebGL cube at 800x500 went from 11 to 29 pictures a second. That goes through macOS's OpenGL, so it also needs the bridge that isn't in this copy.
+- **The brightness slider and keys work** with `tvkbright=1`, and stay set over a restart. With `tvkscreensleep=1` the panel's light goes off when macOS turns the display off. Before, the last picture stayed lit.
+- **Screen tints and colour profiles reach the screen** with `tvkcolour=1` and a small login program, see [accel-driver/README.md](accel-driver/README.md#brightness-and-colour). macOS itself doesn't offer Night Shift on this Mac.
+- **The chip decodes H.264 video**, with firmware you fetch yourself ([Video decoder](#video-decoder)). All 210 pictures we compared, up to 1920x1080, were identical to ffmpeg's. 720p ran at about 38 pictures a second and an upscaled 1080p clip at about 21. No app uses it yet, only our test program.
+- With `tvkhold=2` a busy program slows the desktop less. A moving blurred window beside one ran at about 57 pictures a second, up from 40. The other program got about 40% less done.
+- The Metal layer now takes BC1 to BC7 compressed pictures, 4x multisampling and more pixel formats.
 - The Metal layer and the translator understand more of what macOS's own OpenGL sends: whole-number pixel formats, swizzled views, combined depth and stencil, and pictures turned over. **OpenGL itself is not in this copy**, because the bridge to it is under another licence (GPL-3.0).
 - Our own small screen driver, TVKScreen, stands in for macOS's boot framebuffer.
 
@@ -42,8 +47,8 @@ Not proven on the chip:
 
 - Hours of load, or a hot room, with the divider out. The driver puts it back at 85 °C and takes it out again once the chip has cooled down. Both happened for real during video tests with the fan at its slowest setting.
 - Going back to the processor's path after a fault, and recovery from a stalled shader (`tvkrecover=1`). The chip was not made to fail. `tvkrecover` also doesn't save the page table of the `tvkmove` range.
-- An ordinary app beside the desktop, more than two programs at once, sleep with `tvkshare`, a second screen, mode changes and system sleep.
-- The `readback` test of the Metal layer fails when it runs as an app beside the desktop. The cause is unknown. The other 22 tests in that run passed, compute included.
+- An ordinary app beside the desktop, more than two programs at once, sleep with `tvkshare`, a second screen and mode changes.
+- System sleep. With `tvkwake=1` the test Mac slept, woke up and answered over the network, but its screen stayed black until a restart. Leave it off.
 
 **This published copy itself hasn't been run on the Mac.** It wasn't built there either; a private build of nearly the same code was, with the OpenGL bridge added and one more Firefox process name on the list for `tvkshare`. It passed the checks that run on a PC.
 
@@ -63,7 +68,7 @@ The four-minute direct run at 1280x800 handed 21,347 frames to macOS with no err
 - You don't get a desktop from this repo alone. The add-on in [accel-driver/](accel-driver/README.md) draws one on the test Mac, but it needs system protections turned off and a sandbox change that isn't here. Normal apps don't use the driver otherwise.
 - Metal falls back to copying with `TVK_PRESENT=direct`. Much of the larger Metal interface is still missing.
 - A larger set of 190 Metal drawing checks last passed on 1.2.0. The Metal speed below was measured with the older Metal layer.
-- Sleep doesn't work and other machines are untested. Keep the Mac awake. The memory addresses come from this one machine.
+- Sleep doesn't bring the screen back and other machines are untested. Keep the Mac awake. The memory addresses come from this one machine.
 - Treat the new memory and display code as experimental. AI reviews of 1.3.3 and of the fixes after it (not run on the Mac) found problems with direct presentation, memory release and the swap script. Most of those were changed in 1.3.4. The last round of changes hasn't been reviewed again, and the kext's part of it has no test of its own.
 - Still open: a failed close or unmap isn't retried.
 
@@ -102,7 +107,7 @@ bash build-on-mac.sh live
 
 The kernel extension has no Apple developer signature. Loading it requires weaker System Integrity Protection settings. macOS may also ask for approval in Security & Privacy. **Keep a recovery boot entry with `tvkoff=1`.**
 
-Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.35 for a first install or upgrade 1.3.32. Check the loaded version after a restart.
+Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.38 for a first install or upgrade 1.3.35. Check the loaded version after a restart.
 
 The driver leaves the chip alone unless you set a level. By default only root can open it. The demos check for root too.
 
@@ -127,6 +132,10 @@ The driver leaves the chip alone unless you set a level. By default only root ca
 | `tvkmoveout=384` | How many MiB of normal memory `tvkmove` may use, up to 448 |
 | `tvklater=1` | With `tvkflip=1`: tell macOS a picture is done before the chip copies it for the screen. macOS can then start the next one about 1.8 ms sooner |
 | `tvkshare=1` | Experimental, off by default. Let one named program (`firefox`, or a test program) use the chip beside WindowServer. Needs level 3, `tvkdesktop=1` and a working `tvksys`. A program can take an allowed name, so only use it on a Mac where you trust every program. A serious memory fault still stops the chip for both. `tvkshare=2` also lets that program import its own memory |
+| `tvkhold=2` | With `tvkshare=1`: the other program waits while the desktop draws and for this many milliseconds after (1 to 8), but never longer than 20 ms |
+| `tvkvideo=1` | Experimental. Let root load firmware into the video engines and decode with `tvk-metal-video`, see [Video decoder](#video-decoder) |
+| `tvkwake=1` | Experimental and unfinished. Save the chip's state for system sleep and put it back. The screen stays black after waking |
+| `tvkbright=1`, `tvkcolour=1`, `tvkscreensleep=1`, `tvkvblidle=1` | Used by the screen driver, see [accel-driver/README.md](accel-driver/README.md#brightness-and-colour) |
 | `tvkfull=3` | Take out the thermal clock divider once the chip has been below 80 °C for three seconds. It goes back at 85 °C until the chip has cooled down, before sleep, and until the next start if a reading makes no sense. Needs level 3 |
 | `tvkfull=1` | Only let root take the divider out by hand with `tvk-raw --full 1`, then `--full 0`. It goes back after 120 seconds, and `--full 2` puts it back at once |
 | `tvkboot=1` | Take the picture macOS's firmware left on the screen as proof that the display is where the driver expects it, if the accelerator add-on chose the direct start. See [accel-driver/README.md](accel-driver/README.md#starting-directly) |
@@ -154,6 +163,29 @@ For the Metal cube, run from the repo root.
 sudo env DYLD_INSERT_LIBRARIES="$PWD/build/libTVKMetalInsert.dylib" TVK_PRESENT=quad TVK_SURFACE=reuse \
   ./build/tvk-metal-cube --fps 0 --seconds 30
 ```
+
+## Video decoder
+
+The chip's video engines need NVIDIA's firmware. It isn't in this repo and may not be passed on. This script downloads NVIDIA's own old Linux driver and takes the firmware out of it, for your own use. Read NVIDIA's licence first; the script shows the link.
+
+```bash
+python3 vulkan/video/fetch-video-firmware.py --out "$HOME/tvk-firmware"
+```
+
+Build the test program on the Mac:
+
+```bash
+cd vulkan/video && clang -O2 -Wall -I../core -I../backend tvkvideo.c decode.c h264.c vp4.c ../backend/tvk_iokit.c \
+  -framework IOKit -framework CoreFoundation -o tvk-metal-video
+```
+
+With `tvkvideo=1` set, decode a raw H.264 file. `-` in place of the output name only measures the speed.
+
+```bash
+sudo ./tvk-metal-video decode "$HOME/tvk-firmware" clip.h264 /tmp/out 60
+```
+
+Tried so far: four progressive H.264 clips from 400x300 to 1920x1080. Interlaced video and other codecs are not.
 
 ## Experimental switches
 

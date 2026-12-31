@@ -27,11 +27,12 @@
  * Adapted from Linux 6.12 nouveau nvkm/engine/fifo/{g84,nv50}.c,
  * engine/gr/nv50.c, engine/dma/usernv50.c and core/ramht.c (MIT).
  */
-#include "tvk_hw.h"
+#include "video.h"
 
 enum {
     DESC = GPU_INST + 0x20, FC = GPU_INST + 0x4200,
     CACHE = GPU_INST + 0x4400, HT = GPU_INST + 0x6000,
+    VCTX = GPU_INST + 0xf000, /* three 256-byte engine contexts */
     PUSH_DMA = 0xe000, VM_DMA = 0xe020, NOTIFY = 0xe040, ENGINE = 0xe060,
     SLOT = 0x2604, IB_GET = 0xc02088, MASK = 0x2520, EVICT = 0x32fc
 };
@@ -49,6 +50,9 @@ static const struct dma_name dma[] = {
 static int valid_names(const struct tvk_engine_object *o, uint32_t n)
 {
     if (n > TVK_MAX_CHANNEL_OBJECTS || (!o && n)) return 0;
+    uint32_t video = 0;
+    for (uint32_t i = 0; i < n; ++i) video += gpu_video_unit(o[i].oclass) >= 0;
+    if (video && video != n) return 0; /* video or graphics, not both */
     for (uint32_t i = 0; i < n; ++i) {
         if (!o[i].handle) return 0;
         for (uint32_t j = 0; j < DMA_COUNT; ++j)
@@ -57,7 +61,8 @@ static int valid_names(const struct tvk_engine_object *o, uint32_t n)
             if (o[j].handle == o[i].handle) return 0;
         switch (o[i].oclass) {
         case TVK_CLASS_M2MF: case TVK_CLASS_2D:
-        case TVK_CLASS_COMPUTE: case TVK_CLASS_3D: break;
+        case TVK_CLASS_COMPUTE: case TVK_CLASS_3D:
+        case TVK_CLASS_MSVLD: case TVK_CLASS_MSPDEC: case TVK_CLASS_MSPPP: break;
         default: return 0;
         }
     }
@@ -80,7 +85,8 @@ static void write_objects(struct gpu *g, const struct tvk_engine_object *o, uint
             uint32_t offset = ENGINE + j * 16;
             st(g, gpu_private(g, GPU_INST) + offset, o[j].oclass);
             h = o[j].handle;
-            ctx = (1u << 20) | (offset >> 4);  /* GR engine id 1 */
+            const int e = gpu_video_unit(o[j].oclass);
+            ctx = ((e < 0 ? 1u : gpu_video_units[e].id) << 20) | (offset >> 4); /* GR is id 1 */
         }
         uint32_t slot = (h ^ (h >> 12) ^ (h >> 24)) & 0xfffu;
         for (uint32_t probe = 0; probe < i; ++probe) {
@@ -99,7 +105,9 @@ static void write_instance(struct gpu *g, const struct tvk_engine_object *o, uin
 {
     /* Keep the live client's page directory at +200..+41ff. */
     zero_mem(g, gpu_private(g, GPU_INST), 0x200);
-    zero_mem(g, gpu_private(g, FC), 0x10000 - 0x4200);
+    zero_mem(g, gpu_private(g, FC), VCTX - FC);
+    /* Like the graphics context, the video ones stay across a switch between programs. */
+    if (!g->restoring) zero_mem(g, gpu_private(g, VCTX), 0x1000);
     zero_mem(g, gpu_private(g, GPU_IB), 8192);
     zero_mem(g, gpu_private(g, GPU_PUSH), 4096);
     zero_mem(g, gpu_private(g, GPU_SEM), 4096);
@@ -131,6 +139,16 @@ static void write_instance(struct gpu *g, const struct tvk_engine_object *o, uin
     st(g, gpu_private(g, GPU_INST) + NOTIFY + 4, gpu_private(g, GPU_NOTE) + 31);
     st(g, gpu_private(g, GPU_INST) + NOTIFY + 8, gpu_private(g, GPU_NOTE));
     st(g, gpu_private(g, GPU_INST) + NOTIFY + 20, 0x10000);
+    for (uint32_t i = 0; i < n; ++i) {
+        const int e = gpu_video_unit(o[i].oclass);
+        if (e < 0) continue;
+        const uint32_t ptr = gpu_private(g, GPU_INST) + gpu_video_units[e].ectx;
+        const uint32_t ctx = gpu_private(g, VCTX) + 0x100u * (uint32_t)e;
+        st(g, ptr, 0x190000);
+        st(g, ptr + 4, ctx + 255);
+        st(g, ptr + 8, ctx);
+        st(g, ptr + 12, ctx);
+    }
     write_objects(g, o, n);
     st(g, GPU_LIST, 1);
 }
@@ -221,6 +239,17 @@ int gpu_channel_stop(void *ctx, uint64_t cookie)
     if (gpu_wait(g, EVICT, 0x80000000u, 0) || unhealthy(g)) goto retain;
     wr(g, MASK, mask);
 
+    /* g84_ectx_bind's unbind, for each video engine on this channel. Engines that are
+     * already powered off have nothing to give back. */
+    reason = 0xc009;
+    for (uint32_t e = 0, held = g->video_mc ? gpu_video_bound(g) : 0; e < 3; ++e) {
+        if (!(held & 1u << e)) continue;
+        wr(g, MASK, (mask & ~0x3fu) | 1u << (gpu_video_units[e].id - 1));
+        wr(g, EVICT, gpu_private(g, GPU_INST) >> 12);
+        if (gpu_wait(g, EVICT, 0x80000000u, 0) || unhealthy(g)) goto retain;
+        wr(g, MASK, mask);
+    }
+
     reason = 0xc007;
     wr(g, SLOT, 0);
     if (rd(g, SLOT) || (rd(g, MASK) & 0x3f) != 0x3f ||
@@ -228,6 +257,7 @@ int gpu_channel_stop(void *ctx, uint64_t cookie)
 
     reason = 0xc008;
     zero_mem(g, gpu_private(g, DESC), 24);
+    zero_mem(g, gpu_private(g, GPU_INST) + 0x40, 0x60);
     if (gpu_flush(g)) goto retain;
     for (uint32_t i = 0; i < 24; i += 4)
         if (ld(g, gpu_private(g, DESC) + i)) goto retain;

@@ -4,12 +4,13 @@ from pathlib import Path
 v = Path(__file__).resolve().parents[1]
 mutants = [
  ('a look takes the turn', 'hw/share.inc', 'if (h->op==TVK_OP_GET_INFO || h->op==TVK_OP_SYSTEM) return', 'if (0) return'),
- ('a look takes the turn in the kext', 'kext/TVKGPU.cpp', ' && q->op!=TVK_OP_GET_INFO && q->op!=TVK_OP_SYSTEM', ''),
+ ('a look takes the turn in the kext', 'kext/TVKGPU.cpp', ' && q->op!=TVK_OP_GET_INFO && q->op!=TVK_OP_SYSTEM && !dev->choose(id)', ' && !dev->choose(id)'),
+ ('a look waits for the desktop', 'kext/TVKGPU.cpp', ' && q->op!=TVK_OP_GET_INFO && q->op!=TVK_OP_SYSTEM)\n            waited|=', ')\n            waited|='),
  ('no desktop refuses a close', 'kext/Present.inc', 'g->share.owner[GPU_DESKTOP].id && !choose', '!choose'),
  ('failed switch reads as unsupported', 'kext/Present.inc', '        return kIOReturnError;\n    finish(true);', '        return kIOReturnUnsupported;\n    finish(true);'),
  ("an app's reset blocks a publish", 'kext/Present.inc', 'gpu_owner_resets(g,GPU_DESKTOP) != p.resets', 'g->resets != p.resets'),
  ("an app's reset blocks a flip", 'kext/Present.inc', 'match->resets == gpu_owner_resets(g,GPU_DESKTOP)', 'match->resets == g->resets'),
- ('a signal spins', 'kext/TVKGPU.cpp', 'delta,THREAD_UNINT)', 'delta,THREAD_ABORTSAFE)'),
+ ('a signal spins', 'kext/TVKGPU.cpp', 'delta,THREAD_UNINT);\n            }\n        }', 'delta,THREAD_ABORTSAFE);\n            }\n        }'),
  ('logout while waiting', 'kext/TVKGPU.cpp', 'waited && !admitted()', 'waited && !dev'),
 ]
 with tempfile.TemporaryDirectory() as tmp:

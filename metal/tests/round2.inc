@@ -78,6 +78,155 @@ static int alpha_probe(id<MTLDevice> d,id<MTLCommandQueue> q){
     [a getBytes:row bytesPerRow:8 fromRegion:MTLRegionMake2D(0,0,8,1) mipmapLevel:0];
     return row[0]>=159&&row[0]<=160&&row[7]==64;
 }
+// Compressed pictures (2026-12-31): blocks go in and come back unchanged, and the chip decodes them.
+static int bc_probe(id<MTLDevice> d,id<MTLCommandQueue> q){
+    if(!d.supportsBCTextureCompression)return 0;
+    MTLTextureDescriptor *desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC1_RGBA
+        width:8 height:8 mipmapped:YES];
+    desc.storageMode=MTLStorageModeShared;desc.usage=MTLTextureUsageShaderRead;
+    id<MTLTexture> t=[d newTextureWithDescriptor:desc];
+    // One solid colour per block: red, green, blue, white. Caller rows are padded to 24 bytes.
+    const uint16_t colour[4]={0xf800,0x07e0,0x001f,0xffff};
+    const uint32_t expect[4]={0xff0000ff,0xff00ff00,0xffff0000,0xffffffff};
+    uint8_t in[48]={0},back[48]={0};
+    for(unsigned i=0;i<4;i++){
+        uint8_t *block=in+(i/2)*24+(i%2)*8;
+        block[0]=block[2]=(uint8_t)colour[i];block[1]=block[3]=(uint8_t)(colour[i]>>8);
+    }
+    if(!t)return 0;
+    [t replaceRegion:MTLRegionMake2D(0,0,8,8) mipmapLevel:0 withBytes:in bytesPerRow:24];
+    [t replaceRegion:MTLRegionMake2D(0,0,2,2) mipmapLevel:2 withBytes:in+8 bytesPerRow:8];
+    [t getBytes:back bytesPerRow:24 fromRegion:MTLRegionMake2D(0,0,8,8) mipmapLevel:0];
+    if(memcmp(in,back,sizeof in))return 0;
+    uint8_t zero[32]={0};
+    id<MTLBuffer> copy=shared(d,zero,sizeof zero);
+    id<MTLRenderPipelineState> ps=pipeline(d,MTLPixelFormatRGBA8Unorm,0,1,0);
+    id<MTLSamplerState> sampler=[d newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
+    if(!copy||!ps||!sampler)return 0;
+    id<MTLCommandBuffer> c=[q commandBuffer];
+    id<MTLBlitCommandEncoder> b=[c blitCommandEncoder];
+    [b copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:(MTLOrigin){0} sourceSize:MTLSizeMake(8,8,1)
+        toBuffer:copy destinationOffset:0 destinationBytesPerRow:16 destinationBytesPerImage:32];
+    [b endEncoding];
+    if(!submit(c))return 0;
+    for(unsigned i=0;i<2;i++)if(memcmp((uint8_t *)copy.contents+i*16,in+i*24,16))return 0;
+    for(unsigned i=0;i<4;i++){
+        id<MTLTexture> out=image2d(d,MTLPixelFormatRGBA8Unorm,2,2,MTLTextureUsageRenderTarget);
+        if(!out)return 0;
+        c=[q commandBuffer];
+        id<MTLRenderCommandEncoder> e=[c renderCommandEncoderWithDescriptor:pass(out,nil)];
+        [e setRenderPipelineState:ps];[e setFragmentTexture:t atIndex:0];[e setFragmentSamplerState:sampler atIndex:0];
+        cover(e,i%2?.75f:.25f,i/2?.75f:.25f);[e endEncoding];
+        if(!submit(c))return 0;
+        uint32_t got=0;
+        [out getBytes:&got bytesPerRow:4 fromRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0];
+        if(got!=expect[i]){fprintf(stderr,"bc block %u: %08x\n",i,got);return 0;}
+    }
+    // The two formats the driver unpacks itself keep the caller's blocks.
+    for(unsigned f=0;f<2;f++){
+        desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f?MTLPixelFormatBC7_RGBAUnorm:MTLPixelFormatBC6H_RGBUfloat
+            width:4 height:4 mipmapped:NO];
+        desc.storageMode=MTLStorageModeShared;desc.usage=MTLTextureUsageShaderRead;
+        t=[d newTextureWithDescriptor:desc];
+        if(!t)return 0;
+        [t replaceRegion:MTLRegionMake2D(0,0,4,4) mipmapLevel:0 withBytes:in bytesPerRow:16];
+        [t getBytes:back bytesPerRow:16 fromRegion:MTLRegionMake2D(0,0,4,4) mipmapLevel:0];
+        if(memcmp(in,back,16))return 0;
+    }
+    return 1;
+}
+// Four samples (2026-12-31): a slanted edge comes out half tone, and the samples survive a second pass.
+static int msaa_probe(id<MTLDevice> d,id<MTLCommandQueue> q){
+    if(![d supportsTextureSampleCount:4]||[d supportsTextureSampleCount:2])return 0;
+    MTLTextureDescriptor *desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+        width:8 height:8 mipmapped:NO];
+    desc.textureType=MTLTextureType2DMultisample;desc.sampleCount=4;
+    desc.storageMode=MTLStorageModePrivate;desc.usage=MTLTextureUsageRenderTarget;
+    id<MTLTexture> many=[d newTextureWithDescriptor:desc];
+    id<MTLTexture> first=image2d(d,MTLPixelFormatRGBA8Unorm,8,8,MTLTextureUsageRenderTarget);
+    id<MTLTexture> again=image2d(d,MTLPixelFormatRGBA8Unorm,8,8,MTLTextureUsageRenderTarget);
+    MTLRenderPipelineDescriptor *pd=pipeline_descriptor(d,MTLPixelFormatRGBA8Unorm,0,0,0);
+    pd.rasterSampleCount=4;
+    id<MTLRenderPipelineState> ps=[d newRenderPipelineStateWithDescriptor:pd error:NULL];
+    if(!many||many.sampleCount!=4||!first||!again||!ps)return 0;
+    struct point half[]={{{-1,-1,.5,1},{1,1,1,1}},{{1,-1,.5,1},{1,1,1,1}},{{-1,1,.5,1},{1,1,1,1}}};
+    MTLRenderPassDescriptor *p=pass(many,nil);
+    p.colorAttachments[0].clearColor=MTLClearColorMake(0,0,0,1);
+    p.colorAttachments[0].resolveTexture=first;
+    p.colorAttachments[0].storeAction=MTLStoreActionStoreAndMultisampleResolve;
+    id<MTLCommandBuffer> c=[q commandBuffer];
+    id<MTLRenderCommandEncoder> e=[c renderCommandEncoderWithDescriptor:p];
+    if(!e)return 0;
+    [e setRenderPipelineState:ps];[e setVertexBytes:half length:sizeof half atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[e endEncoding];
+    if(!submit(c))return 0;
+    p=pass(many,nil);
+    p.colorAttachments[0].loadAction=MTLLoadActionLoad;
+    p.colorAttachments[0].resolveTexture=again;
+    p.colorAttachments[0].storeAction=MTLStoreActionMultisampleResolve;
+    c=[q commandBuffer];e=[c renderCommandEncoderWithDescriptor:p];
+    if(!e)return 0;
+    [e endEncoding];
+    if(!submit(c))return 0;
+    uint8_t a[256],b[256];
+    [first getBytes:a bytesPerRow:32 fromRegion:MTLRegionMake2D(0,0,8,8) mipmapLevel:0];
+    [again getBytes:b bytesPerRow:32 fromRegion:MTLRegionMake2D(0,0,8,8) mipmapLevel:0];
+    unsigned full=0,none=0,partial=0;
+    for(unsigned i=0;i<64;i++){
+        uint8_t red=a[i*4];
+        if(red==255)full++;else if(!red)none++;else partial++;
+    }
+    if(!full||!none||!partial||memcmp(a,b,sizeof a)){
+        fprintf(stderr,"msaa full %u none %u partial %u same %d\n",full,none,partial,!memcmp(a,b,sizeof a));
+        return 0;
+    }
+    return 1;
+}
+// More pictures (2026-12-31): each comes back byte for byte, and a 16-bit depth test hides the farther draw.
+static int more_formats_probe(id<MTLDevice> d,id<MTLCommandQueue> q){
+    const struct {MTLPixelFormat format;unsigned bytes;BOOL drawn;} list[]={
+        {MTLPixelFormatR8Snorm,1,YES},{MTLPixelFormatRG8Snorm,2,YES},{MTLPixelFormatRGBA8Snorm,4,YES},
+        {MTLPixelFormatR16Snorm,2,YES},{MTLPixelFormatRG16Snorm,4,YES},{MTLPixelFormatRGBA16Snorm,8,YES},
+        {MTLPixelFormatRGB10A2Uint,4,YES},{MTLPixelFormatRGB9E5Float,4,NO}};
+    for(unsigned i=0;i<sizeof list/sizeof *list;i++){
+        id<MTLTexture> t=image2d(d,list[i].format,4,4,
+            MTLTextureUsageShaderRead|(list[i].drawn?MTLTextureUsageRenderTarget:0));
+        uint8_t in[128],back[128]={0};
+        for(unsigned n=0;n<sizeof in;n++)in[n]=(uint8_t)(n*7+1);
+        NSUInteger row=4*list[i].bytes;
+        if(!t){fprintf(stderr,"format %lu missing\n",(unsigned long)list[i].format);return 0;}
+        [t replaceRegion:MTLRegionMake2D(0,0,4,4) mipmapLevel:0 withBytes:in bytesPerRow:row];
+        [t getBytes:back bytesPerRow:row fromRegion:MTLRegionMake2D(0,0,4,4) mipmapLevel:0];
+        if(memcmp(in,back,4*row)){fprintf(stderr,"format %lu differs\n",(unsigned long)list[i].format);return 0;}
+    }
+    id<MTLTexture> colour=image2d(d,MTLPixelFormatRGBA8Unorm,4,4,MTLTextureUsageRenderTarget);
+    id<MTLTexture> depth=image2d(d,MTLPixelFormatDepth16Unorm,4,4,MTLTextureUsageRenderTarget);
+    MTLRenderPipelineDescriptor *pd=pipeline_descriptor(d,MTLPixelFormatRGBA8Unorm,0,0,0);
+    pd.depthAttachmentPixelFormat=MTLPixelFormatDepth16Unorm;
+    id<MTLRenderPipelineState> ps=[d newRenderPipelineStateWithDescriptor:pd error:NULL];
+    MTLDepthStencilDescriptor *ds=[MTLDepthStencilDescriptor new];
+    ds.depthCompareFunction=MTLCompareFunctionLess;ds.depthWriteEnabled=YES;
+    id<MTLDepthStencilState> less=[d newDepthStencilStateWithDescriptor:ds];
+    if(!colour||!depth||!ps||!less)return 0;
+    MTLRenderPassDescriptor *p=pass(colour,depth);
+    p.depthAttachment.loadAction=MTLLoadActionClear;p.depthAttachment.clearDepth=1;
+    id<MTLCommandBuffer> c=[q commandBuffer];
+    id<MTLRenderCommandEncoder> e=[c renderCommandEncoderWithDescriptor:p];
+    if(!e)return 0;
+    [e setRenderPipelineState:ps];[e setDepthStencilState:less];
+    for(unsigned i=0;i<2;i++){
+        // Red near (.25), then green farther away (.75).
+        float z=i?.75f:.25f,red=i?0:1,green=i?1:0;
+        struct point all[]={{{-1,-1,z,1},{red,green,0,1}},{{-1,3,z,1},{red,green,0,1}},{{3,-1,z,1},{red,green,0,1}}};
+        [e setVertexBytes:all length:sizeof all atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    }
+    [e endEncoding];
+    if(!submit(c))return 0;
+    uint32_t got=0;
+    [colour getBytes:&got bytesPerRow:4 fromRegion:MTLRegionMake2D(1,1,1,1) mipmapLevel:0];
+    return got==0xff0000ff;
+}
 static int stencil_probe(id<MTLDevice> d,id<MTLCommandQueue> q){
     id<MTLTexture> a=image2d(d,MTLPixelFormatRGBA8Unorm,8,8,MTLTextureUsageRenderTarget);
     id<MTLTexture> s=image2d(d,MTLPixelFormatStencil8,8,8,MTLTextureUsageRenderTarget);

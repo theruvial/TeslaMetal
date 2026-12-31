@@ -14,7 +14,8 @@ In the private tree, on the test Mac, the GPU draws the whole logged-in desktop 
 
 - A plain moving window ran at about 53 to 56 pictures a second and one with blur at about 34. No tearing was seen by eye.
 - macOS is told there is a hardware pointer. The add-on lays it over the finished picture with the processor.
-- Sleep, mode changes and a second screen don't work or are untested.
+- The brightness slider and keys and screen tints work, confirmed by eye on 2026-12-31.
+- System sleep, mode changes and a second screen don't work or are untested.
 
 This published copy has passed its PC tests only. **It hasn't been built or run on a Mac.**
 
@@ -94,6 +95,25 @@ Other commands. All need root.
 The plug-in also sets `CA_DISABLE_GENERIC_SHADERS` in WindowServer, because shapes went missing while Core Animation's stand-in shader was in use (the cause is inferred).
 
 WindowServer then has to be restarted, which **logs you out**. TVKGPU also needs `tvkdesktop=1`. Getting WindowServer to load the plug-in took more on our test Mac: library signature checks turned off (`amfi_get_out_of_my_way=1`) and a changed sandbox profile. Turning those checks off lets untrusted code load into system programs. The sandbox steps aren't in this repo.
+
+## Brightness and colour
+
+These boot arguments are for TVKScreen. All are off unless set to `1`.
+
+| Boot argument | Meaning |
+|---|---|
+| `tvkbright=1` | Offer macOS a brightness control, so the slider and the keys change the panel's light |
+| `tvkscreensleep=1` | Turn the panel's light off when macOS turns the display off |
+| `tvkcolour=1` | Accept colour tables from the login program below |
+| `tvkvblidle=1` | Stop the refresh timer when nobody asks for it. On the test Mac it never did stop, and did no harm |
+
+macOS doesn't hand its colour table to a driver like this one. A small program in your login session reads the table once a second and passes it on. Run this without `sudo`:
+
+```bash
+bash colour/follow.sh on
+```
+
+`follow.sh off` removes it again. `build/tvkcolour tint 1 0.8 0.6 10` tints the screen for ten seconds.
 
 ## Starting directly
 

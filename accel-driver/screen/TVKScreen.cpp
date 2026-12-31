@@ -1,7 +1,8 @@
 // Our own screen driver, first version: adopt the running picture and change nothing.
 // Why (2026-12-30): the panel belongs to macOS's boot framebuffer, which holds one picture and blocks system sleep.
 // v1 answers as that driver does. It sets no clock, mode or output and writes no display register.
-// Gamma tables are accepted and ignored, as the boot framebuffer's IOBootNDRV does.
+// Gamma tables are accepted and ignored, as the boot framebuffer's IOBootNDRV does, unless tvkcolour=1: then they are
+// turned into the chip's colour table and handed to the accelerator, which has the registers (../kext/Colour.inc).
 // Off unless tvkscreen=1. tvkoff=1 always wins. Every refusal is in probe, so the boot framebuffer keeps the screen.
 // Power handling follows Apple's published IONDRVFramebuffer; the timer vertical blank follows NullMoth's
 // NMGopFB (kexts/NMGopFB/gopfb.cpp). SPDX-License-Identifier: GPL-3.0-only
@@ -12,6 +13,7 @@
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/graphics/IOFramebuffer.h>
+#include <IOKit/ndrvsupport/IOMacOSVideo.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceMemory.h>
 #include <pexpert/pexpert.h>
@@ -28,7 +30,11 @@ __private_extern__ kmod_stop_func_t *_antimain = nullptr;
 #include "tvk_hw.h"
 #include "kext/display.h"
 #include "check.h"
+#include "Sleep.h"
 #include "../kext/Pointer.h"
+#include "Bright.h"
+#include "VblIdle.h"
+#include "../kext/Colour.h"
 
 #define SAY(fmt, ...) IOLog("TVKScreen: " fmt "\n", ##__VA_ARGS__)
 
@@ -45,7 +51,7 @@ static uint32_t lookRegister(void *c, uint32_t a) {
 static uint32_t lookInstance(void *c, uint32_t a) {
     return (a & 3) || a >= 0x10000 ? ~0u : static_cast<TVKLook *>(c)->instance[a / 4];
 }
-static bool displayStateOK(IOPCIDevice *card) {
+static bool displayStateOK(IOPCIDevice *card, uint32_t *slider) {
     IODeviceMemory *registers = card->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
     IODeviceMemory *instance = IODeviceMemory::withRange(GPU_PHYS, 0x10000);
     IOMemoryMap *r = registers ? registers->map(kIOMapInhibitCache | kIOMapReadOnly) : nullptr;
@@ -65,6 +71,8 @@ static bool displayStateOK(IOPCIDevice *card) {
             const unsigned cause = scanout::display(d, false);
             SAY("display check %u", cause);
             ok = cause == scanout::OK || cause == scanout::UnknownBase;
+            // The firmware's brightness, so the slider starts where the panel is (output 0, kext/Panel.h).
+            *slider = tvkSlider(lookRegister(&look, 0x61c084) & 0xffffff, lookRegister(&look, 0x61c080) & 0xffffff);
         }
     }
     if (d) IOFree(d, sizeof(gpu));
@@ -89,6 +97,7 @@ class NVDA : public IOFramebuffer {
     int vblEnabled = 0;
     thread_call_t vblTimer = nullptr;
     uint64_t vblNext = 0;
+    TVKVblIdle vblIdle;
 
     // 1.0 in 16.16 until WindowServer sets another. Without an answer CoreDisplay skips the display's profile
     // (NullMoth, kexts/NVRMFB/fb/nvrm-fb.cpp:5537), and on the test Mac it made a colour table of length 0 (2026-12-30).
@@ -99,9 +108,43 @@ class NVDA : public IOFramebuffer {
     }
     int connectProc = 0; // only its address is used
     unsigned gammaSeen = 0;
-    IOReturn sawGamma(UInt32 channels, UInt32 count, UInt32 width) {
-        if (gammaSeen++ < 4) SAY("gamma table: %u channels, %u entries of %u bits, accepted and not applied",
-                                 unsigned(channels), unsigned(count), unsigned(width));
+    bool colour = false; // tvkcolour=1
+    uint16_t lut[TVK_LUT_WORDS] = {};
+    TVKColourKind lutKind = TVK_COLOUR_IGNORE; // the last table that was not ignored
+    void (*colourSink)(const uint16_t *table) = nullptr; // the accelerator's
+    void handColour() {
+        void (*to)(const uint16_t *) = __atomic_load_n(&colourSink, __ATOMIC_ACQUIRE);
+        if (to && lutKind != TVK_COLOUR_IGNORE) to(lutKind == TVK_COLOUR_TABLE ? lut : nullptr);
+    }
+    // Two callers: macOS (setGammaTable) and the login program (setProperties).
+    IOLock *gammaLock = nullptr;
+    IOReturn takeGamma(UInt32 channels, UInt32 count, UInt32 width, const void *data) {
+        if (gammaLock) IOLockLock(gammaLock);
+        const IOReturn r = sawGamma(channels, count, width, data);
+        if (gammaLock) IOLockUnlock(gammaLock);
+        return r;
+    }
+    IOReturn sawGamma(UInt32 channels, UInt32 count, UInt32 width, const void *data) {
+        static const char *const kinds[] = { "ignored", "a straight line, no table", "a table" };
+        TVKColourKind kind = TVK_COLOUR_IGNORE;
+        if (colour) {
+            // Built aside: an ignored table must leave the last one as it is.
+            uint16_t *next = static_cast<uint16_t *>(IOMalloc(sizeof lut));
+            if (!next) return kIOReturnNoMemory;
+            kind = tvkColourBuild(data, channels, count, width, next);
+            if (kind != TVK_COLOUR_IGNORE) {
+                bcopy(next, lut, sizeof lut);
+                lutKind = kind;
+                handColour();
+            }
+            IOFree(next, sizeof lut);
+        }
+        if (gammaSeen++ < 12) {
+            SAY("gamma table: %u channels, %u entries of %u bits, %s", unsigned(channels), unsigned(count), unsigned(width),
+                colour ? kinds[kind] : "accepted and not applied");
+            if (kind != TVK_COLOUR_IGNORE) SAY("gamma table: full values red %u green %u blue %u of 16376",
+                                               lut[255 * 4], lut[255 * 4 + 1], lut[255 * 4 + 2]);
+        }
         return kIOReturnSuccess;
     }
 
@@ -109,6 +152,31 @@ class NVDA : public IOFramebuffer {
     TVKPointerSink *sink = nullptr;
     uint32_t *pointer = nullptr; // the converted image, kept until a restart
     unsigned pointerImages = 0;
+    void (*light)(bool on) = nullptr; // the accelerator's: it has the chip's registers, this driver only reads
+#ifdef TVK_HOST
+public:
+#endif
+    TVKBrightness *brightness = nullptr;
+    uint32_t firstSlider = TVKSliderMax;
+    void panel(bool on) {
+        void (*to)(bool) = __atomic_load_n(&light, __ATOMIC_ACQUIRE);
+        SAY("display %s%s", on ? "on" : "off", to ? "" : ", no accelerator to switch the light");
+        if (to) to(on);
+    }
+
+    // Real sleep is allowed only with tvkscreensleep=1 (Sleep.h). The registers stay mapped, read-only, for its record.
+    IOPCIDevice *chip = nullptr;
+    IOMemoryMap *window = nullptr;
+    IOPMPowerState states[3] = {};
+    bool canSleep() const { return window != nullptr; }
+    void sleepRecord(bool waking) {
+        if (!canSleep()) return;
+        const volatile uint32_t *r = reinterpret_cast<volatile uint32_t *>(window->getVirtualAddress());
+        const auto read = [r](uint32_t a) { return r[a / 4]; };
+        if (!waking) { asleep.take(read); SAY("going to sleep"); return; }
+        lost = asleep.changed(read, [](uint32_t a, uint32_t was, uint32_t now) { SAY("wake: %06x was %08x now %08x", a, was, now); });
+        SAY("woke: %u registers differ", lost);
+    }
 
     uint32_t refresh() const { return timed ? timing.refresh : 60u << 16; }
     void armVbl() {
@@ -121,11 +189,17 @@ class NVDA : public IOFramebuffer {
         NVDA *s = static_cast<NVDA *>(me);
         IOFBInterruptProc proc = __atomic_load_n(&s->vblProc, __ATOMIC_ACQUIRE);
         if (!proc) return;
-        if (__atomic_load_n(&s->vblEnabled, __ATOMIC_ACQUIRE)) proc(s->vblTarget, s->vblRef);
+        if (__atomic_load_n(&s->vblEnabled, __ATOMIC_SEQ_CST)) proc(s->vblTarget, s->vblRef);
+        else if (s->vblIdle.mayStop(&s->vblEnabled)) {
+            if (s->vblIdle.stops <= 16) SAY("vblank timer stopped, %u times so far", s->vblIdle.stops);
+            return;
+        }
         s->armVbl();
     }
 
 public:
+    TVKSleepRecord asleep = {};
+    unsigned lost = 0;
     IOService *probe(IOService *provider, SInt32 *score) override {
         if (argument("tvkoff") == 1 || argument("tvkscreen") != 1) return nullptr;
         IOPCIDevice *card = OSDynamicCast(IOPCIDevice, provider->getParentEntry(gIOServicePlane));
@@ -154,9 +228,10 @@ public:
         const char *why = tvkScreenRefusal(f);
         const OSMetaClass *parent = OSTypeID(IOFramebuffer);
         if (!why && (!parent || parent->getClassSize() != sizeof(IOFramebuffer))) why = "IOFramebuffer is another size";
-        if (!why && !displayStateOK(card)) why = "display state";
+        if (!why && !displayStateOK(card, &firstSlider)) why = "display state";
         if (why) { SAY("refused: %s; the boot framebuffer keeps the screen", why); return nullptr; }
         base = f.base;
+        chip = card;
         OSData *panel = OSDynamicCast(OSData, provider->getProperty("EDID"));
         if (panel && panel->getLength() >= sizeof edid) {
             bcopy(panel->getBytesNoCopy(), edid, sizeof edid);
@@ -173,26 +248,45 @@ public:
         if (!base || !id || !index) return false;
         setProperty("IOFBDependentID", id);
         setProperty("IOFBDependentIndex", index);
-        setProperty("IOFBGammaWidth", 8, 32);
+        colour = argument("tvkcolour") == 1;
+        if (colour && !gammaLock) gammaLock = IOLockAlloc();
+        setProperty("IOFBGammaWidth", colour ? TVK_LUT_WIDTH : 8, 32);
         setProperty("IOFBGammaCount", 256, 32);
         if (!IOFramebuffer::start(provider)) { SAY("IOFramebuffer::start failed"); return false; }
-        SAY("adopted the screen");
+        IODeviceMemory *registers = argument("tvkscreensleep") == 1 ?
+            chip->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0) : nullptr;
+        window = registers ? registers->map(kIOMapInhibitCache | kIOMapReadOnly) : nullptr;
+        SAY("adopted the screen%s", canSleep() ? ", sleep allowed" : "");
+        if (colour && gammaLock) setProperty("TVKColourFollow", 1, 32); // colour/follow.c looks for this
+        // Before macOS starts its display object below us, which searches here for who can set brightness.
+        if (argument("tvkbright") == 1) {
+            brightness = new TVKBrightness;
+            if (brightness && brightness->init() && brightness->attach(this)) brightness->shows(firstSlider);
+            else if (brightness) { brightness->release(); brightness = nullptr; }
+            SAY("brightness offered: %d, now %u of %u", brightness != nullptr, unsigned(firstSlider), unsigned(TVKSliderMax));
+        }
         return true;
     }
 
     void stop(IOService *provider) override {
         unregisterInterrupt(&vblProc);
+        if (window) window->release();
+        window = nullptr;
+        if (brightness) { brightness->write(nullptr); brightness->detach(this); brightness->release(); brightness = nullptr; }
         IOFramebuffer::stop(provider);
     }
 
     IOReturn enableController() override {
         if (!powered) {
-            // As the boot framebuffer: three states, all blocking system sleep. v1 cannot restore a display.
-            static IOPMPowerState states[3] = {
-                { 1, kIOPMPreventSystemSleep, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
-                { 1, kIOPMPreventSystemSleep, 0, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
-                { 1, kIOPMPreventSystemSleep | kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+            // As the boot framebuffer: three states, all blocking system sleep. Nothing restores a display yet, so
+            // sleep is only let through for the measurement in Sleep.h.
+            const unsigned long hold = canSleep() ? 0 : kIOPMPreventSystemSleep;
+            const IOPMPowerState wanted[3] = {
+                { 1, hold, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+                { 1, hold, 0, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+                { 1, hold | kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
             };
+            for (unsigned i = 0; i < 3; ++i) states[i] = wanted[i];
             registerPowerDriver(this, states, 3);
             temporaryPowerClampOn();
             changePowerStateTo(1);
@@ -223,10 +317,13 @@ public:
         const unsigned to = value > 2 ? 2 : unsigned(value);
         TVKPowerEvent events[4];
         tvkPowerEvents(power, to, events);
+        const bool waking = power == 0;
         power = to;
+        if (waking || to == 0) sleepRecord(waking); // before the light goes off, and as soon as we are back
         for (TVKPowerEvent e : events) {
             if (e == TVKP_WILL_OFF) handleEvent(kIOFBNotifyWillPowerOff);
-            if (e == TVKP_DID_OFF) handleEvent(kIOFBNotifyDidPowerOff);
+            if (e == TVKP_DID_OFF) { handleEvent(kIOFBNotifyDidPowerOff); panel(false); }
+            if (e == TVKP_WILL_ON) panel(true);
             if (e == TVKP_WILL_ON) handleEvent(kIOFBNotifyWillPowerOn);
             if (e == TVKP_DID_ON) handleEvent(kIOFBNotifyDidPowerOn);
             if (e == TVKP_WILL_SLEEP) handleEvent(kIOFBNotifyWillSleep, reinterpret_cast<void *>(1));
@@ -237,6 +334,21 @@ public:
 
     using IOFramebuffer::callPlatformFunction;
     IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *a, void *b, void *c, void *d) override {
+        if (name && name->isEqualTo("TVKPanelPower")) {
+            __atomic_store_n(&light, reinterpret_cast<void (*)(bool)>(a), __ATOMIC_RELEASE);
+            if (a && power != 2) panel(false); // the display went to sleep before the accelerator came
+            return kIOReturnSuccess;
+        }
+        if (name && name->isEqualTo("TVKPanelLevel")) {
+            if (!brightness) return kIOReturnUnsupported;
+            brightness->write(reinterpret_cast<void (*)(uint32_t)>(a));
+            return kIOReturnSuccess;
+        }
+        if (name && name->isEqualTo("TVKColourSink")) {
+            __atomic_store_n(&colourSink, reinterpret_cast<void (*)(const uint16_t *)>(a), __ATOMIC_RELEASE);
+            handColour(); // the tables came before the accelerator did
+            return kIOReturnSuccess;
+        }
         if (!name || !name->isEqualTo("TVKPointerSink")) return IOFramebuffer::callPlatformFunction(name, wait, a, b, c, d);
         if (a && !pointer) pointer = static_cast<uint32_t *>(IOMalloc(TVK_POINTER * TVK_POINTER * 4));
         if (a && !pointer) return kIOReturnNoMemory;
@@ -356,6 +468,16 @@ public:
         return kIOReturnSuccess;
     }
     IOItemCount getConnectionCount() override { return 1; }
+    // "This is a built-in LCD panel." Without the answer macOS took its plain display class, whose slider and keys never
+    // reach our brightness (seen on the test Mac 2026-12-31; Apple's IOGraphics, AppleBacklightDisplay::probe asks for this).
+    IOReturn getAppleSense(IOIndex index, UInt32 *type, UInt32 *primary, UInt32 *extended, UInt32 *display) override {
+        if (index || argument("tvkbright") != 1) return IOFramebuffer::getAppleSense(index, type, primary, extended, display);
+        if (type) *type = 0;
+        if (primary) *primary = 0;
+        if (extended) *extended = 0;
+        if (display) *display = kPanelTFTConnect;
+        return kIOReturnSuccess;
+    }
     IOReturn getAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t *value) override {
         if (index == 0 && value) {
             if (attribute == kConnectionEnable || attribute == kConnectionCheckEnable) {
@@ -385,9 +507,19 @@ public:
         return IOFramebuffer::setAttributeForConnection(index, attribute, value);
     }
     // No EDID is offered to macOS (no getDDCBlock): the boot framebuffer offers none, and it would rename the display.
-    IOReturn setGammaTable(UInt32 c, UInt32 n, UInt32 w, void *) override { return sawGamma(c, n, w); }
-    IOReturn setGammaTable(UInt32 c, UInt32 n, UInt32 w, void *, bool) override { return sawGamma(c, n, w); }
+    IOReturn setGammaTable(UInt32 c, UInt32 n, UInt32 w, void *d) override { return takeGamma(c, n, w, d); }
+    IOReturn setGammaTable(UInt32 c, UInt32 n, UInt32 w, void *d, bool) override { return takeGamma(c, n, w, d); }
     IOReturn setCLUTWithEntries(IOColorEntry *, UInt32, UInt32, IOOptionBits) override { return kIOReturnSuccess; }
+    // The table from colour/follow.c, because macOS does not call setGammaTable under the accelerated desktop. Any
+    // program may call this, as any program in the session may already tint the screen through CoreGraphics.
+    IOReturn setProperties(OSObject *properties) override {
+        OSDictionary *d = OSDynamicCast(OSDictionary, properties);
+        OSData *table = d ? OSDynamicCast(OSData, d->getObject("TVKColourValues")) : nullptr;
+        if (!table) return IOFramebuffer::setProperties(properties);
+        if (!colour) return kIOReturnUnsupported;
+        if (table->getLength() != 3 * 256 * sizeof(uint16_t)) return kIOReturnBadArgument;
+        return takeGamma(3, 256, 14, table->getBytesNoCopy());
+    }
 
     IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref,
                                       void **interruptRef) override {
@@ -403,6 +535,8 @@ public:
         __atomic_store_n(&vblEnabled, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&vblProc, proc, __ATOMIC_RELEASE);
         *interruptRef = &vblProc;
+        vblIdle.begin(argument("tvkvblidle") == 1);
+        vblNext = 0;
         armVbl();
         return kIOReturnSuccess;
     }
@@ -411,12 +545,14 @@ public:
         if (ref != &vblProc) return kIOReturnBadArgument;
         __atomic_store_n(&vblProc, static_cast<IOFBInterruptProc>(nullptr), __ATOMIC_RELEASE);
         if (vblTimer) thread_call_cancel(vblTimer); // kept allocated: a running call may still hold it
+        vblIdle.end();
         return kIOReturnSuccess;
     }
     IOReturn setInterruptState(void *ref, UInt32 state) override {
         if (ref == &connectProc) return kIOReturnSuccess;
         if (ref != &vblProc) return kIOReturnBadArgument;
-        __atomic_store_n(&vblEnabled, state != 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&vblEnabled, state != 0, __ATOMIC_SEQ_CST);
+        if (state && vblIdle.mustStart()) armVbl();
         return kIOReturnSuccess;
     }
 };

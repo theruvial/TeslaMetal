@@ -170,3 +170,5 @@ extern int tvkGive;
 extern int tvkLater;
 extern TVKDisplayPipe *tvkFirstPipe;
 void tvkPointerConnect(bool on); // the screen driver hands the pointer over, or not any more
+void tvkPanelPower(bool on); // the light behind the panel, any thread
+void tvkPanelBrightness(uint32_t slider); // 0..1024, any thread

@@ -34,9 +34,9 @@ enum {
     THREAD_ABORTSAFE,THREAD_AWAKENED,THREAD_UNINT,THREAD_INTERRUPTED,kIODirectionOut,kIODirectionInOut,
     kIOMapUnique=1,kIOMapInhibitCache=2,kIOMapAnywhere=4,kIOMapReadOnly=8,kIOMemoryKernelUserShared=32,kIOMapWriteCombineCache=64
 };
-static int recoveryArg,showArg,fullArg,thermalWrites;
+static int recoveryArg,showArg,fullArg,thermalWrites,wakeArg;
 static int tvkbootArg,scriptArg;
-static int shareArg;
+static int shareArg, holdArg;
 static const char *processName="firefox";
 static void proc_selfname(char *out,unsigned n){
     unsigned i=0;
@@ -69,8 +69,12 @@ static void IOFree(void*,size_t){--allocated;}
 void *operator new(size_t n){return IOMalloc(n);}
 void operator delete(void *p) noexcept {IOFree(p,0);}
 // "tvkdirect" and "tvkdesktop" share k[3]=='d'; k[4] separates them.
+static int videoArg;
 static bool PE_parse_boot_argn(const char *k,int *v,unsigned){
+    if(k[3]=='v') { *v=videoArg; return videoArg!=0; }
     if(k[3]=='s' && k[4]=='h') { *v=shareArg; return true; }
+    if(k[3]=='w') { *v=wakeArg; return wakeArg!=0; }
+    if(k[3]=='h') { *v=holdArg; return holdArg!=0; }
     if(k[3]=='f' && k[4]=='u') { *v=fullArg; return fullArg!=0; }
     if(k[3]=='f') { *v=showArg; return true; }
     if(k[3]=='b') { *v=tvkbootArg; return true; }
@@ -359,6 +363,8 @@ struct PE_Video {unsigned long v_baseAddr,v_rowBytes,v_width,v_height,v_depth;};
 static PE_Video console;
 struct IOPlatformExpert {IOReturn getConsoleInfo(PE_Video *v){*v=console;return kIOReturnSuccess;}};
 static IOPlatformExpert platform;
+enum{kIOPMPowerOn=2,kIOPMDeviceUsable=0x8000,kIOPMAckImplied=0};
+struct IOPMPowerState{unsigned long version,capabilityFlags,outputPowerCharacter,inputPowerRequirement,rest[8];};
 struct IOService:OSObject {
     static IOPlatformExpert *getPlatform(){return &platform;}
     virtual IOReturn callPlatformFunction(const OSSymbol*,bool,void*,void*,void*,void*){return kIOReturnUnsupported;}
@@ -381,6 +387,12 @@ struct IOService:OSObject {
     bool setProperty(const char*,bool){return true;}
     bool setProperty(const char*,void*,int n){return n==9;}
     void terminate(){inactive=true;}
+    int joined=0;
+    void PMinit(){} void PMstop(){joined=0;}
+    void joinPMtree(IOService *child){child->joined=1;}
+    IOReturn registerPowerDriver(IOService*,IOPMPowerState*,unsigned long){return 0;}
+    void changePowerStateTo(unsigned long){}
+    virtual IOReturn setPowerState(unsigned long,IOService*){return 0;}
 };
 struct IOPCIDevice:IOService {
     IODeviceMemory bar;
@@ -392,6 +404,7 @@ struct IOPCIDevice:IOService {
     }
     unsigned configRead32(int){return 0x08a010de;}
     unsigned configRead16(int){return pciCommand;}
+    void configWrite16(int,unsigned v){pciCommand=v;}
     OSObject *getChildIterator(int){return new OSObject;}
     int getBusNumber(){return 1;}
     int getDeviceNumber(){return 0;}

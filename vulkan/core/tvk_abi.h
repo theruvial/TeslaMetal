@@ -68,6 +68,8 @@ enum { TVK_ACCESS_READ = 1, TVK_ACCESS_WRITE = 2 }; // submit and map access
 enum { TVK_WAIT_WRITE = 1, TVK_WAIT_NOWAIT = 2 };   // wait flags
 // Engine classes tesla-vulkan creates on MCP89 (M2MF, 2D, compute, NVAF 3D).
 enum { TVK_CLASS_M2MF = 0x5039, TVK_CLASS_2D = 0x502d, TVK_CLASS_COMPUTE = 0x50c0, TVK_CLASS_3D = 0x8697 };
+/* The video engines (nouveau's IGT21A_MSVLD, GT212_MSPDEC, GT212_MSPPP). A channel holds these or the others. */
+enum { TVK_CLASS_MSVLD = 0x86b1, TVK_CLASS_MSPDEC = 0x85b2, TVK_CLASS_MSPPP = 0x85b3 };
 
 struct tvk_hdr { uint32_t magic; uint16_t version, op; uint32_t size, reserved; };
 TVK_SIZE(tvk_hdr, 16); TVK_AT(tvk_hdr, magic, 0); TVK_AT(tvk_hdr, version, 4);

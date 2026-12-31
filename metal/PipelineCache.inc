@@ -46,7 +46,7 @@ static void hashLinked(CC_SHA256_CTX *ctx,unsigned char stage,NSArray *linked){
     }
 }
 static int pipelineKey(Digest *key,TVFunction *v,TVFunction *f,NSArray *vertexLinked,NSArray *fragmentLinked,const TVKRender *r,
-                       VkFormat zs,const uint32_t *formats,const VkPipelineColorBlendAttachmentState *blends){
+                       VkFormat zs,const uint32_t *formats,const VkPipelineColorBlendAttachmentState *blends,uint32_t multisample){
     static int dir=-1;
     static unsigned char builds[48];
     static dispatch_once_t once;
@@ -64,6 +64,7 @@ static int pipelineKey(Digest *key,TVFunction *v,TVFunction *f,NSArray *vertexLi
     CC_SHA256_Update(&ctx,r,sizeof *r);
     CC_SHA256_Update(&ctx,formats,8*sizeof *formats);
     CC_SHA256_Update(&ctx,blends,8*sizeof *blends);
+    CC_SHA256_Update(&ctx,&multisample,sizeof multisample);
     CC_SHA256_Final(key->b,&ctx);
     return dir;
 }

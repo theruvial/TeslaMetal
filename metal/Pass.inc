@@ -4,7 +4,7 @@
 static BOOL beginPass(TVCommand *c,TVRender *e,MTLRenderPassDescriptor *d){
     VkRenderingAttachmentInfo colors[8]={0},depth,stencil;
     uint32_t count=0;
-    e->passCount=0;e->passKind=0;e->cutSet=NO;
+    e->passCount=0;e->passKind=0;e->cutSet=NO;e->resolving=0;
     for(unsigned i=0;i<8;i++)e->fetch[i]=nil;
     // Both at once only as one picture holding the two (Apple's OpenGL, Firefox's canvas).
     BOOL both=d.stencilAttachment.texture&&d.depthAttachment.texture;
@@ -14,10 +14,10 @@ static BOOL beginPass(TVCommand *c,TVRender *e,MTLRenderPassDescriptor *d){
         MTLRenderPassColorAttachmentDescriptor *a=d.colorAttachments[i];
         colors[i].sType=VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         if(!a.texture)continue;
-        TVTexture *t=attachment(a,&colors[i]);
+        TVTexture *into,*t=attachment(a,&colors[i],VK_RESOLVE_MODE_AVERAGE_BIT,&into);
         if(i>=limits.maxColorAttachments||!t||t->aspect!=VK_IMAGE_ASPECT_COLOR_BIT)return NO;
         if(!e->target)e->target=t;
-        if(t->w!=e->target->w||t->h!=e->target->h)return NO;
+        if(t->w!=e->target->w||t->h!=e->target->h||t->samples!=e->target->samples)return NO;
         for(unsigned j=0;j<i;j++)if(e->targets[j]==t->image)return NO;
         if(!trackSurface(c,t,a.storeAction!=MTLStoreActionDontCare))return NO;
         if(t->backing&&a.storeAction==MTLStoreActionDontCare){
@@ -36,6 +36,13 @@ static BOOL beginPass(TVCommand *c,TVRender *e,MTLRenderPassDescriptor *d){
         }
 #endif
         [(c->inlineData?:c->keep) addObject:t];name(c,t);
+        if(a.resolveTexture){
+            e->resolving|=1u<<i;
+            if(into){
+                if(!trackSurface(c,into,YES))return NO;
+                [(c->inlineData?:c->keep) addObject:into];name(c,into);
+            }
+        }
         if(a.storeAction==MTLStoreActionUnknown)e->unresolved|=1u<<i;
         e->targets[i]=t->image;e->formats[i]=format(t->pixel);count=i+1;
         e->attached[i]=t;
@@ -48,22 +55,30 @@ static BOOL beginPass(TVCommand *c,TVRender *e,MTLRenderPassDescriptor *d){
     }
     e->passCount=count;memcpy(e->passColors,colors,sizeof(colors));
     if(d.depthAttachment.texture){
-        e->z=attachment(d.depthAttachment,&depth);
+        TVTexture *depthInto;
+        if(d.depthAttachment.resolveTexture&&d.depthAttachment.depthResolveFilter!=MTLMultisampleDepthResolveFilterSample0)return NO;
+        e->z=attachment(d.depthAttachment,&depth,VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,&depthInto);
         if(!e->z||!(e->z->aspect&VK_IMAGE_ASPECT_DEPTH_BIT))return NO;
         if(!e->target)e->target=e->z;
-        if(e->z->w!=e->target->w||e->z->h!=e->target->h)return NO;
+        if(e->z->w!=e->target->w||e->z->h!=e->target->h||e->z->samples!=e->target->samples)return NO;
         [(c->inlineData?:c->keep) addObject:e->z];name(c,e->z);
         if(d.depthAttachment.storeAction==MTLStoreActionUnknown)e->unresolved|=256;
+        if(d.depthAttachment.resolveTexture)e->resolving|=256;
+        if(depthInto){[(c->inlineData?:c->keep) addObject:depthInto];name(c,depthInto);}
         depth.clearValue.depthStencil.depth=d.depthAttachment.clearDepth;
         e->passDepth=depth;e->passKind|=1;
     }
     if(d.stencilAttachment.texture){
-        e->z=attachment(d.stencilAttachment,&stencil);
+        TVTexture *stencilInto;
+        if(d.stencilAttachment.resolveTexture&&d.stencilAttachment.stencilResolveFilter!=MTLMultisampleStencilResolveFilterSample0)return NO;
+        e->z=attachment(d.stencilAttachment,&stencil,VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,&stencilInto);
         if(!e->z||!(e->z->aspect&VK_IMAGE_ASPECT_STENCIL_BIT))return NO;
         if(!e->target)e->target=e->z;
-        if(e->z->w!=e->target->w||e->z->h!=e->target->h)return NO;
+        if(e->z->w!=e->target->w||e->z->h!=e->target->h||e->z->samples!=e->target->samples)return NO;
         [(c->inlineData?:c->keep) addObject:e->z];name(c,e->z);
         if(d.stencilAttachment.storeAction==MTLStoreActionUnknown)e->unresolved|=512;
+        if(d.stencilAttachment.resolveTexture)e->resolving|=512;
+        if(stencilInto){[(c->inlineData?:c->keep) addObject:stencilInto];name(c,stencilInto);}
         stencil.clearValue.depthStencil.stencil=d.stencilAttachment.clearStencil&255;
         if(!both)e->passDepth=stencil;
         e->passKind|=2;
