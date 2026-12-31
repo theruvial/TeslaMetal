@@ -169,9 +169,11 @@ static void test_one_hundred_app_generations_release_every_page(void) {
 static void test_full_arena_and_object_limits_leave_desktop_room(void) {
     setup(1);
     struct tvk_buffer_reply r;
-    CHECK(!create(1,4<<20,TVK_DOMAIN_VRAM,&r));
+    /* The pool is the arena less three banks: 10 MiB here, a third of it
+     * the app's, the rest the desktop's to fill. */
+    CHECK(!create(1,3473408,TVK_DOMAIN_VRAM,&r));
     CHECK(create(1,4096,TVK_DOMAIN_GART,&r)==TVK_E_QUOTA);
-    CHECK(!create(0,8<<20,TVK_DOMAIN_VRAM,&r));
+    CHECK(!create(0,7012352,TVK_DOMAIN_VRAM,&r));
     CHECK(create(0,4096,TVK_DOMAIN_GART,&r)==TVK_E_NOMEM);
     CHECK(!depart(&dev,&d,0) && !depart(&dev,&d,1));
     setup(1);
@@ -201,17 +203,22 @@ static void test_import_needs_mode_two_and_the_callers_page(void) {
         CHECK(!depart(&dev,&d,1) && !pins && !depart(&dev,&d,0));
     }
 }
-static uint32_t image[2*BANK_BYTES/4];
-static void test_sleep_preserves_both_owners_or_rejects_a_changed_table(void) {
+static uint32_t image[GPU_OWNERS*BANK_BYTES/4];
+static void test_sleep_preserves_every_owner_or_rejects_a_changed_table(void) {
     setup(1);
-    prepare(0); prepare(1); draw(1);
+    prepare(0); prepare(1);
+    CHECK(!enroll(&dev,&d,MEDIA));
+    struct tvk_buffer_reply r;
+    CHECK(!create(MEDIA,4096,TVK_DOMAIN_VRAM,&r));
+    draw(1);
     CHECK(!power(&dev,&d,image,0));
     CHECK(!hw.bind && !dev.pending && hw.draws==1);
     CHECK(select_owner(&dev,&d,d.owner[0].id)==TVK_E_BUSY);
     CHECK(!power(&dev,&d,image,1));
     draw(0); draw(1);
+    CHECK(entry(MEDIA,(unsigned)r.gpu_va)==((GPU_PHYS+(unsigned)r.gpu_va)|0x31u));
     CHECK(!power(&dev,&d,image,0) && hw.draws==3);
-    *phys(0x4300000)^=1;
+    *phys(0x4400000)^=1; /* the media bank's table, third in the image */
     CHECK(power(&dev,&d,image,1)==TVK_E_DEVICE && dev.s.lost && !hw.bind);
 }
 static void test_a_failed_invalidation_prevents_binding_the_next_owner(void) {
@@ -250,7 +257,7 @@ static void test_scatter_padding_counts_and_system_quota_is_separate(void) {
     struct tvk_buffer_reply r;
     unsigned id=d.owner[1].id;
     CHECK(!select_owner(&dev,&d,d.owner[0].id));
-    for (unsigned i=0;i<64;i++) {
+    for (unsigned i=0;i<53;i++) { /* 53 chunks are the app's third of the pool */
         CHECK(!CALL(id,q,r));
         CHECK(r.gpu_va>=GPU_SCATTER && entry(1,(unsigned)r.gpu_va) && !entry(0,(unsigned)r.gpu_va));
     }
@@ -337,15 +344,16 @@ static void test_move_directory_and_slots_are_private_to_each_owner(void) {
     struct tvk_buffer_create_req q={.hdr=HEADER(q,BUFFER_CREATE),.size=65536,.align=65536,
         .domain=TVK_DOMAIN_VRAM,.kind=0x70};
     struct tvk_buffer_reply r;
-    for (unsigned i=0;i<2;i++) {
+    for (unsigned i=0;i<3;i++) {
         CHECK(!gpu_enroll(&dev,i));
         CHECK(!CALL(d.owner[i].id,q,r));
         CHECK(r.gpu_va==GPU_MOVE_BASE+i*GPU_CHUNK);
         CHECK(*phys(GPU_INST+i*0x300000+0x208)==0x4200003+i*0x300000);
     }
-    CHECK(*phys(0x4200000) && !*phys(0x4200080));
-    CHECK(!*phys(0x4500000) && *phys(0x4500080));
-    CHECK(!gpu_depart(&dev,0) && !gpu_depart(&dev,1));
+    CHECK(*phys(0x4200000) && !*phys(0x4200080) && !*phys(0x4200100));
+    CHECK(!*phys(0x4500000) && *phys(0x4500080) && !*phys(0x4500100));
+    CHECK(!*phys(0x4800000) && !*phys(0x4800080) && *phys(0x4800100));
+    CHECK(!gpu_depart(&dev,2) && !gpu_depart(&dev,0) && !gpu_depart(&dev,1));
 }
 static void test_an_unstarted_client_closes_without_touching_the_chip(void) {
     setup(1);
@@ -406,6 +414,89 @@ static void test_engines_attached_once_survive_every_switch(void) {
     CHECK(!CALL(d.owner[0].id,q[0],done) && !gpu_sync(&dev) && !dev.s.lost);
     CHECK(!depart(&dev,&d,0));
 }
+/* The media process gets a bank and a slot of its own. It may hold the
+ * video engines and nothing else: no graphics channel, no import, no
+ * show pages, and none of the other owners' pages in its table. */
+static void test_three_owners_never_map_each_others_pages(void) {
+    setup(2);
+    dev.show_slots=1;
+    CHECK(!enroll(&dev,&d,MEDIA));
+    CHECK(gpu_enroll(&dev,MEDIA)==TVK_E_BUSY);
+    struct tvk_buffer_reply r[3];
+    for (unsigned i=0;i<3;i++) CHECK(!create(i,4096,TVK_DOMAIN_VRAM,&r[i]));
+    for (unsigned i=0;i<3;i++) for (unsigned j=0;j<3;j++)
+        CHECK(!!entry(i,(unsigned)r[j].gpu_va)==(i==j));
+    CHECK(entry(0,GPU_SHOW_BASE) && !entry(1,GPU_SHOW_BASE) && !entry(MEDIA,GPU_SHOW_BASE));
+    CHECK(!entry(MEDIA,GPU_IB) && !entry(MEDIA,GPU_IB+BANK_BYTES));
+    CHECK(entry(MEDIA,GPU_IB+2*BANK_BYTES));
+    unsigned id=d.owner[MEDIA].id;
+    struct tvk_channel_create_req bad={.hdr=HEADER(bad,CHANNEL_CREATE),.object_count=1,
+        .objects={{0xbeef5097,TVK_CLASS_3D}}};
+    struct tvk_channel_reply channel;
+    CHECK(CALL(id,bad,channel)==TVK_E_PERM);
+    struct tvk_channel_create_req mixed={.hdr=HEADER(mixed,CHANNEL_CREATE),.object_count=2,
+        .objects={{0xbeef85b1,TVK_CLASS_MSVLD},{0xbeef5039,TVK_CLASS_M2MF}}};
+    CHECK(CALL(id,mixed,channel)==TVK_E_PERM);
+    struct tvk_channel_create_req video={.hdr=HEADER(video,CHANNEL_CREATE),.object_count=3,
+        .objects={{0xbeef85b1,TVK_CLASS_MSVLD},{0xbeef85b2,TVK_CLASS_MSPDEC},
+                  {0xbeef85b3,TVK_CLASS_MSPPP}}};
+    CHECK(!CALL(id,video,channel));
+    struct tvk_import_req import={.hdr=HEADER(import,IMPORT),.address=0x10000,.size=4096};
+    struct tvk_buffer_reply imported;
+    CHECK(CALL(id,import,imported)==TVK_E_PERM && !pins);
+    struct tvk_hdr show=HEADER(show,SHOW);
+    CHECK(dispatch_request(&dev,&d,id,&show,sizeof show,NULL,0)==TVK_E_PERM);
+    /* Leaving with its channel bound disturbs nobody else. */
+    CHECK(!depart(&dev,&d,MEDIA));
+    CHECK(entry(0,(unsigned)r[0].gpu_va) && entry(1,(unsigned)r[1].gpu_va));
+    CHECK(!depart(&dev,&d,1) && !depart(&dev,&d,0));
+    for (unsigned i=0;i<ARRAY_N(dev.occupied);i++) CHECK(!dev.occupied[i]);
+}
+static void test_media_quotas_and_restrictions(void) {
+    setup(2);
+    CHECK(!enroll(&dev,&d,MEDIA));
+    struct tvk_buffer_create_req q={.hdr=HEADER(q,BUFFER_CREATE),.size=4096,.align=4096,
+        .domain=TVK_DOMAIN_VRAM};
+    struct tvk_buffer_reply r;
+    for (unsigned i=0;i<64;i++) CHECK(!CALL(d.owner[MEDIA].id,q,r));
+    CHECK(CALL(d.owner[MEDIA].id,q,r)==TVK_E_QUOTA);
+    CHECK(dev.share.refused==1 && dev.share.held_objects==64);
+    CHECK(!CALL(d.owner[1].id,q,r)); /* the app's objects are its own */
+    CHECK(!depart(&dev,&d,MEDIA) && !enroll(&dev,&d,MEDIA));
+    /* Arena: the cap and the desktop's fifth both hold. The pool here is
+     * 10 MiB, so the fifth is 2 MiB of the 10 MiB free. */
+    CHECK(!create(MEDIA,4<<20,TVK_DOMAIN_VRAM,&r));
+    CHECK(!create(MEDIA,(4<<20)-4096,TVK_DOMAIN_VRAM,&r)); /* the app's page above */
+    CHECK(create(MEDIA,4096,TVK_DOMAIN_VRAM,&r)==TVK_E_QUOTA);
+    CHECK(dev.share.refused==3);
+    CHECK(!create(0,1<<20,TVK_DOMAIN_VRAM,&r)); /* the desktop's room is still there */
+    q.domain=TVK_DOMAIN_GART; q.flags=TVK_BUF_SYSTEM; q.size=17u<<20;
+    CHECK(CALL(d.owner[MEDIA].id,q,r)==TVK_E_QUOTA);
+    CHECK(dev.share.refused==4);
+    CHECK(!depart(&dev,&d,MEDIA) && !depart(&dev,&d,1) && !depart(&dev,&d,0));
+}
+/* A hung decode fails the media owner alone (video-test). What remains
+ * here: its requests then refuse, the others draw on, and its departure
+ * after the failure resets nothing for them. */
+static void test_a_failed_media_owner_costs_the_others_nothing(void) {
+    setup(1);
+    CHECK(!enroll(&dev,&d,MEDIA));
+    prepare(0); prepare(1);
+    struct tvk_buffer_reply r;
+    CHECK(!create(MEDIA,4096,TVK_DOMAIN_VRAM,&r));
+    draw(1);
+    CHECK(!depart(&dev,&d,MEDIA) && hw.draws==1); /* leaves during the app's batch */
+    CHECK(!enroll(&dev,&d,MEDIA));
+    CHECK(!create(MEDIA,4096,TVK_DOMAIN_VRAM,&r));
+    d.owner[MEDIA].failed=1; /* as the watchdog leaves it */
+    CHECK(create(MEDIA,4096,TVK_DOMAIN_VRAM,&r)==TVK_E_DEVICE);
+    draw(0); draw(1);
+    CHECK(!gpu_sync(&dev) && hw.draws==3 && !dev.s.lost);
+    CHECK(!depart(&dev,&d,MEDIA));
+    draw(0);
+    CHECK(!gpu_sync(&dev) && hw.draws==4 && !dev.s.lost);
+    CHECK(!depart(&dev,&d,1) && !depart(&dev,&d,0));
+}
 int main(void) {
     test_engines_attached_once_survive_every_switch();
     test_looking_the_device_up_takes_no_turn();
@@ -419,7 +510,10 @@ int main(void) {
     test_an_app_mmu_fault_is_reported_before_desktop_rebind();
     test_late_unmap_reaps_only_the_original_clients_page();
     test_scatter_padding_counts_and_system_quota_is_separate();
-    test_sleep_preserves_both_owners_or_rejects_a_changed_table();
+    test_sleep_preserves_every_owner_or_rejects_a_changed_table();
+    test_three_owners_never_map_each_others_pages();
+    test_media_quotas_and_restrictions();
+    test_a_failed_media_owner_costs_the_others_nothing();
     test_a_failed_invalidation_prevents_binding_the_next_owner();
     test_clients_draw_in_turn_and_never_map_each_others_pages();
     test_app_death_drains_before_desktop_reuses_memory();
