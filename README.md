@@ -19,7 +19,7 @@ The kernel extension checks requests and memory pages. It does **not** check the
 
 ## Which version this is
 
-This is kext **1.3.40** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2026-12-31).
+This is kext **1.3.51** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2026-12-31).
 
 What the private build of this code did on the test Mac:
 
@@ -32,12 +32,15 @@ What the private build of this code did on the test Mac:
 - **It can start straight into the driver's desktop** with `tvkboot=1`, without a second login. After two bad starts in a row it leaves the chip alone and shows macOS's plain desktop. That way back was tried by setting the counter by hand, not with a real failure. See [accel-driver/README.md](accel-driver/README.md#starting-directly).
 - Video now plays. Our own test program showed H.264 at 720p60 at 56 to 58 pictures a second, and 1080p60 at 57 in a window and 33 full screen. The processor decodes it. In Firefox 162, 720p60 on a bare page ran at about 55, but 1080p60 in a window only at about 5. On YouTube, switch off Ambient mode: it makes Firefox redraw much of the page for every picture. Without it, 720p60 ran at about 48 in a window and 29 full screen.
 - **One more program can use the chip beside the desktop** with `tvkshare=1`. It is off by default. The desktop and the other program take turns, and each has its own memory table. Our test program ran 20,650 batches in a minute beside a moving blurred window with no wrong results. The window went from about 58 to about 30 pictures a second meanwhile. The program was also ended three times in the middle of its work, and the desktop kept running.
-- The other program always gets a third of the graphics memory. It can now borrow up to two thirds while nobody else needs it. Before this, Firefox ran out during full-screen video and crashed.
+- The other program always gets a third of the graphics memory. It can now borrow up to two thirds while nobody else needs it. Before this, Firefox ran out during full-screen video and crashed. It may also hold 512 memory objects instead of 256 and move up to 192 MiB of pictures into normal memory instead of 96, and small buffers still get memory when its share is full. Without that, a Firefox build of ours aborted on its first page and later on YouTube.
+- That Firefox build plays YouTube in H.264 at 720p60 for over a minute without a crash, but about 47% of the pictures were dropped, so roughly 30 a second were shown.
 - **Firefox drew pages, video and WebGL on the chip beside the desktop, but only with test settings** that keep its drawing out of its sandboxed graphics process. An ordinary Firefox still draws with the processor.
 - A compute job now tells the kernel extension which memory it uses. Before, the extension copied all mapped memory back after each one, about 50 ms. A WebGL cube at 800x500 went from 11 to 29 pictures a second. That goes through macOS's OpenGL, so it also needs the bridge that isn't in this copy.
 - **The brightness slider and keys work** with `tvkbright=1`. An earlier version of this page said the level survives a restart. It didn't. A small login program now sets it again, but we have only seen that with the brightness at full. With `tvkscreensleep=1` the panel's light goes off when macOS turns the display off. Before, the last picture stayed lit.
 - **Screen tints and colour profiles reach the screen** with `tvkcolour=1` and a small login program, see [accel-driver/README.md](accel-driver/README.md#brightness-and-colour).
 - **Night Shift works**, slider, fade and schedule. macOS only offers it on this Mac with [FeatureUnlock](https://github.com/acidanthera/FeatureUnlock), which isn't part of this repo. macOS's tint doesn't reach our driver, so two small programs read the setting and make the tint. See [accel-driver/README.md](accel-driver/README.md#brightness-and-colour).
+- **Sleep and wake work**, also by closing and opening the lid, with `tvkwake=1` and `tvklid=1`. The desktop came back in three real sleeps in a row, each time about 0.75 seconds after power returned. The first wake showed a garbled picture for a moment, the later two didn't. After the lid closes it takes about 90 seconds until the Mac is asleep. We tested with `sudo pmset -a hibernatemode 0` and on the charger only.
+- 3D textures and counting visibility queries work in the Metal layer.
 - **The chip decodes H.264 video**, with firmware you fetch yourself ([Video decoder](#video-decoder)). Every picture we compared, up to 1920x1080, was identical to ffmpeg's. With `system,overlap`, 720p ran at about 82 pictures a second and an upscaled 1080p clip at about 43. That is about twice as fast as 1.3.38. No app uses it yet, only our test program.
 - With `tvkhold=2` a busy program slows the desktop less. A moving blurred window beside one ran at about 57 pictures a second, up from 40. The other program got about 40% less done.
 - The Metal layer now takes BC1 to BC7 compressed pictures, 4x multisampling and more pixel formats.
@@ -48,8 +51,8 @@ Not proven on the chip:
 
 - Hours of load, or a hot room, with the divider out. The driver puts it back at 85 °C and takes it out again once the chip has cooled down. Both happened for real during video tests with the fan at its slowest setting.
 - Going back to the processor's path after a fault, and recovery from a stalled shader (`tvkrecover=1`). The chip was not made to fail. `tvkrecover` also doesn't save the page table of the `tvkmove` range.
-- An ordinary app beside the desktop, more than two programs at once, sleep with `tvkshare`, a second screen and mode changes.
-- System sleep. With `tvkwake=1` the test Mac slept, woke up and answered over the network, but its screen stayed black until a restart. 1.3.40 tries to set the screen up again, but the display engine refuses the settings. The desktop also loses the chip then. Leave it off.
+- An ordinary app beside the desktop, more than two programs at once, a second screen and mode changes.
+- Sleep on battery, sleep with hibernation, and a sleep of more than a few minutes.
 
 **This published copy itself hasn't been run on the Mac.** It wasn't built there either; a private build of nearly the same code was, with the OpenGL bridge added and one more Firefox process name on the list for `tvkshare`. It passed the checks that run on a PC.
 
@@ -69,7 +72,7 @@ The four-minute direct run at 1280x800 handed 21,347 frames to macOS with no err
 - You don't get a desktop from this repo alone. The add-on in [accel-driver/](accel-driver/README.md) draws one on the test Mac, but it needs system protections turned off and a sandbox change that isn't here. Normal apps don't use the driver otherwise.
 - Metal falls back to copying with `TVK_PRESENT=direct`. Much of the larger Metal interface is still missing.
 - A larger set of 190 Metal drawing checks last passed on 1.2.0. The Metal speed below was measured with the older Metal layer.
-- Sleep doesn't bring the screen back and other machines are untested. Keep the Mac awake. The memory addresses come from this one machine.
+- Sleep has only been tried a few times, and other machines are untested. The memory addresses come from this one machine.
 - Treat the new memory and display code as experimental. AI reviews of 1.3.3 and of the fixes after it (not run on the Mac) found problems with direct presentation, memory release and the swap script. Most of those were changed in 1.3.4. The last round of changes hasn't been reviewed again, and the kext's part of it has no test of its own.
 - Still open: a failed close or unmap isn't retried.
 
@@ -108,7 +111,7 @@ bash build-on-mac.sh live
 
 The kernel extension has no Apple developer signature. Loading it requires weaker System Integrity Protection settings. macOS may also ask for approval in Security & Privacy. **Keep a recovery boot entry with `tvkoff=1`.**
 
-Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.40 for a first install or upgrade 1.3.38. Check the loaded version after a restart.
+Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.51 for a first install or upgrade 1.3.40. Check the loaded version after a restart.
 
 The driver leaves the chip alone unless you set a level. By default only root can open it. The demos check for root too.
 
@@ -135,8 +138,9 @@ The driver leaves the chip alone unless you set a level. By default only root ca
 | `tvkshare=1` | Experimental, off by default. Let one named program (`firefox`, or a test program) use the chip beside WindowServer. Needs level 3, `tvkdesktop=1` and a working `tvksys`. A program can take an allowed name, so only use it on a Mac where you trust every program. A serious memory fault still stops the chip for both. `tvkshare=2` also lets that program import its own memory |
 | `tvkhold=2` | With `tvkshare=1`: the other program waits while the desktop draws and for this many milliseconds after (1 to 8), but never longer than 20 ms |
 | `tvkvideo=1` | Experimental. Let root load firmware into the video engines and decode with `tvk-metal-video`, see [Video decoder](#video-decoder) |
-| `tvkwake=1` | Experimental and unfinished. Save the chip's state for system sleep and put it back. The screen stays black after waking |
-| `tvkbright=1`, `tvkcolour=1`, `tvkscreensleep=1`, `tvkvblidle=1` | Used by the screen driver, see [accel-driver/README.md](accel-driver/README.md#brightness-and-colour) |
+| `tvkwake=1` | Experimental. Save the chip's state for system sleep, run the video BIOS's own start-up scripts at wake as nouveau does, and set the screen up again |
+| `tvkidle=2` | Experimental. Slow the chip to a quarter of its clock when it has nothing to do. On the test Mac it was slowed about 80% of the time at idle, but we measured no drop in temperature |
+| `tvkbright=1`, `tvkcolour=1`, `tvkscreensleep=1`, `tvkvblidle=1`, `tvklid=1` | Used by the screen driver, see [accel-driver/README.md](accel-driver/README.md#brightness-and-colour) |
 | `tvkfull=3` | Take out the thermal clock divider once the chip has been below 80 °C for three seconds. It goes back at 85 °C until the chip has cooled down, before sleep, and until the next start if a reading makes no sense. Needs level 3 |
 | `tvkfull=1` | Only let root take the divider out by hand with `tvk-raw --full 1`, then `--full 0`. It goes back after 120 seconds, and `--full 2` puts it back at once |
 | `tvkboot=1` | Take the picture macOS's firmware left on the screen as proof that the display is where the driver expects it, if the accelerator add-on chose the direct start. See [accel-driver/README.md](accel-driver/README.md#starting-directly) |

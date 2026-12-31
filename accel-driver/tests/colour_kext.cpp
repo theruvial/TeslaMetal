@@ -19,6 +19,10 @@ static void IOLockLock(IOLock *l) { if (l->held++) ++broken; }
 static void IOLockUnlock(IOLock *l) { if (!l->held--) ++broken; }
 static IOLock *flipLock;
 static void IODelay(unsigned) {}
+enum { kMicrosecondScale = 1000 };
+static unsigned delayed;
+static void clock_interval_to_deadline(uint32_t, uint32_t, uint64_t *when) { *when = 0; }
+template<class Call> static void thread_call_enter_delayed(Call, uint64_t) { ++delayed; }
 enum { kIOMapWriteCombineCache = 4 };
 static uint16_t memory[2][0x800];
 static int maps;
@@ -39,6 +43,10 @@ struct TVKFlip {
         return true;
     }
     void state(const char *) {}
+    void attend() {}
+    bool waking = false;
+    bool busy() { return waking; }
+    void park(uint32_t old) { wr(Control, old & ~Pending); }
     static IOMemoryMap *stolen(uint32_t a, uint32_t, bool, uint32_t) {
         static IOMemoryMap m;
         m.at = memory[(a - 0x2900000) / 0x1000];
@@ -109,6 +117,12 @@ extern "C" __declspec(dllexport) int check() {
     call.fn(nullptr, nullptr);
     CHECK(!screenSwitch.lut && !screenSwitch.memoryName); // off with the desktop
     colourConnect(&screen, true);
+    // while_the_chip_driver_brings_the_screen_back_nothing_is_sent_and_nothing_is_given_up
+    const uint32_t earlier = screenSwitch.sent;
+    screenSwitch.waking = true;
+    colourWork(nullptr, nullptr);
+    CHECK(screenSwitch.sent == earlier && delayed == 1);
+    screenSwitch.waking = false;
     screenSwitch.refuse = true;
     sink(table);
     call.fn(nullptr, nullptr);

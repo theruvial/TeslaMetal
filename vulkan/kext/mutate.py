@@ -12,10 +12,17 @@ mutants = [
  ("an app's reset blocks a flip", 'kext/Present.inc', 'match->resets == gpu_owner_resets(g,GPU_DESKTOP)', 'match->resets == g->resets'),
  ('a signal spins', 'kext/TVKGPU.cpp', 'delta,THREAD_UNINT);\n            }\n        }', 'delta,THREAD_ABORTSAFE);\n            }\n        }'),
  ('logout while waiting', 'kext/TVKGPU.cpp', 'waited && !admitted()', 'waited && !dev'),
+ ('anyone may replay a wake', 'kext/TVKGPU.cpp', 'if (kauth_cred_getuid(kauth_cred_get()) || !TVKGPUClient::privileged(current_task(), false, false))', 'if (0)'),
+ ('a replay without a wake', 'kext/TVKGPU.cpp', 'wakeSwitch && woke && !sleeping', 'wakeSwitch && !sleeping'),
+ ('buffer route tries the port', 'kext/Relight.h', 'if (route != 2) {', 'if (1) {'),
+ ('port route falls back to the buffer', 'kext/Relight.h', 'if (route != 1) {', 'if (1) {'),
+ ('chosen 610010 overwritten', 'kext/Relight.h', 'if (inst != ~0u) io.wr(0x610010, inst);', ''),
+ ('every table tried when one is asked', 'kext/Relight.h', 'i < (variant ? variant : unsigned(Kinds))', 'i < unsigned(Kinds)'),
+ ('choices stick to the next wake', 'kext/Replay.h', 'relight.route = relight.variant = 0;', ''),
 ]
 with tempfile.TemporaryDirectory() as tmp:
     t = Path(tmp)
-    for folder in ('hw', 'include', 'core', 'kext'):
+    for folder in ('hw', 'include', 'core', 'kext', 'tools'):
         shutil.copytree(v / folder, t / folder)
     for name, rel, old, new in mutants:
         path = t / rel

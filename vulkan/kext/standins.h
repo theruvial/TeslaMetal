@@ -25,7 +25,7 @@ extern "C" void *memcpy(void *p,const void *q,size_t n){
 }
 enum {
     kIOReturnSuccess, kIOReturnBusy, kIOReturnUnsupported, kIOReturnError, kIOReturnNotPrivileged, kIOReturnNoMemory, kIOReturnNoResources,
-    kIOReturnBadArgument, kIOReturnNotOpen,kIOClientPrivilegeAdministrator,kIOClientPrivilegeLocalUser,
+    kIOReturnBadArgument, kIOReturnNotOpen,kIOReturnNotReady,kIOReturnIOError,kIOClientPrivilegeAdministrator,kIOClientPrivilegeLocalUser,
     kIOPCIConfigVendorID,kIOPCIConfigBaseAddress0,kIOPCIConfigBaseAddress1,kIOPCIConfigBaseAddress3,kIOPCIConfigCommand,gIOServicePlane,
     kIOMessageSystemHasPoweredOn,kIOMessageSystemWillNotSleep,
     kIOMessageDeviceWillPowerOff,kIOMessageDeviceHasPoweredOn,
@@ -69,8 +69,9 @@ static void IOFree(void*,size_t){--allocated;}
 void *operator new(size_t n){return IOMalloc(n);}
 void operator delete(void *p) noexcept {IOFree(p,0);}
 // "tvkdirect" and "tvkdesktop" share k[3]=='d'; k[4] separates them.
-static int videoArg;
+static int videoArg, idleArg;
 static bool PE_parse_boot_argn(const char *k,int *v,unsigned){
+    if(k[3]=='i' && k[4]=='d') { *v=idleArg; return idleArg!=0; }
     if(k[3]=='v') { *v=videoArg; return videoArg!=0; }
     if(k[3]=='s' && k[4]=='h') { *v=shareArg; return true; }
     if(k[3]=='w') { *v=wakeArg; return wakeArg!=0; }
@@ -339,6 +340,12 @@ struct OSData:OSObject {
 struct OSNumber:OSObject {
     unsigned value=0;
     unsigned unsigned32BitValue(){return value;}
+    unsigned long long wide=0;
+    unsigned long long unsigned64BitValue(){return wide;}
+};
+struct OSDictionary:OSObject {
+    OSNumber *number=nullptr; // the only key asked for
+    OSObject *getObject(const char*){return number;}
 };
 // NVRAM and the registry root, as far as TVKGPU asks, which is only the answer in the root. -1 means the property isn't there.
 static int badStarts=-1,bootAnswer=-1,nvramReads;
@@ -393,6 +400,7 @@ struct IOService:OSObject {
     IOReturn registerPowerDriver(IOService*,IOPMPowerState*,unsigned long){return 0;}
     void changePowerStateTo(unsigned long){}
     virtual IOReturn setPowerState(unsigned long,IOService*){return 0;}
+    virtual IOReturn setProperties(OSObject*){return kIOReturnUnsupported;}
 };
 struct IOPCIDevice:IOService {
     IODeviceMemory bar;

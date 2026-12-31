@@ -1,7 +1,8 @@
 /* Serialize two independent VMs through the measured CHID. The device lock
  * covers drain, eviction, invalidate and bind, including close and PM. */
 enum { DESKTOP=GPU_DESKTOP, APP=GPU_APP, OWNERS=GPU_OWNERS,
-       APP_OBJECTS=256, APP_IMPORTS=2 }; /* reserve 3/4 of objects and pins */
+       APP_OBJECTS=512, APP_IMPORTS=2 }; /* half of the objects stay the desktop's. It was a quarter for the app until Patina
+                                           * was refused 4 KiB with 45 MiB free and aborted (2026-12-31) */
 int gpu_share_enable(struct gpu *g,unsigned mode) {
     if ((mode!=1 && mode!=2) || g->share.mode || g->s.up || !g->core.system_limit) return TVK_E_INVALID;
     unsigned stride=(g->core.move_images?3u:2u)<<20;
@@ -29,13 +30,15 @@ static uint64_t app_bytes(struct gpu *g,unsigned index) {
  * to two thirds, while a fifth of the arena stays free for the desktop, which
  * can also move its own pictures out. Firefox died in full screen video at
  * its third with 66 MiB unused (2026-12-31). A small arena is not lent. */
-static uint64_t app_arena(struct gpu *g) {
+/* spare: how far into that fifth a small buffer may go. */
+static uint64_t app_room(struct gpu *g,uint64_t spare) {
     uint64_t third=app_third(g), all=g->core.config.vram_size;
     if (all < 128ull<<20) return third;
-    uint64_t left=gpu_arena_free(g), keep=all/5;
+    uint64_t left=gpu_arena_free(g), keep=all/5-spare;
     uint64_t most=app_bytes(g,(g->share.owner[APP].id&0xffffu)-1) + (left>keep ? left-keep : 0);
-    return most<third ? third : most>2*third ? 2*third : most&~65535ull;
+    return most<third ? third : most>2*third+spare ? 2*third+spare : most&~65535ull;
 }
+static uint64_t app_arena(struct gpu *g) { return app_room(g,0); }
 int gpu_enroll(struct gpu *g, unsigned role) {
     struct gpu_dispatch *d=&g->share;
     if (!d->mode || role>=OWNERS || g->shutdown || g->s.lost) return TVK_E_DEVICE;
@@ -159,11 +162,14 @@ int gpu_shared_request(struct gpu *g, uint32_t id,
                 if (o->flags & TVK_BUF_IMPORT) ++imports;
             }
         }
-        if (count >= APP_OBJECTS) return TVK_E_QUOTA;
+        d->refused = 0;
+        d->held_objects = count;
+        d->held_arena = (uint32_t)(arena>>10);
+        if (count >= APP_OBJECTS) { d->refused = 1; return TVK_E_QUOTA; }
         if (h->op == TVK_OP_IMPORT && n == sizeof(struct tvk_import_req)) {
             const struct tvk_import_req *q=in;
             if (d->mode != 2) return TVK_E_PERM;
-            if (imports >= APP_IMPORTS || q->size > app_system(g)-c->system_used) return TVK_E_QUOTA;
+            if (imports >= APP_IMPORTS || q->size > app_system(g)-c->system_used) { d->refused = 2; return TVK_E_QUOTA; }
         }
         if (h->op == TVK_OP_BUFFER_CREATE && n == sizeof(struct tvk_buffer_create_req)) {
             const struct tvk_buffer_create_req *q=in;
@@ -175,7 +181,7 @@ int gpu_shared_request(struct gpu *g, uint32_t id,
              * so let it try (2026-12-31: an app got 59 MiB and no more). */
             int movable = q->domain==TVK_DOMAIN_VRAM && !(q->flags & TVK_BUF_SYSTEM) && q->size<=app_arena(g) &&
                           (g->core.move_images || (g->core.spill_images && q->kind));
-            if (q->size > left && !movable) return TVK_E_QUOTA;
+            if (q->size > left && !movable) { d->refused = q->flags & TVK_BUF_SYSTEM ? 4 : 3; return TVK_E_QUOTA; }
         }
     }
     return gpu_request(g,id,in,n,out,m);

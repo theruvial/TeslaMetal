@@ -64,7 +64,10 @@ static int alloc_cb(void *p, uint32_t client, uint64_t n, uint32_t align,
     /* Promotion may have consumed room after the initial quota check. */
     if (gpu_app(g) && !(flags & TVK_BUF_SYSTEM)) {
         uint64_t charge=kind ? (n+GPU_CHUNK-1)&~(uint64_t)(GPU_CHUNK-1) : n;
-        if (charge+app_bytes(g,(client&65535u)-1)>app_arena(g)) return TVK_ALLOC_FULL;
+        /* Small buffers may go a little further. Patina filled its share on
+         * YouTube, was refused 4 KiB, and Apple's OpenGL aborted (2026-12-31). */
+        uint64_t spare=!kind && n<=256u<<10 ? 8u<<20 : 0;
+        if (charge+app_bytes(g,(client&65535u)-1)>app_room(g,spare)) return TVK_ALLOC_FULL;
     }
     if (gpu_app(g) && (flags & TVK_BUF_SYSTEM)) {
         struct tvk_client *c=&g->clients[(client&65535u)-1];
@@ -87,7 +90,7 @@ static int relocate_cb(void *p, uint32_t client, uint64_t cookie, int to_system,
         if (cookie<GPU_MOVE_BASE || cookie>=GPU_MOVE_END) return -1;
         unsigned index=(client&65535u)-1;
         uint64_t bytes=(uint64_t)g->move[(cookie-GPU_MOVE_BASE)/GPU_CHUNK].pages*TVK_PAGE_SIZE;
-        if (to_system ? bytes+g->clients[index].moved_used>g->core.move_limit/4 :
+        if (to_system ? bytes+g->clients[index].moved_used>g->core.move_limit/2 :
             ((bytes+65535)&~65535ull)+app_bytes(g,index)>app_arena(g)) return -1;
     }
     return gpu_relocate(p, client, cookie, to_system, new_cookie, new_va);

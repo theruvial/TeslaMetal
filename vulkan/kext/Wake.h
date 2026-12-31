@@ -21,7 +21,7 @@ struct TVKWake {
             { 0x000200, "units on" },
             { 0x100e10, "stolen base" }, { 0x100e14, "stolen size" },
             { 0x009200, "timer a" }, { 0x009210, "timer b" }, { 0x009220, "timer c" },
-            { 0x100c18, "poller a" }, { 0x100c1c, "poller b" }, { 0x100c24, "poller c" }, { 0x100c90, "fault mode" },
+            { 0x100c24, "poller c" }, { 0x100c90, "fault mode" },
             { 0x100c08, "flush page" }, { 0x100c14, "poller on" }, { 0x10002c, "memory delay" },
             { 0x001700, "window" }, { 0x001704, "bar inst" }, { 0x00170c, "bar 2" }, { 0x001708, "bar 1" },
             { 0x001140, "bus interrupts" },
@@ -36,7 +36,10 @@ struct TVKWake {
             { 0x614100, "head pll a" }, { 0x614104, "head pll b" }, { 0x614108, "head pll c" },
             { 0x614200, "head clock" }, { 0x614300, "output clock" },
             { 0x61c080, "light scale" }, { 0x61c004, "panel power" }, { 0x61c084, "light level" },
-            // The display engine's memory and interrupt masks; written after its capability copies.
+            // The display engine's memory and interrupt masks; written after its capability copies. The memory exactly as
+            // it was: nouveau adds 8 because it fills in a table of handles. The firmware here leaves 1 and its handle
+            // ("core") is in no table, so with 8 the picture's memory was refused and only the fill colour, orange,
+            // was shown (2026-12-31 09:46).
             { 0x610010, "display inst" }, { 0x61002c, "display irq a" }, { 0x610028, "display irq b" },
         };
         n = sizeof regs / sizeof *regs;
@@ -50,7 +53,8 @@ struct TVKWake {
                                         0x619f04, 0x6194e8 };
         unsigned n = 0;
         for (uint32_t a : one) out[n++] = a;
-        for (uint32_t a = 0x610ac0; a < 0x610b80; a += 4) out[n++] = a; // head 0 as the display engine holds it
+        for (uint32_t a = 0x610ac0; a < 0x610b70; a += 4) out[n++] = a; // head 0 as the display engine holds it
+        for (uint32_t a = 0x610794; a < 0x6107b4; a += 4) out[n++] = a; // the panel outputs
         return n;
     }
     enum : unsigned { Most = 64, Watch = 96 };
@@ -178,7 +182,7 @@ struct TVKWake {
             if (at == 0x000200) {
                 if (value == ~0u) continue;
                 const uint32_t found = io.rd(at);
-                io.wr(at, value & ~(1u << 12)); // the graphics unit stays off; gpu_up switches it on
+                io.wr(at, value & ~0x00201000u); // both graphics switches stay off (gpu_preflight insists); gpu_up sets them
                 io.delay(1000);
                 say(r[i].name, at, value, found, io.rd(at));
             } else if (at == 0x00e820 || at == 0x00e8a0) {
@@ -197,15 +201,44 @@ struct TVKWake {
                 put(io, say, at, r[i].name, value);
             }
         }
-        // An empty scheduler, as at a start: gpu_preflight insists on it.
+        // An empty scheduler and no interrupts, as at a start: gpu_preflight insists on it, and this driver only polls.
+        // The reset is nv50_fifo_init's; without it and the two masks a cold chip was refused (2026-12-31, reason 0x101).
+        static const uint32_t masks[] = { 0x000140, 0x002140 };
+        for (uint32_t mask : masks) {
+            const uint32_t found = io.rd(mask);
+            io.wr(mask, 0);
+            say("interrupts off", mask, 0, found, io.rd(mask));
+        }
+        const uint32_t on = io.rd(0x000200);
+        io.wr(0x000200, on & ~0x100u);
+        io.delay(1000);
+        io.wr(0x000200, on);
+        io.delay(1000);
         io.wr(0x002500, 0);
         for (uint32_t i = 0; i < 128; ++i) io.wr(0x002600 + 4 * i, 0);
         io.wr(0x0032f4, 0);
-        io.wr(0x0032ec, 0);
+        if (io.rd(0x0032ec)) io.wr(0x0032ec, 0); // writing it starts a list fetch, which leaves 0x1000 behind
         faulted(io, say, 0x002500);
         io.wr(0x002100, 0xffffffff);
         io.wr(0x001100, 0xffffffff);
+        io.wr(0x002140, 0); // once more: the reset may have set it
+        static const uint32_t insisted[] = { 0x000140, 0x001140, 0x002140, 0x002100, 0x100c90, 0x003228, 0x0032ec, 0x001540,
+                                             0x002500, 0x002600, 0x0032f4, 0x100c08, 0x100c14, 0x000200, 0x001100 };
+        for (uint32_t a : insisted) say("start check", a, 0, 0, io.rd(a)); // what gpu_preflight will read
         saved = false;
+    }
+    // Only the display's own registers, on a chip that is already warm: what a replay puts back before each try.
+    template<class Io, class Say> void display(Io &io, Say &say) {
+        unsigned n;
+        const Reg *r = list(n);
+        for (unsigned i = 0; i < n; ++i) {
+            const uint32_t at = r[i].at;
+            uint32_t value = kept[i];
+            if (at < 0x610000) continue;
+            if ((at == 0x61c004 || at == 0x61c084) && value && value != ~0u) value |= 1u << 31; // applies it
+            if (at == 0x610010) caps(io, say);
+            put(io, say, at, r[i].name, value);
+        }
     }
     // The video BIOS copy in the chip's memory, where nouveau's shadowramin.c looks: its init scripts are what bring a
     // cold display back, so the screen step needs them. Fills out[Bios/4] through the register window and puts the

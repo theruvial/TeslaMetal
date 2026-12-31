@@ -78,6 +78,119 @@ static int alpha_probe(id<MTLDevice> d,id<MTLCommandQueue> q){
     [a getBytes:row bytesPerRow:8 fromRegion:MTLRegionMake2D(0,0,8,1) mipmapLevel:0];
     return row[0]>=159&&row[0]<=160&&row[7]==64;
 }
+// 3D textures (2026-12-31): slices go in at the caller's spacing, survive a copy through the chip and make mipmaps.
+// Then a shader samples it: each texel holds its own place, so a wrong axis or slice shows.
+static int volume_probe(id<MTLDevice> d,id<MTLCommandQueue> q){
+    MTLTextureDescriptor *desc=[MTLTextureDescriptor new];
+    desc.textureType=MTLTextureType3D;desc.pixelFormat=MTLPixelFormatRGBA8Unorm;
+    desc.width=desc.height=desc.depth=4;desc.mipmapLevelCount=3;
+    desc.storageMode=MTLStorageModeShared;desc.usage=MTLTextureUsageShaderRead;
+    id<MTLTexture> t=[d newTextureWithDescriptor:desc],copy=[d newTextureWithDescriptor:desc];
+    if(!t||!copy||t.depth!=4)return 0;
+    // Four slices of 4x4, each slice 80 bytes apart: 64 used, 16 of padding.
+    uint8_t in[320],back[320];memset(in,0,sizeof in);memset(back,0,sizeof back);
+    for(unsigned z=0;z<4;z++)for(unsigned i=0;i<64;i++)in[z*80+i]=(uint8_t)(40*z+10);
+    MTLRegion all={{0,0,0},{4,4,4}};
+    [t replaceRegion:all mipmapLevel:0 slice:0 withBytes:in bytesPerRow:16 bytesPerImage:80];
+    id<MTLCommandBuffer> c=[q commandBuffer];
+    id<MTLBlitCommandEncoder> b=[c blitCommandEncoder];
+    [b copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:(MTLOrigin){0} sourceSize:MTLSizeMake(4,4,4)
+        toTexture:copy destinationSlice:0 destinationLevel:0 destinationOrigin:(MTLOrigin){0}];
+    [b generateMipmapsForTexture:copy];[b endEncoding];
+    if(!submit(c))return 0;
+    [copy getBytes:back bytesPerRow:16 bytesPerImage:80 fromRegion:all mipmapLevel:0 slice:0];
+    if(memcmp(in,back,sizeof in)){fprintf(stderr,"3d copy differs\n");return 0;}
+    // The smallest level is the average of all 64 texels: (10+50+90+130)/4.
+    uint8_t one[4]={0};
+    [copy getBytes:one bytesPerRow:4 fromRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:2];
+    if(one[0]<69||one[0]>71){fprintf(stderr,"3d mipmap %u\n",one[0]);return 0;}
+
+    desc.mipmapLevelCount=1;
+    t=[d newTextureWithDescriptor:desc];
+    if(!t)return 0;
+    uint8_t cube[256];
+    for(unsigned i=0;i<64;i++){
+        cube[i*4]=(uint8_t)(i%4*60);cube[i*4+1]=(uint8_t)(i/4%4*60);cube[i*4+2]=(uint8_t)(i/16*60);cube[i*4+3]=255;
+    }
+    [t replaceRegion:all mipmapLevel:0 slice:0 withBytes:cube bytesPerRow:16 bytesPerImage:64];
+    MTLRenderPipelineDescriptor *pd=pipeline_descriptor(d,MTLPixelFormatRGBA8Unorm,0,1,0);
+    if(!pd)return 0;
+    pd.fragmentFunction=shader(d,@"metal/tests/volume.air",@"volume_f");
+    id<MTLRenderPipelineState> ps=pd.fragmentFunction?[d newRenderPipelineStateWithDescriptor:pd error:NULL]:nil;
+    MTLSamplerDescriptor *sd=[MTLSamplerDescriptor new];
+    id<MTLSamplerState> nearest=[d newSamplerStateWithDescriptor:sd];
+    sd.minFilter=sd.magFilter=MTLSamplerMinMagFilterLinear;
+    id<MTLSamplerState> linear=[d newSamplerStateWithDescriptor:sd];
+    if(!ps||!nearest||!linear){fprintf(stderr,"3d pipeline or sampler\n");return 0;}
+    // Four texel centres, then halfway between slices 0 and 1 with linear filtering.
+    const struct {float x,y,z;uint8_t r,g,b;int filtered;} at[5]={
+        {.125f,.125f,.875f,0,0,180,0},{.875f,.375f,.125f,180,60,0,0},{.375f,.625f,.375f,60,120,60,0},
+        {.625f,.875f,.625f,120,180,120,0},{.125f,.125f,.25f,0,0,30,1}};
+    for(unsigned i=0;i<5;i++){
+        id<MTLTexture> out=image2d(d,MTLPixelFormatRGBA8Unorm,2,2,MTLTextureUsageRenderTarget);
+        if(!out)return 0;
+        struct point pts[]={{{-1,-1,.5,1},{at[i].x,at[i].y,at[i].z,1}},{{-1,3,.5,1},{at[i].x,at[i].y,at[i].z,1}},
+                            {{3,-1,.5,1},{at[i].x,at[i].y,at[i].z,1}}};
+        c=[q commandBuffer];
+        id<MTLRenderCommandEncoder> e=[c renderCommandEncoderWithDescriptor:pass(out,nil)];
+        [e setRenderPipelineState:ps];[e setFragmentTexture:t atIndex:0];
+        [e setFragmentSamplerState:at[i].filtered?linear:nearest atIndex:0];
+        [e setVertexBytes:pts length:sizeof pts atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[e endEncoding];
+        if(!submit(c))return 0;
+        uint8_t got[4]={0};
+        [out getBytes:got bytesPerRow:4 fromRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0];
+        if(abs(got[0]-at[i].r)>1||abs(got[1]-at[i].g)>1||abs(got[2]-at[i].b)>1){
+            fprintf(stderr,"3d sample %u: %u %u %u\n",i,got[0],got[1],got[2]);return 0;
+        }
+    }
+    // Drawing into one slice (WebGL 2): clear slice 2 to red, then draw its left half white. Slice 1 stays.
+    desc.usage=MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget;
+    t=[d newTextureWithDescriptor:desc];
+    id<MTLRenderPipelineState> white=pipeline(d,MTLPixelFormatRGBA8Unorm,0,0,0);
+    if(!t||!white){fprintf(stderr,"3d render target\n");return 0;}
+    [t replaceRegion:all mipmapLevel:0 slice:0 withBytes:cube bytesPerRow:16 bytesPerImage:64];
+    MTLRenderPassDescriptor *into=pass(t,nil);
+    into.colorAttachments[0].depthPlane=2;into.colorAttachments[0].clearColor=MTLClearColorMake(1,0,0,1);
+    c=[q commandBuffer];
+    id<MTLRenderCommandEncoder> e=[c renderCommandEncoderWithDescriptor:into];
+    [e setRenderPipelineState:white];[e setScissorRect:(MTLScissorRect){0,0,2,4}];cover(e,1,1);[e endEncoding];
+    if(!submit(c))return 0;
+    uint8_t after[256];
+    [t getBytes:after bytesPerRow:16 bytesPerImage:64 fromRegion:all mipmapLevel:0 slice:0];
+    if(memcmp(after,cube,128)||memcmp(after+192,cube+192,64)){fprintf(stderr,"3d slice draw touched another slice\n");return 0;}
+    // Right half of slice 2 keeps the clear colour; the left half is whatever the pipeline paints, not red.
+    const uint8_t *two=after+128;
+    if(two[12]!=255||two[13]||two[14]||!memcmp(two,two+12,4)){
+        fprintf(stderr,"3d slice draw %u %u %u, right %u %u %u\n",two[0],two[1],two[2],two[12],two[13],two[14]);return 0;
+    }
+    return 1;
+}
+// Visibility results (2026-12-31): an 8x8 target, counted whole, cut in half, switched off and with nothing drawn.
+static int visibility_probe(id<MTLDevice> d,id<MTLCommandQueue> q){
+    id<MTLTexture> out=image2d(d,MTLPixelFormatRGBA8Unorm,8,8,MTLTextureUsageRenderTarget);
+    id<MTLRenderPipelineState> ps=pipeline(d,MTLPixelFormatRGBA8Unorm,0,0,0);
+    uint64_t fill[5];memset(fill,0xff,sizeof fill);
+    id<MTLBuffer> results=shared(d,fill,sizeof fill);
+    if(!out||!ps||!results)return 0;
+    MTLRenderPassDescriptor *p=pass(out,nil);p.visibilityResultBuffer=results;
+    id<MTLCommandBuffer> c=[q commandBuffer];
+    id<MTLRenderCommandEncoder> e=[c renderCommandEncoderWithDescriptor:p];
+    [e setRenderPipelineState:ps];
+    [e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];cover(e,0,0);
+    [e setScissorRect:(MTLScissorRect){0,0,4,8}];
+    [e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:8];cover(e,0,0);cover(e,0,0);
+    [e setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:16];cover(e,0,0);
+    [e setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];cover(e,0,0);
+    [e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:24];
+    [e endEncoding];
+    if(!submit(c))return 0;
+    const uint64_t *got=(const uint64_t *)results.contents;
+    if(got[0]==64&&got[1]==64&&got[2]&&got[3]==0&&got[4]==~0ull)return 1;
+    fprintf(stderr,"visibility %llu %llu %llu %llu %llx\n",(unsigned long long)got[0],(unsigned long long)got[1],
+        (unsigned long long)got[2],(unsigned long long)got[3],(unsigned long long)got[4]);
+    return 0;
+}
 // Compressed pictures (2026-12-31): blocks go in and come back unchanged, and the chip decodes them.
 static int bc_probe(id<MTLDevice> d,id<MTLCommandQueue> q){
     if(!d.supportsBCTextureCompression)return 0;

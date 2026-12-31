@@ -104,7 +104,8 @@ int gpu_video_start(struct gpu *g, const struct gpu_video_fw fw[3])
         if (!fw || !fw[e].image || !fw[e].bytes) return GPU_VIDEO_NO_FIRMWARE;
     for (unsigned e = 0; e < 3; e++)
         if (fw[e].bytes != size[e]) return GPU_VIDEO_BAD_FIRMWARE;
-    if (!g->s.up || g->s.lost || g->video_mc) return GPU_VIDEO_NOT_READY;
+    if (!g->s.up || g->s.lost) return GPU_VIDEO_NOT_READY;
+    if (g->video_mc) return GPU_VIDEO_ALREADY_ON;
 
     const uint32_t mc = rd(g, MC);
     for (unsigned e = 0; e < 3; e++)

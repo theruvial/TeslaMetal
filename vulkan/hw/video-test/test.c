@@ -114,6 +114,10 @@ static void stop_without_start_does_nothing(void) {
 static void a_second_start_is_refused(void) {
     reset();
     CHECK(gpu_video_start(&g, fw) == GPU_VIDEO_OK);
+    const uint32_t before = writes;
+    CHECK(gpu_video_start(&g, fw) == GPU_VIDEO_ALREADY_ON);
+    CHECK(writes == before); /* the running engines are left alone */
+    g.s.lost = 1;
     CHECK(gpu_video_start(&g, fw) == GPU_VIDEO_NOT_READY);
 }
 

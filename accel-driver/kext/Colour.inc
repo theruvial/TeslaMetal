@@ -15,6 +15,12 @@ static void colourWork(thread_call_param_t, thread_call_param_t) {
     static unsigned place, told;
     static bool failed, touched; // nothing is written until there is a table to show
     if (failed || !screenSwitch.bar) return;
+    if (screenSwitch.busy()) { // as in flipWork: later, with the newest table
+        uint64_t when;
+        clock_interval_to_deadline(100000, kMicrosecondScale, &when);
+        thread_call_enter_delayed(colourCall, when);
+        return;
+    }
     IOLockLock(colourLock); // held until the screen has the table, so two runs never share a place
     bool on = colourOn && colourAllowed;
     if (!on && !touched) { IOLockUnlock(colourLock); return; }
@@ -32,8 +38,8 @@ static void colourWork(thread_call_param_t, thread_call_param_t) {
     touched = true;
     IOLockLock(flipLock);
     const uint32_t old = screenSwitch.rd(TVKFlip::Control);
-    const bool ok = TVKColourHead::show(screenSwitch, on ? TVK_LUT_PLACE + place * TVK_LUT_STEP : 0, [] { IODelay(25); });
-    screenSwitch.wr(TVKFlip::Control, old & ~TVKFlip::Pending); // as the firmware left it
+    const bool ok = TVKColourHead::show(screenSwitch, on ? TVK_LUT_PLACE + place * TVK_LUT_STEP : 0, [] { screenSwitch.attend(); IODelay(25); });
+    screenSwitch.park(old);
     if (!ok) screenSwitch.state("colour failed");
     IOLockUnlock(flipLock);
     IOLockUnlock(colourLock);

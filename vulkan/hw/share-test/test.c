@@ -176,8 +176,9 @@ static void test_full_arena_and_object_limits_leave_desktop_room(void) {
     CHECK(!depart(&dev,&d,0) && !depart(&dev,&d,1));
     setup(1);
     struct tvk_buffer_create_req q={.hdr=HEADER(q,BUFFER_CREATE),.size=4096,.align=4096,.domain=TVK_DOMAIN_VRAM};
-    for (unsigned i=0;i<256;i++) CHECK(!CALL(d.owner[1].id,q,r));
+    for (unsigned i=0;i<512;i++) CHECK(!CALL(d.owner[1].id,q,r));
     CHECK(CALL(d.owner[1].id,q,r)==TVK_E_QUOTA);
+    CHECK(dev.share.refused==1 && dev.share.held_objects==512);
     CHECK(!CALL(d.owner[0].id,q,r));
     CHECK(!depart(&dev,&d,1) && !depart(&dev,&d,0));
 }

@@ -112,6 +112,10 @@ class Screen(unittest.TestCase):
             self.assertEqual(answer.count(field), 1)
             self.assertGreater(answer.index(field), guard)
 
+    def test_every_refusal_is_counted_even_after_the_line_budget(self):
+        answer = body("kext/Agdc.cpp", "IOReturn TVKDeviceControl::vendor_doDeviceAttribute")
+        self.assertIn("if (const unsigned count = tvkRefused(refused, times, 16, cmd))", answer)
+
     def test_device_control_checks_the_parent_size_before_making_one(self):
         start = body("kext/Agdc.cpp", "bool tvkStartDeviceControl")
         self.assertLess(start.index("getClassSize"), start.index("OSTypeAlloc"))
@@ -189,6 +193,8 @@ extern "C" __declspec(dllexport) int rows(unsigned char *src, unsigned char *dst
 }
 #include "kext/Pick.h"
 #include "kext/Spare.h"
+#include "kext/Refusals.h"
+extern "C" __declspec(dllexport) unsigned refused(unsigned *c, unsigned *t, unsigned n, unsigned cmd) { return tvkRefused(c, t, n, cmd); }
 #include "kext/Strokes.h"
 #include "kext/Beam.h"
 extern "C" __declspec(dllexport) unsigned beamRow(unsigned l, unsigned e, unsigned t) { return tvkBeamRow(l, e, t); }
@@ -252,6 +258,13 @@ extern "C" __declspec(dllexport) int frame(unsigned f, const unsigned long long 
         out = (c.c_uint*(sw*sh))()
         n = self.dll.layer(raw, c.c_ulonglong(len(raw)), (c.c_uint*(w*h))(*range(1, w*h + 1)), w, h, out, sw, sh)
         return n, [list(out[y*sw:(y + 1)*sw]) for y in range(sh)]
+
+    def test_a_repeating_refusal_is_logged_at_each_tenfold_count(self):
+        import ctypes
+        commands, times = (ctypes.c_uint * 2)(), (ctypes.c_uint * 2)()
+        ask = lambda cmd: self.dll.refused(commands, times, 2, cmd)
+        self.assertEqual([n for n in (ask(0x925) for _ in range(1000)) if n], [1, 10, 100, 1000])
+        self.assertEqual([ask(0x2001), ask(0x3), ask(0)], [1, 0, 0])
 
     def test_a_small_surface_lands_at_its_place_and_nowhere_else(self):
         n, rows = self.layer((3, 2, 4, 3), [(3, 2, 4, 3)], (6, 5))  # its buffer may be larger than its box

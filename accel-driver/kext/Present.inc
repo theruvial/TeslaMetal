@@ -30,6 +30,13 @@ static void flipWork(thread_call_param_t, thread_call_param_t) {
     static unsigned tries;
     IOLockLock(flipLock);
     if (queued == Nothing) { IOLockUnlock(flipLock); return; }
+    if (screenSwitch.busy()) { // the chip driver is bringing the screen back; the newest picture stays queued
+        IOLockUnlock(flipLock);
+        uint64_t when;
+        clock_interval_to_deadline(50000, kMicrosecondScale, &when);
+        thread_call_enter_delayed(flipCall, when);
+        return;
+    }
     const auto line = [] { return screenSwitch.rd(0x616340) & 0xffff; };
     unsigned wait = tvkUntilBlank(line());
     if (wait > 900 && tries < 4) { // sleep most of the way

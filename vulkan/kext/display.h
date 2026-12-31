@@ -37,8 +37,9 @@ static const uint32_t armed[] = {0x610a88, 0x610a94, 0x610b1c, 0x610b24, 0x610ac
 // The colour table (2026-12-31). Off as the firmware leaves it, or on as the screen's driver sets it: first head only,
 // 32-bit mode, read through the firmware's "core" object from one of two places past the present pictures and below the
 // arena. cl827d.h the methods 0x840, 0x844, 0x85c; engine/disp/g84.c where their armed values are read.
-enum : uint32_t { LutPlace = 0x2900000, LutStep = 0x1000, LutOn = 0xc0000000u };
-static_assert(LutPlace >= GPU_SHOW_BASE + GPU_SHOW_SLOTS * GPU_SHOW_BYTES && LutPlace + 2 * LutStep <= GPU_BASE,
+enum : uint32_t { LutPlace = 0x2900000, LutStep = 0x1000, LutOn = 0xc0000000u,
+    OwnTable = 0x2910000 /* the display's own handle table after a system sleep, Relight.h */ };
+static_assert(LutPlace >= GPU_SHOW_BASE + GPU_SHOW_SLOTS * GPU_SHOW_BYTES && LutPlace + 2 * LutStep <= OwnTable && OwnTable + 0x20000 /* and the list after it */ <= GPU_BASE,
               "between the present pictures and the arena");
 static inline bool colourOK(gpu *d, uint32_t h) {
     const uint32_t on = RD(0x610a28 + h), memory = RD(0x610c60 + h);
@@ -49,7 +50,9 @@ static inline bool colourOK(gpu *d, uint32_t h) {
 static inline unsigned display(gpu *d, bool observed, uint32_t *iso = nullptr) {
     // Support only the captured core plane. Reject extra heads, formats and secondary users.
     uint32_t instance = RD(0x610010);
-    if (instance != 1 && instance != 9)
+    const bool own = instance == (OwnTable >> 8 | 9);
+    const uint32_t table = own ? uint32_t(OwnTable) : 0;
+    if (instance != 1 && instance != 9 && !own)
         return Display;
     // Refuse a queued flip even when the currently armed surface is safe.
     for (unsigned h = 0; h <= 0x540; h += 0x540) {
@@ -80,13 +83,14 @@ static inline unsigned display(gpu *d, bool observed, uint32_t *iso = nullptr) {
     // engine/disp/nv50.c:628, core/ramht.c:81-94, engine/dma/usernv50.c:44-57.
     // Scan every aligned entry, including collisions. Never accept the first plausible hit alone.
     for (uint32_t i = 0; i < 65536; i += 8) {
-        if (MEM(i) != 0x636f7265)
+        if (MEM(table + i) != 0x636f7265)
             continue;
-        uint32_t ctx = MEM(i + 4), obj = (ctx >> 10) & 0x3ffff;
+        uint32_t ctx = MEM(table + i + 4), obj = (ctx >> 10) & 0x3ffff;
         if (!obj || obj > 65536 - 24 || (obj & 15)) {
             unknown++;
             continue;
         }
+        obj += table;
         uint32_t tag = MEM(obj), hi = MEM(obj + 12);
         uint64_t base = MEM(obj + 8) | ((uint64_t)(hi & 255) << 32);
         uint64_t limit = MEM(obj + 4) | ((uint64_t)(hi >> 24) << 32);
@@ -99,7 +103,7 @@ static inline unsigned display(gpu *d, bool observed, uint32_t *iso = nullptr) {
             e = surface(size, storage, second, base, Stolen - 1, d->limit);
         if (e)
             return e;
-        if ((ctx & 0xf00003ff) || (tag & 0x3ffff) != 0x10002 || (hi & 0xffff00) || MEM(obj + 16) ||
+        if ((ctx & 0xf00003ff) || (tag & 0x3ffff) != (own ? 0x1003du : 0x10002u) || (hi & 0xffff00) || MEM(obj + 16) ||
             limit >= Stolen || limit < base) {
             unknown++;
             continue;

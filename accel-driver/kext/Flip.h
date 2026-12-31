@@ -4,11 +4,13 @@
 // nvkm/engine/disp/nv50.c the supervisor's acknowledge (0x610024, 0x610030). the test Mac's firmware left the core channel on without DMA.
 // Only the picture's address is ever changed: no mode, clock, output or backlight.
 #pragma once
+#include "Feed.h"
 struct TVKFlip {
     enum : uint32_t { Control = 0x610300, Data = 0x610304, Pending = 1u << 31, Enabled = 1, Unknown16 = 0x10000 /* set in what the firmware left there: 0x10080 */, Offset = 0x860, Update = 0x80,
         Boot = 0x10000, Size = 0x640000, Spare = 0x1000000 /* 16 MiB: below our arena, checked unused by step 21 */ };
     volatile uint8_t *bar{};
-    IOMemoryMap *map{};
+    IOMemoryMap *map{}, *page{}; // page: the engine's list, used after a system sleep
+    volatile uint32_t *words{};
     uint32_t rd(uint32_t a) const { return *reinterpret_cast<volatile uint32_t *>(bar + a); }
     void wr(uint32_t a, uint32_t v) const { *reinterpret_cast<volatile uint32_t *>(bar + a) = v; OSSynchronizeIO(); }
 
@@ -18,8 +20,21 @@ struct TVKFlip {
         map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
         if (!map || map->getLength() < 0x648000) { OSSafeReleaseNULL(map); return false; }
         bar = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+        page = stolen(TVKFeed::Place, 2 * TVKFeed::Bytes, true); // the list and TVKGPU's word after it
+        if (page) words = reinterpret_cast<volatile uint32_t *>(page->getVirtualAddress());
         return ((rd(0) >> 20) & 511) == 0xaf;
     }
+    // For Feed.h, after a system sleep.
+    uint32_t state() const { return words ? words[TVKFeed::State] : 0; }
+    bool busy() { return TVKFeed::busy(*this); }
+    void list(uint32_t at, uint32_t v) { words[at] = v; }
+    void flush(uint32_t at) { OSSynchronizeIO(); (void)words[at]; }
+    void wait() const { IODelay(25); }
+    void refused(uint32_t what, uint32_t data) const { IOLog("TVKFlip: the screen refused %x with %x\n", what, data); }
+    // While waiting for the screen: a list needs its steps acknowledged, the port gets that in send().
+    void attend() { if (TVKFeed::on(*this)) TVKFeed::attend(*this); }
+    // The port as the firmware left it. A list does not use it.
+    void park(uint32_t old) { if (!TVKFeed::on(*this)) wr(Control, old & ~Pending); }
     static IOMemoryMap *stolen(uint32_t at, uint32_t bytes, bool write, IOOptionBits cache = kIOMapInhibitCache) {
         auto d = IOMemoryDescriptor::withAddressRange(0xaf000000ull + at, bytes, write ? kIODirectionInOut : kIODirectionOut, nullptr);
         auto m = d ? d->map(cache | (write ? 0 : kIOMapReadOnly)) : nullptr;
@@ -63,7 +78,8 @@ struct TVKFlip {
             m->release();
         }
     }
-    bool send(uint32_t method, uint32_t value) const {
+    bool send(uint32_t method, uint32_t value) {
+        if (TVKFeed::on(*this)) return TVKFeed::send(*this, method, value);
         wr(Data, value);
         wr(Control, Pending | Unknown16 | method | Enabled);
         for (unsigned i = 0; i < 4000; ++i) { // 100 ms, about six refreshes
@@ -79,26 +95,26 @@ struct TVKFlip {
         return false;
     }
     // One switch while the panel is between two pictures.
-    bool quick(uint32_t at) const {
+    bool quick(uint32_t at) {
         const uint32_t old = rd(Control);
         const bool ok = send(Offset, at >> 8) && send(Update, 0);
-        for (unsigned i = 0; ok && i < 1000 && rd(0x610a88) != at >> 8; ++i) IODelay(20);
-        wr(Control, old & ~Pending); // as the firmware left it
+        for (unsigned i = 0; ok && i < 1000 && rd(0x610a88) != at >> 8; ++i) { attend(); IODelay(20); }
+        park(old);
         return ok && rd(0x610a88) == at >> 8;
     }
-    bool show(uint32_t at) const {
+    bool show(uint32_t at) {
         const uint32_t old = rd(Control);
         uint64_t start, end, ns;
         clock_get_uptime(&start);
         const uint32_t line = rd(0x616340) & 0xffff;
         const bool sent = send(Offset, at >> 8) && send(Update, 0);
         unsigned i = 0;
-        while (i < 4000 && rd(0x610a88) != at >> 8) { IODelay(25); ++i; }
+        while (i < 4000 && rd(0x610a88) != at >> 8) { attend(); IODelay(25); ++i; }
         clock_get_uptime(&end);
         absolutetime_to_nanoseconds(end - start, &ns);
         const bool ok = sent && rd(0x610a88) == at >> 8;
         IOLog("TVKFlip show %x: sent %d shown %d after %llu us, beam %u to %u\n", at, sent, ok, ns / 1000, line, rd(0x616340) & 0xffff);
-        wr(Control, old & ~Pending); // as the firmware left it
+        park(old);
         return ok;
     }
     IOReturn step(unsigned n, IOPCIDevice *pci) {

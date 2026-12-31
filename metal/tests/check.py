@@ -9,13 +9,13 @@ tools = Path(os.environ.get('CLANG_BIN', 'C:/Program Files/LLVM/bin'))
 with tempfile.TemporaryDirectory(dir=here) as folder:
     tmp = Path(folder)
     env = dict(os.environ, TMP=folder, TEMP=folder)
-    for stem in ('flat', 'color', 'cube', 'texture', 'fill', 'constants', 'paint', 'fetch', 'spread'):
+    for stem in ('flat', 'color', 'cube', 'texture', 'fill', 'constants', 'paint', 'fetch', 'spread', 'volume'):
         target = tmp / (stem+'.air')
         subprocess.run([tools/'llvm-as.exe', stem+'.ll', '-o', target],
                        cwd=here, env=env, check=True)
         if target.read_bytes() != (here / target.name).read_bytes():
             raise SystemExit(f'{stem} bitcode changed, check LLVM version and source')
-    print('AIR regeneration matches all nine binaries')
+    print('AIR regeneration matches all ten binaries')
     exe = tmp/'reference.exe'
     subprocess.run([tools/'clang.exe','-std=c11','-O2',here/'oracle_test.c','-o',exe],
                    cwd=tmp,env=env,check=True)
@@ -25,6 +25,10 @@ with tempfile.TemporaryDirectory(dir=here) as folder:
     subprocess.run([tools/'clang.exe', '-std=c11', '-Wall', '-Werror', here/'blocks_test.c', '-o', blocks],
                    cwd=tmp, env=env, check=True)
     subprocess.run([blocks], cwd=tmp, env=env, check=True)
+    volume = tmp/'volume.exe'
+    subprocess.run([tools/'clang.exe', '-std=c11', '-Wall', '-Werror', here/'volume_test.c', '-o', volume],
+                   cwd=tmp, env=env, check=True)
+    subprocess.run([volume], cwd=tmp, env=env, check=True)
     resolve = tmp/'resolve.exe'
     subprocess.run([tools/'clang.exe', '-std=c11', '-Wall', '-Werror', here/'resolve_test.c', '-o', resolve],
                    cwd=tmp, env=env, check=True)

@@ -221,7 +221,23 @@ extern "C" __declspec(dllexport) int check() {
     CHECK(z.setAttribute(kIOPowerStateAttribute, 2) == 0 && z.lost == 2 && !z.asleep.taken);
     CHECK(z.setAttribute(kIOPowerStateAttribute, 0) == 0 && z.setAttribute(kIOPowerStateAttribute, 2) == 0 && z.lost == 0);
     CHECK(z.setAttribute(kIOPowerStateAttribute, 1) == 0 && !z.asleep.taken); // a dark screen is not sleep
-    registers[0x610b24 / 4] = 0x8003; argSleep = 0;
+    registers[0x610b24 / 4] = 0x8003;
+
+    // The lid: nothing without tvklid=1. With it macOS is told after a start and again after each wake, never asleep.
+    const int timers = callCount;
+    static NVDA lidOff, lid;
+    CHECK(lidOff.probe(&nub, &score) && lidOff.start(&nub) && callCount == timers && !lidOff.lidTimer);
+    argLid = 1;
+    CHECK(lid.probe(&nub, &score) && lid.start(&nub) && callCount == timers + 1);
+    Call *l = &calls[timers];
+    CHECK(l->entered == 1 && l->when == 15 && !rootDomain.got);
+    l->fn(l->arg, nullptr); CHECK(rootDomain.got == 1 && rootDomain.last == kIOPMEnableClamshell);
+    const int stopped = cancelled;
+    CHECK(lid.setAttribute(kIOPowerStateAttribute, 0) == 0 && cancelled == stopped + 1);
+    l->fn(l->arg, nullptr); CHECK(rootDomain.got == 1); // too late to cancel: still nothing
+    CHECK(lid.setAttribute(kIOPowerStateAttribute, 1) == 0 && lid.setAttribute(kIOPowerStateAttribute, 2) == 0);
+    CHECK(l->entered == 2); l->fn(l->arg, nullptr); CHECK(rootDomain.got == 2);
+    argLid = 0; argSleep = 0;
 
     // Without tvkvblidle=1 the timer keeps running while macOS has the interrupt off (checked above: entered 3).
     // With it, the timer stops there and starts again with the interrupt.

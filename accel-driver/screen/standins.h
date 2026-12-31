@@ -31,9 +31,9 @@ enum { kDisplayModeDefaultFlag = 4, kDisplayModeValidFlag = 1, kDisplayModeSafeF
 #define IO32BitDirectPixels "--------RRRRRRRRGGGGGGGGBBBBBBBB"
 struct IOPMPowerState { unsigned long v[12]; };
 
-static int argScreen, argOff, argAsk, argSleep, argBright, argVblIdle, argColour;
+static int argScreen, argOff, argAsk, argSleep, argBright, argVblIdle, argColour, argLid;
 static bool PE_parse_boot_argn(const char *k, int *v, unsigned) {
-    const int *a = k[3] == 'b' ? &argBright : k[3] == 'v' ? &argVblIdle : k[3] == 'c' ? &argColour : k[3] == 'o' ? &argOff : k[9] == 'a' ? &argAsk : k[9] == 's' ? &argSleep : &argScreen; // ..., tvkscreensleep
+    const int *a = k[3] == 'l' ? &argLid : k[3] == 'b' ? &argBright : k[3] == 'v' ? &argVblIdle : k[3] == 'c' ? &argColour : k[3] == 'o' ? &argOff : k[9] == 'a' ? &argAsk : k[9] == 's' ? &argSleep : &argScreen; // ..., tvkscreensleep
     if (!*a) return false;
     *v = *a;
     return true;
@@ -44,7 +44,7 @@ static void clock_interval_to_deadline(uint32_t n, uint32_t, uint64_t *a) { *a =
 using thread_call_fn = void (*)(thread_call_param_t, thread_call_param_t);
 struct Call { thread_call_fn fn; void *arg; int entered; uint64_t when; };
 using thread_call_t = Call *;
-static Call calls[4]; static int callCount;
+static Call calls[8]; static int callCount;
 static thread_call_t thread_call_allocate(thread_call_fn f, void *a) { calls[callCount] = {f, a, 0, 0}; return &calls[callCount++]; }
 static void thread_call_enter_delayed(thread_call_t c, uint64_t when) { ++c->entered; c->when = when; }
 static int cancelled;
@@ -99,7 +99,11 @@ static PE_Video console;
 struct IOPlatformExpert { IOReturn getConsoleInfo(PE_Video *v) { *v = console; return kIOReturnSuccess; } };
 static IOPlatformExpert platform;
 
+enum { kIOPMEnableClamshell = 0x80, kIOReturnNotFound = 0x2f0 };
+struct IOPMrootDomain { unsigned got, last; IOReturn receivePowerNotification(uint32_t m) { ++got; last = m; return 0; } };
+static IOPMrootDomain rootDomain;
 struct IOService : OSObject {
+    static IOPMrootDomain *getPMRootDomain() { return &rootDomain; }
     struct Prop { const char *key; OSObject *value; } props[12] = {};
     IOService *parent = nullptr, *provider_ = nullptr;
     OSNumber numbers[6]; int numberCount = 0;

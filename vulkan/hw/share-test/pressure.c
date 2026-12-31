@@ -188,7 +188,7 @@ int main(int argc,char **argv) {
     uint64_t app=fill(1,0,0);
     uint64_t desk=fill(0,0,0);
     printf("linear, app first: app %llu MiB, then desktop %llu MiB\n",app/M,desk/M);
-    CHECK(app>=110*M && app<=119*M && desk>=58*M);
+    CHECK(app>=110*M && app<=127*M && desk>=50*M);
     apart();
     for (unsigned r=0;r<2;r++) while (count[r]) destroy(r,count[r]-1);
     /* The app borrows what the desktop leaves, but never the last fifth. */
@@ -196,8 +196,8 @@ int main(int argc,char **argv) {
     app=fill(1,0,0);
     uint64_t left=gpu_arena_free(&dev);
     printf("desktop holds %llu MiB: app %llu MiB, %llu left\n",desk/M,app/M,left/M);
-    CHECK(app>=68*M && left>=34*M);
-    for (;desk<100*M;desk+=M) CHECK(!create(0,M,0,0));
+    CHECK(app>=68*M && left>=27*M);
+    for (;desk<96*M;desk+=M) CHECK(!create(0,M,0,0));
     apart();
     for (unsigned r=0;r<2;r++) while (count[r]) destroy(r,count[r]-1);
     app=fill(1,0,TVK_BUF_SYSTEM); desk=fill(0,0,TVK_BUF_SYSTEM);
@@ -214,7 +214,7 @@ int main(int argc,char **argv) {
     /* An app that has drawn with its pictures gets room for more: the old
      * ones move out. The early limit refused it at 59 MiB (2026-12-31). */
     uint64_t moved=dev.core.moves_out;
-    for (app=0;count[1]<250 && !create(1,M,0x70,0);app+=M) { submit_at(1,count[1]-1); CHECK(!gpu_sync(&dev)); }
+    for (app=0;count[1]<250 && !create(1,2*M,0x70,0);app+=2*M) { submit_at(1,count[1]-1); CHECK(!gpu_sync(&dev)); }
     uint64_t in_arena=0;
     for (unsigned i=0;i<dev.core.object_count;i++) {
         const struct tvk_object *o=&dev.objects[i];
@@ -222,7 +222,9 @@ int main(int argc,char **argv) {
     }
     moved=dev.core.moves_out-moved;
     printf("drawn pictures: app %llu MiB, %llu of them in the arena, %llu moved out\n",app/M,in_arena/M,moved);
-    CHECK(app>=200*M && app<=(119+96+64)*M && in_arena<=119*M && moved);
+    CHECK(app>=290*M && app<=(119+192+64)*M && in_arena<=119*M && moved);
+    /* Full or not, small buffers still come: Apple's OpenGL ends the program over one refused 4 KiB (2026-12-31). */
+    for (unsigned i=0;i<20;i++) CHECK(!create(1,i&1?PAGE:256*1024,0,0));
     desk=fill(0,0x70,0);
     CHECK(desk>=110*M);
     apart();
