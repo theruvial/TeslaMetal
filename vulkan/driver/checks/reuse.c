@@ -26,6 +26,7 @@ uint32_t *tvk_cmd_space(struct tvk_cmd_buffer *c,uint32_t n) {
 void tvk_cmd_ref_bo(struct tvk_cmd_buffer *c,struct tvk_bo *b,bool w){refs++;}
 const struct tvk_shader *tvk_const_index_select(struct tvk_cmd_buffer *c,const struct tvk_shader *s,const struct tvk_desc_state *d){return s;}
 void tvk_watch_draw(const struct tvk_shader *s,int i){}
+void tvk_report(const char *format,...){abort();} /* nothing here links more components than the chip takes */
 struct tvk_shader *tvk_fs_vacio(struct tvk_device *d){abort();return 0;}
 uint16_t tvk_sampler_tsc_borde(struct tvk_device *d,uint16_t s,uint16_t b){return s;}
 uint16_t tvk_memory_ssbo_tic(struct tvk_device *d,struct tvk_device_memory *m){abort();return 0;}
