@@ -259,7 +259,7 @@ class TVKGPU : public IOService, public Apertures {
     int controlFull(unsigned, tvk_full_reply *);
     IONotifier *power = nullptr, *displayMatch = nullptr, *displayPower = nullptr;
     bool sleeping = false, parked = false, dark = false;
-    // powered: macOS tells us the real power change. going: it has announced a sleep but not cut power yet.
+    // powered: macOS tells us the real power change. going: it has announced a sleep and not yet said that it is awake again.
     bool powered = false, going = false;
     TVKWake wakeState;
     TVKRelight relight;
@@ -1449,8 +1449,9 @@ IOReturn TVKGPU::setPowerState(unsigned long state, IOService *) {
             IOLog("TVKGPU: power going, parking\n");
             sleepNow();
         } else if (state && sleeping) {
+            // `going` stays: this may be a dark wake, which ends without a new announcement. Only macOS saying that it
+            // is awake, or will not sleep, clears it (2026-12-31: black screen after the second sleep).
             IOLog("TVKGPU: power back\n");
-            going = false;
             sleeping = false;
             resume();
             IOLockWakeup(lock,g,false);
