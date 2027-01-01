@@ -244,6 +244,16 @@ class Locks(unittest.TestCase):
         self.assertLess(text.index("tvkTakeFrame("), text.index("IOAccelLegacySurface::surface_unlock_options("))
 
 
+class Scripts(unittest.TestCase):
+    def test_the_screen_driver_and_colour_follower_checks_run_with_the_suite(self):
+        # Discovery only finds tests/test_*.py, so these two ran only when somebody named them.
+        for script in ("screen/test.py", "colour/test.py"):
+            with self.subTest(script):
+                done = subprocess.run([sys.executable, "-B", ROOT/script], capture_output=True, text=True, timeout=120,
+                                      env=dict(os.environ, CLANG_BIN=str(Path(tool("clang")).parent)))
+                self.assertEqual(done.returncode, 0, done.stdout[-3000:] + done.stderr[-3000:])
+
+
 class Timers(unittest.TestCase):
     def test_the_screen_driver_waits_for_its_timers_before_it_goes_away(self):
         text = (ROOT/"screen/TVKScreen.cpp").read_text()
