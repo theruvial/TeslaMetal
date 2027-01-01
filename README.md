@@ -21,6 +21,8 @@ The kernel extension checks requests and memory pages. It does **not** check the
 
 This is kext **1.3.56** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2027-01-01).
 
+**1.3.56 itself has not run on a Mac yet**, only its tests on a PC. New in it: the chip's video decoder comes back by itself after a sleep, WindowServer can keep a playing video's pictures registered with the chip (`keep-imports`), and a program asks again when another one has the chip.
+
 What the private build of this code did on the test Mac:
 
 - **The GPU now draws the whole desktop.** WindowServer puts the picture together with our Metal layer, the chip copies it into one of four pictures in graphics memory, and the screen switches to it between two refreshes.
@@ -41,7 +43,7 @@ What the private build of this code did on the test Mac:
 - **Night Shift works**, slider, fade and schedule. macOS only offers it on this Mac with [FeatureUnlock](https://github.com/acidanthera/FeatureUnlock), which isn't part of this repo. macOS's tint doesn't reach our driver, so two small programs read the setting and make the tint. See [accel-driver/README.md](accel-driver/README.md#brightness-and-colour).
 - **Sleep and wake work**, also by closing and opening the lid, with `tvkwake=1` and `tvklid=1`. The desktop came back in three real sleeps in a row, each time about 0.75 seconds after power returned. The first wake showed a garbled picture for a moment, the later two didn't. After the lid closes it takes about 90 seconds until the Mac is asleep. We tested with `sudo pmset -a hibernatemode 0` and on the charger only.
 - The command memory of a program may now push its old pictures out of graphics memory. A video page lost drawing commands when its share was full.
-- A short wake in the dark no longer makes the driver forget that the Mac is going to sleep. The screen stayed black after a long sleep. Tested on a PC only so far.
+- A short wake in the dark no longer makes the driver forget that the Mac is going to sleep. The screen stayed black after a long sleep. A sleep of 2 hours and 18 minutes with one such wake in it ended at the normal desktop (on the charger, one run, a test build of 1.3.55 with the same fix).
 - A program that reads or writes outside its memory now loses only its own work. The chip is reset under it and the desktop keeps running (tested on the chip, 2026-12-31).
 - Video in a browser draws faster: the memory behind each picture is reused. One 720p60 clip went from 28 to 39 to 47 pictures a second on the display.
 - 3D textures and counting visibility queries work in the Metal layer.
