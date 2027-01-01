@@ -10,6 +10,7 @@ mutants = [
  ('failed switch reads as unsupported', 'kext/Present.inc', '        return kIOReturnError;\n    finish(true);', '        return kIOReturnUnsupported;\n    finish(true);'),
  ("an app's reset blocks a publish", 'kext/Present.inc', 'gpu_owner_resets(g,GPU_DESKTOP) != p.resets', 'g->resets != p.resets'),
  ("an app's reset blocks a flip", 'kext/Present.inc', 'match->resets == gpu_owner_resets(g,GPU_DESKTOP)', 'match->resets == g->resets'),
+ ('a taken place is not named', 'kext/TVKGPU.cpp', 'setProperty("TVKBusyFor",&pid', 'if (!pid) setProperty("TVKBusyFor",&pid'),
  ('a signal spins', 'kext/TVKGPU.cpp', 'delta,THREAD_UNINT);\n            }\n        }', 'delta,THREAD_ABORTSAFE);\n            }\n        }'),
  ('logout while waiting', 'kext/TVKGPU.cpp', 'waited && !admitted()', 'waited && !dev'),
  ('anyone may replay a wake', 'kext/TVKGPU.cpp', 'if (kauth_cred_getuid(kauth_cred_get()) || !TVKGPUClient::privileged(current_task(), false, false))', 'if (0)'),

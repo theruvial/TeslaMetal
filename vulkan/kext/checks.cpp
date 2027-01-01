@@ -940,7 +940,11 @@ extern "C" __declspec(dllexport) int check(){
         processName="firefox";
         CHECK(s->newUserClient(task,nullptr,1,&other)==kIOReturnNotPrivileged);
         CHECK(!s->newUserClient(task,nullptr,0,&c));
-        CHECK(s->newUserClient(task,nullptr,0,&other)==kIOReturnBusy);
+        busyFor=0;
+        CHECK(s->newUserClient(task,nullptr,0,&other)==kIOReturnBusy && busyFor==321); // it may ask again
+        busyFor=0; processName="firefoxes";
+        CHECK(s->newUserClient(task,nullptr,0,&other)==kIOReturnNotPrivileged && !busyFor); // it may not
+        processName="firefox";
         tvk_hdr look=create.hdr;
         look.op=TVK_OP_GET_INFO; look.size=sizeof look;
         alignas(8) tvk_info_reply info;

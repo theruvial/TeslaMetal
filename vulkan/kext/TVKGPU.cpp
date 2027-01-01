@@ -277,7 +277,7 @@ class TVKGPU : public IOService, public Apertures {
     size_t imageBytes = GPU_FULL_PT+0x4000;
     unsigned queued[2] = {}, streak = 0;
     // tvkhold=1..8 (ms), off by default. quiet: when the desktop's last batch ended.
-    uint64_t grace = 0, longest = 0, quiet = 0, held = 0, forced = 0;
+    uint64_t grace = 0, longest = 0, quiet = 0, held = 0, forced = 0, away = 0; // away: all the time apps waited
     bool holds(uint32_t client, uint64_t asked) {
         const bool busy = __atomic_load_n(&queued[GPU_DESKTOP],__ATOMIC_SEQ_CST) || (g->pending && !gpu_app(g));
         // An app that has the turn only makes way for a desktop batch already waiting.
@@ -295,6 +295,7 @@ class TVKGPU : public IOService, public Apertures {
         }
         if (waited) {
             ++held;
+            away+=mach_absolute_time()-asked;
             if (mach_absolute_time()-asked>=longest) ++forced;
         }
         return waited;
@@ -1111,8 +1112,12 @@ void TVKGPU::closeID(uint32_t client) {
     if (g->share.mode) {
         unsigned role=client==g->share.owner[GPU_APP].id ? GPU_APP : GPU_DESKTOP;
         if (!client || client!=g->share.owner[role].id) return;
-        if (role==GPU_APP && grace)
-            IOLog("TVKGPU: app made way %llu times, %llu to the limit\n",held,forced);
+        if (role==GPU_APP && grace) {
+            uint64_t ns;
+            absolutetime_to_nanoseconds(away,&ns);
+            (void)ns; // stand-in IOLog discards arguments
+            IOLog("TVKGPU: app made way %llu times, %llu to the limit, %llu ms in all\n",held,forced,ns/1000000);
+        }
         if (parked && !g->s.lost) {
             (role==GPU_APP ? deferredApp : deferredClose)=client;
             if (!sleeping) resume();
@@ -1724,7 +1729,12 @@ IOReturn TVKGPU::newUserClient(task_t task, void *security, UInt32 type, IOUserC
     if (!attached || !c->start(this)) {
         if (attached) c->detach(this);
         c->release();
-        return sharing && openedID==TVK_E_BUSY ? kIOReturnBusy : kIOReturnNoResources;
+        if (!sharing || openedID!=TVK_E_BUSY) return kIOReturnNoResources;
+        // Monterey gives the program kIOReturnUnsupported for every refusal (seen 2027-01-01). So say here whom
+        // it concerns: that one may ask again, and a program that is not let in at all still knows at once.
+        int32_t pid=proc_selfpid();
+        setProperty("TVKBusyFor",&pid,sizeof pid);
+        return kIOReturnBusy;
     }
     *out = c;
     return kIOReturnSuccess;
