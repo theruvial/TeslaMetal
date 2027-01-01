@@ -170,7 +170,11 @@ static int more_rbsp(const struct bits *b)
     if (!end) return 0;
     unsigned stop = 0; /* position of the last set bit from the bottom of the last byte */
     while (!(b->p[end - 1] >> stop & 1)) stop++;
-    return b->at < end || b->left > stop + 1;
+    if (b->at + 1 < end) return 1;
+    /* The last byte may be unread: then only bits above its stop bit are data, and a stop bit at
+     * the top of the byte means there is none left beyond what is still in hand. */
+    if (b->at < end) return b->left > 0 || stop < 7;
+    return b->left > stop + 1;
 }
 
 /* ---- 7.3.2.2 ---- */
