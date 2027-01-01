@@ -2,7 +2,7 @@
  * Ported from Mesa: src/gallium/drivers/nouveau/nouveau_vp3_video.c, _bsp.c, _vp.c and
  * nv50/nv98_video.c, _bsp.c, _vp.c, _ppp.c, H.264 parts only.
  *
- * Copyright 2011-2013 Maarten Lankhorst
+ * Copyright 2011-2013 Maarten Lankhorst, Ilia Mirkin
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),

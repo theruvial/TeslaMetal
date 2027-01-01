@@ -1,5 +1,5 @@
 #!/bin/bash
-# An upgrade may replace the *disk* copy while 1.3.53 remains loaded.
+# An upgrade may replace the *disk* copy while 1.3.53, 1.3.54, 1.3.55 or 1.3.56 remains loaded.
 # Never change boot settings, unload a driver or restart the machine.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -13,7 +13,7 @@ esac
 if [[ $# == 1 ]]; then
     echo "Dry run only. $1 $dst. Apply requires --apply on MacBook7,1 with macOS 12.7.6."
     if [[ $1 == upgrade ]]; then
-        echo 'Keep 1.3.53 in /Library/TVKGPU-backup-1.3.53.XXXXXXXX and stage 1.3.56.'
+        echo 'Keep the old driver in /Library/TVKGPU-backup-<version>.XXXXXXXX and stage 1.3.57.'
         echo 'If loaded, leave the running driver alone until restart.'
     fi
     exit 0
@@ -24,7 +24,7 @@ fi
 loaded=$(kmutil showloaded)
 # Match the bundle field exactly. Reject ambiguous or mismatched versions.
 running=$(awk '{for (i=1; i<=NF; i++) if ($i=="org.thea.TVKGPU") print "version" $(i+1)}' <<< "$loaded")
-if [[ -n $running && ( $1 != upgrade || $running != 'version(1.3.53)' ) ]]; then
+if [[ -n $running && ( $1 != upgrade || ( $running != 'version(1.3.53)' && $running != 'version(1.3.54)' && $running != 'version(1.3.55)' && $running != 'version(1.3.56)' ) ) ]]; then
     echo 'Unexpected loaded driver. Restart through a disabled boot entry first.' >&2
     exit 1
 fi
@@ -52,7 +52,8 @@ if [[ $1 == remove ]]; then
 fi
 if [[ $1 == upgrade ]]; then
     check_bundle "$dst"
-    check_version "$dst" 1.3.53
+    old=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$dst/Contents/Info.plist")
+    [[ $old == 1.3.53 || $old == 1.3.54 || $old == 1.3.55 || $old == 1.3.56 ]] || { echo "Expected version 1.3.53, 1.3.54, 1.3.55 or 1.3.56 at $dst. Stopping." >&2; exit 1; }
 else
     [[ ! -e $dst ]]
 fi
@@ -68,9 +69,9 @@ check_bundle "$stage/TVKGPU.kext"
 chown -R root:wheel "$stage/TVKGPU.kext"
 chmod -R go-w "$stage/TVKGPU.kext"
 codesign --verify --strict "$stage/TVKGPU.kext"
-check_version "$stage/TVKGPU.kext" 1.3.56
+check_version "$stage/TVKGPU.kext" 1.3.57
 if [[ $1 == upgrade ]]; then
-    archive=$(mktemp -d "/Library/TVKGPU-backup-1.3.53.XXXXXXXX")
+    archive=$(mktemp -d "/Library/TVKGPU-backup-$old.XXXXXXXX")
     echo "Backup destination $archive/TVKGPU.kext"
     # Restore the old name on interruption between the two renames. Once
     # installed, retain both copies even if a later approval request fails.
@@ -87,7 +88,7 @@ mv "$stage/TVKGPU.kext" "$dst"
 trap - EXIT HUP INT TERM
 rmdir "$stage"
 if [[ -n $running ]]; then
-    echo '1.3.56 staged on disk. 1.3.53 remains active. No load or unload requested.'
+    echo "1.3.57 staged on disk. $old remains active. No load or unload requested."
     echo 'Check Security & Privacy for approval. Verify the loaded version after restart.'
     exit 0
 fi

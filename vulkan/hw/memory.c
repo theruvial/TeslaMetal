@@ -66,7 +66,7 @@ int gpu_build_directory(struct gpu *g)
     map_page(g, gpu_private(g, GPU_SEM), 0, 0);
     /* The pictures the screen can be switched to (2026-12-30). They lie below the arena, so no
      * buffer can cover them. The firmware's own picture at 0x10000 is never mapped. */
-    for (uint32_t i = 0; !gpu_app(g) && i < g->show_slots * GPU_SHOW_BYTES; i += PG)
+    for (uint32_t i = 0; !gpu_guest(g) && i < g->show_slots * GPU_SHOW_BYTES; i += PG)
         map_page(g, GPU_SHOW_BASE + i, 0x70, 0);
     /* Same 4K page format, clear the short-table size field for 512 MiB. */
     st(g, gpu_private(g, DIR), g->core.system_limit ? gpu_private(g, GPU_USER) | 3u : gpu_private(g, GPU_PT) | PDE_FLAGS);
