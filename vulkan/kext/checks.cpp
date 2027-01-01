@@ -776,6 +776,19 @@ extern "C" __declspec(dllexport) int check(){
         CHECK(send(publish)==TVK_E_PERM); // last physical page
         dmaMode=0;dmaBadOffset=0;
         CHECK(!send(publish) && send(publish)==TVK_E_INVALID);
+        { // A picture that can never be settled is an error, not "busy, ask again": the same call would never work.
+            Picture *held=nullptr;
+            for (auto &p : s->pictures) if (p.surface==50) held=&p;
+            CHECK(held);
+            const auto was=held->state;
+            held->state=Picture::Poisoned;
+            r.stride=5120;
+            CHECK(pipe()==kIOReturnError);
+            held->state=Picture::Pending;
+            CHECK(pipe()==kIOReturnBusy); // this one can still be published
+            held->state=was;
+            r.stride=8192;
+        }
         auto written=shows;
         CHECK(pipe()==kIOReturnSuccess && shows==written+1);
         // Reader consumes the current pixels before another transaction.

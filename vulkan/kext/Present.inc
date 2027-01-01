@@ -182,7 +182,8 @@ IOReturn TVKGPU::present(TVKPresent &r) {
         (r.stride == 5120 || r.stride == 8192)) {
         auto mem = static_cast<IOMemoryDescriptor *>(r.identity);
         if (match && (match->identity != mem || match->stride != r.stride)) {
-            if (settle(*match)) return kIOReturnBusy;
+            // A settle that can never work must not read as busy, or the pipe tries again for good (review 2027-01-01).
+            if (int old = settle(*match)) return old == TVK_E_BUSY ? kIOReturnBusy : kIOReturnError;
             match->identity->release();
             *match = {};
             match = nullptr;
