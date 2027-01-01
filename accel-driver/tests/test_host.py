@@ -195,6 +195,16 @@ class Timers(unittest.TestCase):
         self.assertIn("thread_call_cancel_wait(later)", ask[ask.index("void stop("):])
 
 
+class Switches(unittest.TestCase):
+    def test_a_failed_return_to_the_firmware_picture_is_tried_again(self):
+        text = (ROOT/"kext/Present.inc").read_text()
+        work = text[text.index("static void flipWork("):text.index("static void switchTo(")]
+        failed = work[work.index('screenSwitch.state("failed")'):]
+        self.assertIn("if (to == FirmwarePicture && queued == Nothing && homeTries < HomeTries)", failed)
+        self.assertLess(failed.index("queued = to;"), failed.index("thread_call_enter_delayed(flipCall, when)"))
+        self.assertIn("homeTries = 0;", work[:work.index("else {")].split("screenSwitch.quick(at)")[1])
+
+
 class Gates(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
