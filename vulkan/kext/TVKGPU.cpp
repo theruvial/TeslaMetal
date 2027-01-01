@@ -1336,6 +1336,10 @@ void TVKGPU::resume() {
               (!g->system || (mapperAbsent() && (pci->configRead16(kIOPCIConfigCommand)&4)));
     for (auto p = g->system; ok && p; p = p->next)
         ok = checkPages(static_cast<Wired *>(p), p->size, true);
+    // Pictures moved out to normal memory are kept apart from that list, and the chip's tables point at their pages
+    // too (review 2027-01-01). Moving needs system memory, whose mapper and bus master checks are above.
+    for (unsigned i = 0; ok && i < GPU_MOVE_SLOTS; ++i)
+        if (auto p = g->move[i].sys) ok = checkPages(static_cast<Wired *>(p), p->size, true);
     if (g->share.mode) {
         const bool up = ok && !gpu_power(g,vmImage,1);
         if (cold) {

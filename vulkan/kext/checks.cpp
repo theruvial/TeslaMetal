@@ -1238,6 +1238,31 @@ extern "C" __declspec(dllexport) int check(){
         wakeArg=0;
         for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
     }
+    for (int moved=0;moved<2;moved++) { // A picture moved out to normal memory is not in the list of app buffers.
+        static uint32_t before[0x400000];
+        for (unsigned i=0;i<0x400000;++i) before[i]=regs[i];
+        recoveryArg=1; regs[0x1540/4]=0xf7030003;
+        s=new TVKGPU;
+        CHECK(s->start(&pci) && !s->newUserClient(task,nullptr,0,&c));
+        a={}; a.structureInput=&create; a.structureInputSize=sizeof create;
+        a.structureOutput=&bo; a.structureOutputSize=sizeof bo;
+        a.scalarOutputCount=1; a.scalarOutput=out;
+        CHECK(!c->externalMethod(0,&a,nullptr,nullptr,nullptr) && !out[0] && device->s.up);
+        auto picture=TVKGPU::wire(static_cast<Apertures *>(s),4096);
+        CHECK(picture);
+        device->move[0].pages=1; device->move[0].sys=picture;
+        goSleep(s);
+        CHECK(s->parked);
+        if (moved) picture->dma[0]^=0x1000; // macOS has it elsewhere than the chip's tables say
+        sleepAction(s,nullptr,kIOMessageSystemHasPoweredOn,s,nullptr,0);
+        CHECK(!s->sleeping && !!device->s.lost==!!moved);
+        device->move[0].pages=0; device->move[0].sys=nullptr;
+        CHECK(!unwire(picture));
+        CHECK(!c->clientClose()); c->release();
+        s->stop(&pci); s->release();
+        arenaOwner=nullptr; // a lost device keeps the arena to itself, as on the real machine; the cases below need it
+        for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
+    }
     { // Nothing is written back unless it was saved going down, and only a cold chip counts as cold.
         static struct Chip { // a register file; reading `bad` raises the bus fault, as a dead address does
             uint32_t at[1024]={}, v[1024]={}, bad=0, writes=0, faults=0; unsigned n=0; bool fetched=false;
