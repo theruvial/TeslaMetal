@@ -42,6 +42,7 @@ kmutil() {
             if [[ $fault == wrong ]]; then echo 'org.thea.TVKAccel 1.0.00'
             elif [[ $action == install || $fault == stale ]]; then echo 'org.thea.TVKAccel 1.0.0'; fi
             if [[ $fault == duplicate ]]; then echo 'org.thea.TVKAccel 1.0.0'; fi
+            if [[ ${screen:-} == 1 && ! ( $fault == dropped && $3 == */new.kc ) ]]; then echo 'org.thea.TVKScreen 0.1.0'; fi
             if [[ $fault == inspect ]]; then return 1; fi;;
         *) return 1;;
     esac
@@ -55,7 +56,7 @@ class Installer(unittest.TestCase):
             self.assertNotIn(b"\r", path.read_bytes())
             subprocess.run([BASH, "-n", path.name], cwd=ROOT, check=True)
 
-    def exercise(self, action="install", old=False, fault="", apply=True):
+    def exercise(self, action="install", old=False, fault="", apply=True, screen=False):
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
             d = Path(tmp)
             script = (ROOT/"collection.sh").read_text().replace("lib=/Library", 'lib="$PWD/lib"')
@@ -86,7 +87,7 @@ class Installer(unittest.TestCase):
                 targets.append((dst,name))
             (d/"build/complete").touch()
             result = subprocess.run([BASH, action+".sh"]+(["--apply"] if apply else []),
-                                    cwd=d, env=dict(os.environ, fault=fault, TEMP=tmp, TMP=tmp),
+                                    cwd=d, env=dict(os.environ, fault=fault, screen="1" if screen else "", TEMP=tmp, TMP=tmp),
                                     text=True, capture_output=True)
             msg = fault + result.stdout + result.stderr
             self.assertEqual(result.returncode == 0, not fault, msg)
@@ -103,7 +104,15 @@ class Installer(unittest.TestCase):
                 calls = (d/"calls").read_text()
                 self.assertIn("-b org.thea.TVKGPU", calls)
                 self.assertEqual("-b org.thea.TVKAccel" in calls, action=="install")
+                self.assertEqual("-b org.thea.TVKScreen" in calls, screen)
                 self.assertEqual(next(d.glob("lib/TVKAccel-backup.*/original.kc")).read_bytes(), b"old")
+
+    def test_the_screen_driver_stays_in_the_collection(self):
+        self.exercise(screen=True)
+        self.exercise(action="remove", old=True, screen=True)
+
+    def test_a_collection_that_lost_the_screen_driver_is_not_installed(self):
+        self.exercise(screen=True, fault="dropped")
 
     def test_dry_run_does_not_modify_files_or_call_kmutil(self):
         self.exercise(apply=False)
