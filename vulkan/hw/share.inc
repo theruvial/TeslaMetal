@@ -1,22 +1,34 @@
-/* Serialize two independent VMs through the measured CHID. The device lock
+/* Serialize two or three independent VMs through the measured CHID. The device lock
  * covers drain, eviction, invalidate and bind, including close and PM. */
 enum { DESKTOP=GPU_DESKTOP, APP=GPU_APP, OWNERS=GPU_OWNERS,
+       PLAYER=GPU_PLAYER, PLAYER_OBJECTS=128, PLAYER_ARENA=40u<<20, PLAYER_SYSTEM=32u<<20, PLAYER_LEAST=8u<<20,
        APP_OBJECTS=512, APP_IMPORTS=2 }; /* half of the objects stay the desktop's. It was a quarter for the app until Patina
                                            * was refused 4 KiB with 45 MiB free and aborted (2026-12-31) */
 int gpu_share_enable(struct gpu *g,unsigned mode) {
     if ((mode!=1 && mode!=2) || g->share.mode || g->s.up || !g->core.system_limit) return TVK_E_INVALID;
+    unsigned owners=g->share.owners ? g->share.owners : 2;
+    if (owners<2 || owners>OWNERS) return TVK_E_INVALID;
     unsigned stride=(g->core.move_images?3u:2u)<<20;
-    uint64_t pool=g->limit-GPU_BASE-2*stride;
+    uint64_t pool=g->limit-GPU_BASE-owners*stride;
     struct tvk_config *k=&g->core.config;
     k->max_buffer_size=k->vram_size=k->gart_size=k->bar_size=k->vram_quota=k->gart_quota=pool;
     g->share.stride=stride;
+    g->share.owners=owners;
     g->share.mode=mode;
     return TVK_OK;
 }
 /* Reserve two thirds for desktop allocations and half the wired window.
  * Count whole chunks for tiled fallback even before scatter is needed. */
 static uint64_t app_third(struct gpu *g) { return (g->core.config.vram_size/3)&~65535ull; }
-static uint64_t app_system(struct gpu *g) { return g->core.system_limit/2; }
+/* The app and the player share the half that is not the desktop's. A player gets a little even when the app has it all. */
+static uint64_t app_system(struct gpu *g,unsigned role) {
+    uint32_t other=g->share.owner[role==PLAYER ? APP : PLAYER].id;
+    uint64_t half=g->core.system_limit/2, used=other ? g->clients[(other&0xffffu)-1].system_used : 0;
+    half=used<half ? half-used : 0;
+    if (role!=PLAYER) return half;
+    uint64_t least=g->core.system_limit/16<PLAYER_LEAST ? g->core.system_limit/16 : PLAYER_LEAST;
+    return half>PLAYER_SYSTEM ? PLAYER_SYSTEM : half<least ? least : half;
+}
 static uint64_t app_bytes(struct gpu *g,unsigned index) {
     uint64_t arena=0;
     for (unsigned i=0;i<g->core.object_count;i++) {
@@ -31,17 +43,31 @@ static uint64_t app_bytes(struct gpu *g,unsigned index) {
  * can also move its own pictures out. Firefox died in full screen video at
  * its third with 66 MiB unused (2026-12-31). A small arena is not lent. */
 /* spare: how far into that fifth a small buffer may go. */
-static uint64_t app_room(struct gpu *g,uint64_t spare) {
+static uint64_t held(struct gpu *g,unsigned role) {
+    uint32_t id=g->share.owner[role].id;
+    return id ? app_bytes(g,(id&0xffffu)-1) : 0;
+}
+/* A player needs about 15 MiB for 720p and 30 for 1080p (counted in video/vp4.c, not measured). An app that borrowed
+ * all it may leaves a fifth, so the player may use half of that fifth. The desktop can move its own pictures out. */
+static uint64_t player_room(struct gpu *g) {
+    uint64_t all=g->core.config.vram_size, left=gpu_arena_free(g), keep=all/10;
+    uint64_t most=held(g,PLAYER)+(left>keep ? left-keep : 0), top=all/4<PLAYER_ARENA ? all/4 : PLAYER_ARENA;
+    return (most<top ? most : top)&~65535ull;
+}
+static uint64_t app_room(struct gpu *g,unsigned role,uint64_t spare) {
+    if (role==PLAYER) return player_room(g);
     uint64_t third=app_third(g), all=g->core.config.vram_size;
     if (all < 128ull<<20) return third;
     uint64_t left=gpu_arena_free(g), keep=all/5-spare;
-    uint64_t most=app_bytes(g,(g->share.owner[APP].id&0xffffu)-1) + (left>keep ? left-keep : 0);
+    /* While a player is open, what it has not taken yet is not lent out. */
+    if (g->share.owner[PLAYER].id && held(g,PLAYER)<PLAYER_ARENA) keep+=PLAYER_ARENA-held(g,PLAYER);
+    uint64_t most=held(g,APP) + (left>keep ? left-keep : 0);
     return most<third ? third : most>2*third+spare ? 2*third+spare : most&~65535ull;
 }
-static uint64_t app_arena(struct gpu *g) { return app_room(g,0); }
+static uint64_t app_arena(struct gpu *g,unsigned role) { return app_room(g,role,0); }
 int gpu_enroll(struct gpu *g, unsigned role) {
     struct gpu_dispatch *d=&g->share;
-    if (!d->mode || role>=OWNERS || g->shutdown || g->s.lost) return TVK_E_DEVICE;
+    if (!d->mode || role>=d->owners || g->shutdown || g->s.lost) return TVK_E_DEVICE;
     if (d->sleeping || d->owner[role].id) return TVK_E_BUSY;
     return gpu_open(g, &d->owner[role].id);
 }
@@ -50,7 +76,7 @@ int gpu_enroll(struct gpu *g, unsigned role) {
 static int park(struct gpu *g, struct gpu_dispatch *d) {
     if (g->pending && gpu_sync(g)) return TVK_E_DEVICE;
     if (!g->s.active) return TVK_OK;
-    struct gpu_owner *old=&d->owner[g->s.active==d->owner[DESKTOP].id ? DESKTOP : APP];
+    struct gpu_owner *old=&d->owner[gpu_role(g)];
     old->submitted=g->s.submitted;
     old->completed=g->s.completed;
     if (g->s.bound) {
@@ -63,8 +89,8 @@ static int park(struct gpu *g, struct gpu_dispatch *d) {
     return TVK_OK;
 }
 
-/* Locked power transition. Compare all control memory, including both
- * contexts and both tables, before allowing either client back on. */
+/* Locked power transition. Compare all control memory, including every
+ * context and table, before allowing either client back on. */
 int gpu_power(struct gpu *g, uint32_t *image, int wake) {
     struct gpu_dispatch *d=&g->share;
     if (!image || g->s.lost || wake != (int)d->sleeping) return TVK_E_DEVICE;
@@ -74,7 +100,7 @@ int gpu_power(struct gpu *g, uint32_t *image, int wake) {
     } else if (g->io.safe(g->io.ctx) || gpu_preflight(g)) {
         return TVK_E_DEVICE;
     }
-    for (unsigned i=0;i<2*d->stride/4;i++) {
+    for (unsigned i=0;i<d->owners*d->stride/4;i++) {
         uint32_t word=ld(g,GPU_BASE+4*i);
         if (!wake) image[i]=word;
         else if (image[i]!=word) {
@@ -93,7 +119,8 @@ int gpu_power(struct gpu *g, uint32_t *image, int wake) {
 /* The caller has granted the turn under the device lock. */
 int gpu_select(struct gpu *g, uint32_t id) {
     struct gpu_dispatch *d=&g->share;
-    unsigned role = id == d->owner[DESKTOP].id ? DESKTOP : APP;
+    unsigned role = DESKTOP;
+    while (role < PLAYER && d->owner[role].id != id) ++role;
     struct gpu_owner *next = &d->owner[role];
     if (d->sleeping) return TVK_E_BUSY;
     if (!id || next->id != id) return TVK_E_NOENT;
@@ -102,7 +129,7 @@ int gpu_select(struct gpu *g, uint32_t id) {
     if (!g->s.up) {
         if (start(g, id)) return TVK_E_DEVICE;
         /* gpu_vm already reserved the first table via busy(). */
-        for (unsigned i = (d->stride-(1u<<20))>>18; i < (2*d->stride-(1u<<20))>>18; ++i) g->occupied[i] = UINT64_MAX;
+        for (unsigned i = (d->stride-(1u<<20))>>18; i < (d->owners*d->stride-(1u<<20))>>18; ++i) g->occupied[i] = UINT64_MAX;
 
     } else {
         if (park(g,d)) return TVK_E_DEVICE;
@@ -145,15 +172,16 @@ int gpu_shared_request(struct gpu *g, uint32_t id,
     if (h->op==TVK_OP_GET_INFO || h->op==TVK_OP_SYSTEM) return gpu_request(g,id,in,n,out,m);
     int rc = gpu_select(g,id);
     if (rc) return rc;
-    if (id == d->owner[APP].id && n >= sizeof(*h)) {
-        if (d->owner[APP].failed) return TVK_E_DEVICE;
+    unsigned role=gpu_role(g);
+    if (role) {
+        if (d->owner[role].failed) return TVK_E_DEVICE;
         if (h->op==TVK_OP_SHOW || h->op==TVK_OP_CYCLE || h->op==TVK_OP_FULL) return TVK_E_PERM;
     }
-    if (id == d->owner[APP].id && n >= sizeof(*h) &&
-        (h->op == TVK_OP_BUFFER_CREATE || h->op == TVK_OP_IMPORT)) {
+    if (role && (h->op == TVK_OP_BUFFER_CREATE || h->op == TVK_OP_IMPORT)) {
+        uint64_t system=app_system(g,role), room=app_arena(g,role);
+        system=system>g->clients[(id&0xffffu)-1].system_used ? system-g->clients[(id&0xffffu)-1].system_used : 0;
         unsigned count = 0, imports = 0;
         unsigned index = (id & 0xffffu) - 1;
-        struct tvk_client *c = &g->clients[index];
         uint64_t arena=app_bytes(g,index);
         for (unsigned i=0; i<g->core.object_count; ++i) {
             struct tvk_object *o=&g->objects[i];
@@ -165,21 +193,20 @@ int gpu_shared_request(struct gpu *g, uint32_t id,
         d->refused = 0;
         d->held_objects = count;
         d->held_arena = (uint32_t)(arena>>10);
-        if (count >= APP_OBJECTS) { d->refused = 1; return TVK_E_QUOTA; }
+        if (count >= (role==PLAYER ? PLAYER_OBJECTS : APP_OBJECTS)) { d->refused = 1; return TVK_E_QUOTA; }
         if (h->op == TVK_OP_IMPORT && n == sizeof(struct tvk_import_req)) {
             const struct tvk_import_req *q=in;
             if (d->mode != 2) return TVK_E_PERM;
-            if (imports >= APP_IMPORTS || q->size > app_system(g)-c->system_used) { d->refused = 2; return TVK_E_QUOTA; }
+            if (imports >= APP_IMPORTS || q->size > system) { d->refused = 2; return TVK_E_QUOTA; }
         }
         if (h->op == TVK_OP_BUFFER_CREATE && n == sizeof(struct tvk_buffer_create_req)) {
             const struct tvk_buffer_create_req *q=in;
-            uint64_t left = q->flags & TVK_BUF_SYSTEM ? app_system(g)-c->system_used :
-                            app_arena(g)-arena;
+            uint64_t left = q->flags & TVK_BUF_SYSTEM ? system : room>arena ? room-arena : 0;
             if (q->kind) left &= ~(uint64_t)(GPU_CHUNK-1);
             /* The core can move this app's old pictures out, or put a new one
              * in system memory. alloc_cb and relocate_cb hold the same limits,
              * so let it try (2026-12-31: an app got 59 MiB and no more). */
-            int movable = !(q->flags & TVK_BUF_SYSTEM) && q->size<=app_arena(g) &&
+            int movable = !(q->flags & TVK_BUF_SYSTEM) && q->size<=room &&
                           (g->core.move_images || (g->core.spill_images && q->kind));
             if (q->size > left && !movable) { d->refused = q->flags & TVK_BUF_SYSTEM ? 4 : 3; return TVK_E_QUOTA; }
         }
@@ -205,8 +232,9 @@ int gpu_depart(struct gpu *g, unsigned role) {
     if (gpu_fifo_clean(g)) return TVK_E_DEVICE;
     wipe(o,sizeof(*o));
     g->s.active = g->private_offset = 0;
-    if (d->owner[1-role].initialized) return gpu_select(g,d->owner[1-role].id);
-    for (unsigned i=(d->stride-(1u<<20))>>18; i<(2*d->stride-(1u<<20))>>18; ++i) g->occupied[i]=0;
+    for (unsigned i=0; i<OWNERS; i++)
+        if (d->owner[i].initialized) return gpu_select(g,d->owner[i].id);
+    for (unsigned i=(d->stride-(1u<<20))>>18; i<(d->owners*d->stride-(1u<<20))>>18; ++i) g->occupied[i]=0;
     return stop(g) ? TVK_E_DEVICE : TVK_OK;
 }
 

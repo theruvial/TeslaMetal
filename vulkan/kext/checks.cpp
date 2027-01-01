@@ -63,7 +63,8 @@ void gpu_release(void *ctx,uint64_t va){
     ++releases;
 }
 int gpu_relocate(void*,uint32_t,uint64_t,int,uint64_t*,uint64_t*){return -1;}
-uint64_t gpu_arena_free(const struct gpu*){return 0;}
+static uint64_t arenaFree;
+uint64_t gpu_arena_free(const struct gpu*){return arenaFree;}
 int gpu_import(void *ctx,uint32_t,uint64_t a,uint64_t n,uint64_t*c,uint64_t*v){
     auto g=static_cast<gpu *>(ctx);
     if(!showArg || !g->wire_user || g->system || !(g->system=g->wire_user(g->io.ctx,a,n)))return -1;
@@ -1092,6 +1093,58 @@ extern "C" __declspec(dllexport) int check(){
         s->stop(&pci); s->release();
         CHECK(!opens && !tasks && !allocated);
     }
+    // tvkplayer=1: our own players have a place beside the browser's, and nobody new gets in (2027-01-01).
+    for (int with=0;with<2;with++) {
+        recoveryArg=1; shareArg=1; playerArg=with; arenaFree=32u<<20; desktopArg=consoleOK=showArg=1; sysArg=16; mbArg=64; uid=88;
+        s=new TVKGPU;
+        CHECK(s->start(&pci));
+        CHECK(s->g->share.owners==unsigned(with?3:2) && s->imageBytes==size_t(with?6:4)<<20);
+        IOUserClient *ws=nullptr,*web=nullptr,*tube=nullptr,*other=nullptr;
+        CHECK(!s->newUserClient(task,nullptr,0,&ws));
+        uid=501;
+        processName="patina";
+        CHECK(!s->newUserClient(task,nullptr,0,&web));
+        processName="tvk-metal-tube";
+        int rc=s->newUserClient(task,nullptr,0,&tube);
+        CHECK(rc==(with?kIOReturnSuccess:kIOReturnBusy));
+        const char *refused[]={"tvk-metal","tvk-metal-","tvk-metalx","plugin-container","patina-helper"};
+        for (auto name : refused) {
+            processName=name;
+            CHECK(s->newUserClient(task,nullptr,0,&other)==kIOReturnNotPrivileged);
+        }
+        if (with) {
+            processName="tvk-metal-rdp";
+            CHECK(s->newUserClient(task,nullptr,0,&other)==kIOReturnBusy); // one player at a time
+            processName="firefox";
+            CHECK(s->newUserClient(task,nullptr,0,&other)==kIOReturnBusy); // and the browser's place is the browser's
+            CHECK(static_cast<TVKGPUClient *>(web)->role==GPU_APP && static_cast<TVKGPUClient *>(tube)->role==GPU_PLAYER);
+            auto ask=[&](IOUserClient *client){
+                a={}; a.scalarOutput=out; a.scalarOutputCount=1;
+                a.structureInput=&create; a.structureInputSize=sizeof create;
+                a.structureOutput=&bo; a.structureOutputSize=sizeof bo;
+                auto got=client->externalMethod(0,&a,nullptr,nullptr,nullptr);
+                return got ? 1000 : int(int64_t(out[0]));
+            };
+            uid=88; CHECK(!ask(ws)); uid=501;
+            CHECK(!ask(tube) && gpu_role(device)==GPU_PLAYER);
+            CHECK(!ask(web) && gpu_role(device)==GPU_APP);
+            device->share.owner[GPU_APP].failed=1; // the browser's fault
+            CHECK(ask(web)==TVK_E_DEVICE && !ask(tube));
+            // Both end while she sleeps, and their places are free again after the wake.
+            uid=88; CHECK(!ask(ws)); uid=501;
+            goSleep(s);
+            CHECK(!web->clientDied() && !tube->clientDied());
+            web->release(); tube->release();
+            sleepAction(s,nullptr,kIOMessageSystemHasPoweredOn,s,nullptr,0);
+            CHECK(!device->share.owner[GPU_APP].id && !device->share.owner[GPU_PLAYER].id && device->s.up);
+            processName="tvk-metal-tube";
+            CHECK(!s->newUserClient(task,nullptr,0,&tube));
+            CHECK(!tube->clientClose()); tube->release();
+        } else { CHECK(!web->clientClose()); web->release(); }
+        uid=88; CHECK(!ws->clientClose()); ws->release();
+        s->stop(&pci); s->release();
+    }
+    playerArg=0; arenaFree=0;
     uid=shareArg=desktopArg=consoleOK=showArg=sysArg=mbArg=0;
     // A real sleep leaves the chip cold (Wake.h). With tvkwake=1 it is put back and the chip side goes on.
     {

@@ -14,7 +14,7 @@ static jmp_buf fault;
  * Validate the entire translation before using any guest pointer. */
 /* Decode the expected bank independently from the driver offset. */
 #ifdef TVK_SHARE_TEST
-#define BANK ((dev.s.active & 0xffffu) == 2 ? 0x200000u : 0u)
+#define BANK ((dev.s.active & 0xffffu) > 1 ? ((dev.s.active & 0xffffu) - 1) * 0x200000u : 0u)
 #else
 #define BANK 0u
 #endif

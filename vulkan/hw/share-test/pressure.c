@@ -17,8 +17,8 @@ static uint32_t upper[(ARENA-LIMIT)/4];
 static uint32_t dmaWord[DMA_PAGES],freeDma[DMA_PAGES],dmaFree;
 static uint8_t dmaUsed[DMA_PAGES];
 struct item { struct tvk_buffer_reply r; uint32_t tag; };
-static struct item live[2][LIVE],ring[2];
-static unsigned count[2],line[2];
+static struct item live[GPU_OWNERS][LIVE],ring[GPU_OWNERS];
+static unsigned count[GPU_OWNERS],line[GPU_OWNERS],places=2;
 static struct tvk_submit_req batch;
 
 static uint32_t *ram(uint32_t a) {
@@ -67,7 +67,10 @@ static int copy(void *c,uint32_t a,struct gpu_system *s,uint32_t off,int out) {
     if (out) *w=*ram(a); else *ram(a)=*w;
     return 0;
 }
-static unsigned now_role(void) { return dev.s.active==dev.share.owner[GPU_APP].id; }
+static unsigned now_role(void) {
+    for (unsigned i=0;i<places;i++) if (dev.s.active==dev.share.owner[i].id) return i;
+    CHECK(0); return 0;
+}
 /* The word at an address as that program's own page table sees it. */
 static uint32_t *see(unsigned role,uint64_t va) {
     uint32_t e=TABLE+role*BANK+(uint32_t)(va/PAGE)*8;
@@ -146,8 +149,8 @@ static void join(unsigned role) {
 static void apart(void) {
     static uint8_t seen[(ARENA-BASE)/PAGE],bus[DMA_PAGES];
     memset(seen,0,sizeof seen); memset(bus,0,sizeof bus);
-    for (unsigned role=0;role<2;role++) {
-        for (unsigned p=70*M/PAGE;p<OWNED;p++) {
+    for (unsigned role=0;role<places;role++) {
+        for (unsigned p=(64+3*places)*M/PAGE;p<OWNED;p++) {
             uint32_t *w=see(role,(uint64_t)p*PAGE);
             if (!w) continue;
             uint8_t *mark;
@@ -169,8 +172,57 @@ static uint64_t fill(unsigned role,unsigned kind,uint32_t flags) {
     }
     return bytes;
 }
+static void empty(void) { for (unsigned r=0;r<places;r++) while (count[r]) destroy(r,count[r]-1); }
+/* The same with a player of our own beside the app (2027-01-01). */
+static void with_a_player(unsigned steps) {
+    join(0); join(1);
+    /* An app alone fills all it may, as Patina can. A player that comes now still gets enough for 720p. */
+    uint64_t app=fill(1,0,0);
+    join(2);
+    uint64_t player=fill(2,0,0),desk=fill(0,0,0);
+    printf("linear, app first: app %llu MiB, player %llu MiB, then desktop %llu MiB\n",app/M,player/M,desk/M);
+    CHECK(app>=100*M && player>=15*M && player<=40*M && desk>=15*M);
+    apart(); empty();
+    /* With the player there first the app leaves it room for 1080p. */
+    app=fill(1,0,0); player=fill(2,0,0);
+    printf("player there first: app %llu MiB, player %llu MiB, %llu left\n",app/M,player/M,(unsigned long long)gpu_arena_free(&dev)/M);
+    CHECK(app>=56*M && player>=36*M && player<=40*M && gpu_arena_free(&dev)>=27*M);
+    apart(); empty();
+    /* Both together never touch the desktop's half of the wired pages. */
+    app=fill(1,0,TVK_BUF_SYSTEM); player=fill(2,0,TVK_BUF_SYSTEM); desk=fill(0,0,TVK_BUF_SYSTEM);
+    printf("wired: app %llu MiB, player %llu MiB, desktop %llu MiB\n",app/M,player/M,desk/M);
+    CHECK(app>=60*M && player>=7*M && app+player<=72*M && desk>=55*M);
+    apart(); empty();
+    player=fill(2,0,TVK_BUF_SYSTEM); app=fill(1,0,TVK_BUF_SYSTEM);
+    CHECK(player>=31*M && player<=32*M && app>=31*M && app+player<=64*M);
+    apart(); empty();
+    unsigned batches=0,deaths=0;
+    for (step=1;step<=steps;step++) {
+        unsigned role=pick(3),what=pick(100);
+        if (what<45) {
+            uint32_t size=PAGE<<pick(11),kind=pick(3)?0x70:0;
+            if (kind && size<65536) size=65536;
+            create(role,size,kind,!kind && pick(2)?TVK_BUF_SYSTEM:0);
+        } else if (what<60) { if (count[role]) destroy(role,pick(count[role])); }
+        else if (what<99) { submit(role); ++batches; }
+        else if (!pick(4)) {
+            role=1+pick(2); submit(role); ++batches;
+            CHECK(!gpu_depart(&dev,role));
+            count[role]=0; join(role); ++deaths;
+        }
+        CHECK(!dev.s.lost);
+        if (!(step%100)) apart();
+    }
+    apart();
+    printf("%u steps, %u batches, %u deaths, moves out %llu back %llu\n",steps,batches,deaths,
+           (unsigned long long)dev.core.moves_out,(unsigned long long)dev.core.moves_back);
+    CHECK(deaths && dev.core.moves_out);
+    CHECK(!gpu_depart(&dev,1) && !gpu_depart(&dev,2) && !gpu_depart(&dev,0) && !pins && dmaFree==DMA_PAGES);
+    puts("passed three programs under memory pressure");
+}
 int main(int argc,char **argv) {
     unsigned steps=argc>1?(unsigned)atoi(argv[1]):6000;
+    if (argc>2) places=3;
     boot(3);
     struct gpu_io io=dev.io;
     io.load=load; io.store=store; io.zero=clear;
@@ -182,7 +234,9 @@ int main(int argc,char **argv) {
     dev.core.move_limit=384ull*M;
     gpu_enable_system(&dev,128,wire,unwire);
     dev.move_copy=copy;
+    dev.share.owners=places;
     CHECK(!gpu_show_enable(&dev) && !gpu_share_enable(&dev,1) && dev.limit==ARENA);
+    if (places==3) { with_a_player(steps); return 0; }
     join(0); join(1);
     /* The app takes all it can first. The desktop must still get its share. */
     uint64_t app=fill(1,0,0);

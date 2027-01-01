@@ -30,7 +30,7 @@
 extern "C" {
 extern kern_return_t _start(kmod_info_t *, void *);
 extern kern_return_t _stop(kmod_info_t *, void *);
-KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.58", _start, _stop);
+KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.59", _start, _stop);
 __private_extern__ kmod_start_func_t *_realmain = nullptr;
 __private_extern__ kmod_stop_func_t *_antimain = nullptr;
 __private_extern__ int _kext_apple_cc = __APPLE_CC__;
@@ -280,7 +280,7 @@ class TVKGPU : public IOService, public Apertures {
     IOReturn replay(uint64_t);
     IOReturn setProperties(OSObject *) override;
     uint64_t resumeRef = 0;
-    uint32_t deferredClose = 0, deferredApp = 0;
+    uint32_t deferredClose = 0, deferredGuest[GPU_OWNERS] = {}; // the desktop is no guest, its entry stays empty
     size_t imageBytes = GPU_FULL_PT+0x4000;
     unsigned queued[2] = {}, streak = 0;
     // tvkhold=1..8 (ms), off by default. quiet: when the desktop's last batch ended.
@@ -353,7 +353,8 @@ class TVKGPU : public IOService, public Apertures {
     void halt();
     void cleanup();
     gpu_transfers pendingStats = {};
-    gpu_status_ext metrics = {}, appMetrics = {};
+    gpu_status_ext metrics = {}, guestMetrics[GPU_OWNERS] = {};
+    gpu_status_ext &metricsOf(unsigned role) { return role == GPU_DESKTOP ? metrics : guestMetrics[role]; }
     static void prepare(void *, const tvk_resolved_buffer *, uint32_t);
     uint64_t transfer(Shadow *, bool);
     void finish(bool);
@@ -378,7 +379,16 @@ class TVKGPUClient : public IOUserClient {
     TVKGPU *dev = nullptr;
     task_t owner = nullptr;
     uint32_t id = 0;
-    bool direct = false, app = false;
+    bool direct = false, app = false; // app: anyone but the desktop
+    unsigned role = GPU_DESKTOP;
+    // Our own programs are all called tvk-metal-something. Only named() lets one in, this just picks its place.
+    static bool ours() {
+        char name[33]={};
+        proc_selfname(name,sizeof name);
+        const char prefix[]="tvk-metal-";
+        for (unsigned i=0;i<sizeof(prefix)-1;++i) if (prefix[i]!=name[i]) return false;
+        return true;
+    }
     // A name narrows rollout. Task identity and console membership are checked on every call.
     static bool named(task_t task) {
         if (!task || task!=current_task()) return false;
@@ -991,12 +1001,12 @@ void TVKGPU::finish(bool wait) {
         IOLog("TVKGPU: reset %u failed batch %llu reason %x trap %x fault %s %02x%04x%04x\n", g->resets, g->s.completed,
               g->s.reason, g->s.value[21], !(g->vm_fault[1] | g->vm_fault[2]) ? "none" : g->vm_fault[5] & 0x100 ? "read" : "write",
               g->vm_fault[5] & 0xff, g->vm_fault[4] & 0xffff, g->vm_fault[3] & 0xffff);
-    else if (!g->pending && !g->s.lost && !(gpu_app(g) && g->share.owner[GPU_APP].failed)) {
+    else if (!g->pending && !g->s.lost && !(gpu_app(g) && g->share.owner[gpu_role(g)].failed)) {
         uint64_t start = clockNS(nullptr);
         for (Shadow *s = shadows; s; s = s->next)
             if (s->merge && (!g->share.mode || s->client==g->s.active)) pendingStats.merge_bytes += transfer(s, false);
         pendingStats.merge_ns = clockNS(nullptr) - start;
-        auto &metrics=gpu_app(g) ? appMetrics : this->metrics;
+        auto &metrics=metricsOf(gpu_role(g));
         metrics.last = pendingStats;
         ++metrics.batches;
         auto &t = metrics.total;
@@ -1117,16 +1127,17 @@ IOReturn TVKGPU::dropMap(uint32_t client, uint32_t type, bool save) {
 
 void TVKGPU::closeID(uint32_t client) {
     if (g->share.mode) {
-        unsigned role=client==g->share.owner[GPU_APP].id ? GPU_APP : GPU_DESKTOP;
-        if (!client || client!=g->share.owner[role].id) return;
-        if (role==GPU_APP && grace) {
+        unsigned role=GPU_DESKTOP;
+        while (role<GPU_OWNERS && client!=g->share.owner[role].id) ++role;
+        if (!client || role==GPU_OWNERS) return;
+        if (role!=GPU_DESKTOP && grace) {
             uint64_t ns;
             absolutetime_to_nanoseconds(away,&ns);
             (void)ns; // stand-in IOLog discards arguments
             IOLog("TVKGPU: app made way %llu times, %llu to the limit, %llu ms in all\n",held,forced,ns/1000000);
         }
         if (parked && !g->s.lost) {
-            (role==GPU_APP ? deferredApp : deferredClose)=client;
+            (role==GPU_DESKTOP ? deferredClose : deferredGuest[role])=client;
             if (!sleeping) resume();
             return;
         }
@@ -1137,7 +1148,7 @@ void TVKGPU::closeID(uint32_t client) {
             next=s->next;
             if (s->client==client) dropMap(client,s->type,false);
         }
-        auto &stats=role==GPU_APP ? appMetrics : metrics;
+        auto &stats=metricsOf(role);
         bzero(&stats,sizeof stats);
         if (gpu_depart(g,role)) g->s.lost=1;
         keepLost();
@@ -1322,7 +1333,7 @@ void TVKGPU::resume() {
         if (!up) { g->s.lost=1; keepLost(); return; }
         wakeFull();
         reloadVideo();
-        if (deferredApp) { uint32_t id=deferredApp; deferredApp=0; closeID(id); }
+        for (auto &guest : deferredGuest) if (guest) { uint32_t id=guest; guest=0; closeID(id); }
         if (deferredClose) { uint32_t id=deferredClose; deferredClose=0; closeID(id); }
         return;
     }
@@ -1407,6 +1418,7 @@ void TVKGPU::halt() {
         if (!g->s.active) releasePictures();
         if (parked) { parked = false; g->s.lost = 1; }
         if (g->share.mode) {
+            closeID(g->share.owner[GPU_PLAYER].id);
             closeID(g->share.owner[GPU_APP].id);
             closeID(g->share.owner[GPU_DESKTOP].id);
         } else if (g->s.active) closeID(g->s.active);
@@ -1548,7 +1560,10 @@ bool TVKGPU::start(IOService *provider) {
         if (allowConsole || !allowDesktop || level!=3 || (sharing!=1 && sharing!=2)) sharing=0;
         if (sharing) {
             allowDirect=false;
-            imageBytes=(arg("tvkmove")==1 ? 6u : 4u)<<20;
+            // tvkplayer=1: a third place, for our own players, so that one can play while a browser has the app's.
+            g->share.owners=arg("tvkplayer")==1 ? 3 : 2;
+            imageBytes=(arg("tvkmove")==1 ? 3u : 2u)*g->share.owners<<20;
+            if (g->share.owners>GPU_PLAYER) IOLog("TVKGPU: tvkplayer=1, programs named tvk-metal-* have a place of their own\n");
         }
         if (ok && g->recover) {
             vmImage = static_cast<uint32_t *>(IOMalloc(imageBytes));
@@ -1747,10 +1762,10 @@ IOReturn TVKGPU::newUserClient(task_t task, void *security, UInt32 type, IOUserC
         return kIOReturnNoResources;
     }
     IOLockLock(lock);
-    unsigned role=app ? GPU_APP : GPU_DESKTOP;
+    unsigned role=!app ? GPU_DESKTOP : sharing && g->share.owners>GPU_PLAYER && TVKGPUClient::ours() ? GPU_PLAYER : GPU_APP;
     int openedID=online && !isInactive() ? (sharing ? gpu_enroll(g,role) : gpu_open(g,&c->id)) : TVK_E_DEVICE;
     bool ok=!openedID;
-    if (ok && sharing) { c->id=g->share.owner[role].id; c->app=app; }
+    if (ok && sharing) { c->id=g->share.owner[role].id; c->app=app; c->role=role; }
     if (ok) {
         retain();
         c->dev = this;
@@ -1805,7 +1820,7 @@ int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
     if (g->share.mode) {
         if (app && (q->op==TVK_OP_FULL || q->op==TVK_OP_SHOW || q->op==TVK_OP_CYCLE ||
             (q->op==TVK_OP_IMPORT && g->share.mode!=2))) return TVK_E_PERM;
-        if (app && g->share.owner[GPU_APP].failed) return TVK_E_DEVICE;
+        if (app && g->share.owner[role].failed) return TVK_E_DEVICE;
         // An inactive client's prior work was drained before the switch.
         if (q->op!=TVK_OP_WAIT && q->op!=TVK_OP_GET_INFO && q->op!=TVK_OP_SYSTEM && !dev->choose(id)) return TVK_E_DEVICE;
     }
@@ -1861,7 +1876,7 @@ int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
                   "STATUS sizes tell the requests apart");
     if (q->op == TVK_OP_STATUS && (m == sizeof(gpu_status_ext) || m == sizeof(gpu_status_clocks) ||
                                    m == sizeof(gpu_status_heat))) {
-        auto &snapshot = app ? dev->appMetrics : dev->metrics;
+        auto &snapshot = dev->metricsOf(role);
         int rc = gpu_request(g, id, q, n, &snapshot.base, sizeof(snapshot.base));
         if (rc) return rc;
         if (m == sizeof(gpu_status_clocks)) {
@@ -2037,7 +2052,7 @@ IOReturn TVKGPUClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
         IOLockLock(dev->lock);
         const bool waited=app && dev->makeWay(id);
         if (dev->available() && id && !isInactive() && !dev->isInactive() && (!waited || admitted()) &&
-            !(app && dev->g->share.owner[GPU_APP].failed) && dev->choose(id))
+            !(app && dev->g->share.owner[role].failed) && dev->choose(id))
             result = selector == 1 ? dev->addMap(id, key, owner, a->scalarOutput, direct)
                                    : dev->dropMap(id, key, true);
         IOLockUnlock(dev->lock);
