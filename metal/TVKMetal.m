@@ -2575,6 +2575,8 @@ SLOTS(Fragment,fragment)
 // the drawable, the program's reference to the texture, and every command buffer that used it each
 // hold the borrowed object. When all three are out, the frame gets an image of its own, as before.
 - (TVTexture *)drawableImage:(MTLTextureDescriptor *)d{
+    // A program may ask from two threads: without the lock both could be lent the same image (review 2027-01-01).
+    @synchronized(self){
     const char *mode=getenv("TVK_METAL_DRAWABLES");
     BOOL pool=!mode||strcmp(mode,"fresh");
     for(int i=0;i<3;i++)if(ring[i]&&(!pool||ring[i]->w!=d.width||ring[i]->h!=d.height)){ring[i]=nil;lent[i]=nil;}
@@ -2589,6 +2591,7 @@ SLOTS(Fragment,fragment)
     TVTexture *t=lend(ring[slot]);
     lent[slot]=t;
     return t;
+    }
 }
 @end
 CALayer<TVKDrawableLayer> *TVKMetalCreateLayer(id<MTLDevice> d){

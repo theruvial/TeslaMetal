@@ -25,6 +25,12 @@ class Lows(unittest.TestCase):
         self.assertLess(refused.index('scheduledDone=YES;'), refused.index('for(MTLCommandBufferHandler block in scheduled)block(self);'))
         self.assertLess(refused.index('in scheduled)block(self);'), refused.index('in handlers)block(self);'))
 
+    def test_the_drawable_ring_is_lent_under_a_lock(self):
+        layer = read('TVKMetal.m')
+        lend = layer[layer.index('- (TVTexture *)drawableImage:(MTLTextureDescriptor *)d{'):]
+        lend = lend[:lend.index('CALayer<TVKDrawableLayer> *TVKMetalCreateLayer(')]
+        self.assertLess(lend.index('@synchronized(self){'), lend.index('ring[i]'))
+
 
 if __name__ == '__main__':
     unittest.main()
