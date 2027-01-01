@@ -335,7 +335,7 @@ static void test_a_media_page_fault_costs_only_the_media_owner(void) {
     struct tvk_channel_reply channel;
     unsigned id=d.owner[MEDIA].id;
     CHECK(!CALL(id,video,channel));
-    dev.video_mc=1; /* engines on, as the root loader leaves them */
+    dev.video_mc=hw.regs[0x200/4]; /* engines on: PMC as it was before them */
     static struct tvk_submit_req submit;
     submit=(struct tvk_submit_req){.hdr=HEADER(submit,SUBMIT),.channel=channel.channel,
         .buffer_count=1,.push_count=1};

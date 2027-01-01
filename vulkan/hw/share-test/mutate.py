@@ -41,6 +41,7 @@ mutants=[
  ('page fault left unacknowledged','hw/chip.c','if (vm&0x80000000) wr(g,0x100c90,vm);','(void)vm;'),
  ('traps left standing','hw/chip.c','        trap_ack(g);','        (void)trap_ack;'),
  ('no reset limit','hw/submit.c','g->resets >= 3 &&','g->resets >= 3000 &&'),
+ ('restart stops video politely','hw/chip.c','gpu_video_kill(g);','if (gpu_video_stop(g)) return -1;'),
  ('watchdog doubled','hw/submit.c','WATCHDOG_NS = 1000000000','WATCHDOG_NS = 2000000000'),
  ('quota subtraction wraps',dispatch,'(c->system_used>=app_system(g) ? 0 : app_system(g)-c->system_used)','app_system(g)-c->system_used'),
  ('desktop starves the guests',dispatch,'role==DESKTOP ? DESKTOP_OBJECTS : APP_OBJECTS','APP_OBJECTS+MEDIA_OBJECTS+DESKTOP_OBJECTS'),
