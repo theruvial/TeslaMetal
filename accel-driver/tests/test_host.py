@@ -184,6 +184,17 @@ class Locks(unittest.TestCase):
         self.assertLess(text.index("tvkTakeFrame("), text.index("IOAccelLegacySurface::surface_unlock_options("))
 
 
+class Timers(unittest.TestCase):
+    def test_the_screen_driver_waits_for_its_timers_before_it_goes_away(self):
+        text = (ROOT/"screen/TVKScreen.cpp").read_text()
+        stop = text[text.index("void stop(IOService *provider) override {"):]
+        stop = stop[:stop.index("IOFramebuffer::stop(provider)")]
+        self.assertIn("thread_call_cancel_wait(lidTimer)", stop)
+        self.assertIn("thread_call_cancel_wait(vblTimer)", stop)
+        ask = text[text.index("class TVKScreenAsk"):]
+        self.assertIn("thread_call_cancel_wait(later)", ask[ask.index("void stop("):])
+
+
 class Gates(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

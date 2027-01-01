@@ -288,7 +288,11 @@ public:
 
     void stop(IOService *provider) override {
         unregisterInterrupt(&vblProc);
-        if (lidTimer) thread_call_cancel(lidTimer);
+        // Wait for a call that is running: both read this object, which is going away (review 2027-01-01). A vblank
+        // call that was already past its check arms itself once more, so that one is cancelled by the second wait.
+        // unregisterInterrupt itself does not wait: its callers were not checked for what they hold.
+        if (lidTimer) thread_call_cancel_wait(lidTimer);
+        for (int i = 0; vblTimer && i < 2; ++i) thread_call_cancel_wait(vblTimer);
         if (window) window->release();
         window = nullptr;
         if (brightness) { brightness->write(nullptr); brightness->detach(this); brightness->release(); brightness = nullptr; }
@@ -640,6 +644,11 @@ public:
         clock_interval_to_deadline(uint32_t(seconds), kSecondScale, &when);
         thread_call_enter_delayed(later, when);
         return true;
+    }
+    // The delayed question reads this object and its provider: it must not run after either is gone.
+    void stop(IOService *provider) override {
+        if (later) { thread_call_cancel_wait(later); thread_call_free(later); later = nullptr; }
+        IOService::stop(provider);
     }
 };
 OSDefineMetaClassAndStructors(TVKScreenAsk, IOService)
