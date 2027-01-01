@@ -338,6 +338,19 @@ extern "C" __declspec(dllexport) int check(){
     }
     CHECK(!c->clientClose());
     c->release();
+    {   // The last client leaving stops the chip and with it the video engines. The next client's first request starts
+        // the chip, and the engines come back with it instead of waiting for a sleep.
+        const int starts=videoStarts;
+        CHECK(!device->s.up && !device->video_mc);
+        CHECK(!s->newUserClient(task,nullptr,0,&c));
+        a={}; a.structureInput=&create; a.structureInputSize=sizeof(create);
+        a.structureOutput=&bo; a.structureOutputSize=sizeof(bo);
+        a.scalarOutputCount=1; a.scalarOutput=out;
+        CHECK(!call() && !out[0] && device->s.up && device->video_mc && videoStarts==starts+1);
+        CHECK(!call() && !out[0] && videoStarts==starts+1); // once, not on every request
+        CHECK(!c->clientClose());
+        c->release();
+    }
     s->stop(&pci);s->release();
     CHECK(!opens && !tasks && !allocated);
     CHECK(!thermalWrites);
