@@ -450,6 +450,7 @@ static TVBuffer *withMode(TVBuffer *b,MTLResourceOptions o){
 - (instancetype)initWithUsage:(VkCommandBufferUsageFlags)usage;
 - (void)commitRecording;
 - (void)admitRecording;
+- (void)announceScheduled;
 - (BOOL)close;
 - (BOOL)closeRecording:(VkCommandBuffer)recording;
 - (BOOL)run;
@@ -2891,8 +2892,7 @@ static TVTexture *attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAtt
     if(outputs==storing)publishShown(self,writes);
     if(delayedSchedule){
         delayedSchedule=NO;
-        if(presents.count)[self deliverScheduled];
-        else dispatch_async(completions,^{[self deliverScheduled];});
+        [self announceScheduled];
     }
 }
 #include "EventCommands.inc"
