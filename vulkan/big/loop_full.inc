@@ -206,6 +206,7 @@ int main(int argc,char **argv)
         stats.elapsed=CACurrentMediaTime()-epoch;
         REQUIRE(!opt.resize || stats.resizes==N_RESIZES,"resize test incomplete");
         REQUIRE(!opt.capture,"no frame captured");
+        REQUIRE(stats.frames,"no frame presented"); /* or a run that drew nothing exits 0 */
         stats.final=resident();
         discard();
         vkDestroyDescriptorPool(dev,descriptors,NULL);
