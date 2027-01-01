@@ -31,7 +31,6 @@ static const struct { const char *name; size_t size; } image[3] = {
 static const char *const result[] = {
     "ok", "firmware missing", "firmware has the wrong size",
     "not now: the graphics side is down", "an engine did not start", "already on",
-    "off until restart",
 };
 
 /* What to say about the kext's answer to a load or stop. A second load is not a failure. */

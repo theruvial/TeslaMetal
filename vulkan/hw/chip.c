@@ -232,10 +232,8 @@ int gpu_restart(struct gpu *g, uint64_t ref)
     uint64_t cookie;
     if (g->shutdown || !g->recover || g->s.level != 3 || !g->s.active)
         return -1;
-    /* The checks below want the power register without the video engines.
-     * Kill, not stop: the faulting batch may be the video batch itself, and
-     * a polite stop refuses while it is pending. */
-    gpu_video_kill(g);
+    /* The checks below want the power register without the video engines. */
+    if (gpu_video_stop(g)) return -1;
     if (g->s.bound) {
         if (!g->s.up || !ref || ref != g->ref || rd(g,0)!=0x0af000a2 ||
             rd(g,MC)!=(0xc0912111u|GR) || rd(g,0x1540)!=UNITS ||

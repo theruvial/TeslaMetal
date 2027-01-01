@@ -22,5 +22,3 @@ The translator is built into its own library, `libtvk_m2v.dylib`, and the MIT Me
 `check/sdk/` and `vulkan/build-tools/standins/` hold small stand-in headers written for syntax checks on a PC. They are not Apple's SDK.
 
 Not affiliated with NVIDIA or Apple. Their names are used only to say what the hardware and interfaces are.
-
-The media-process sharing, video start-up scripts in `vulkan/install/` and the `vulkan/video/` decoder glue are TeslaMetal's own work (MIT, `LICENSE`). The decoder core `vulkan/video/vp4.c` keeps Maarten Lankhorst's Mesa MIT notice in the file; `decode.c`/`h264.c` are MIT with SPDX headers. NVIDIA firmware is fetched by the user and is never in this repo.

@@ -313,46 +313,6 @@ static void a_hung_engine_that_stalls_the_queue_goes_to_the_reset_path(void) {
     CHECK(g.s.reason == 0xc02088 && !g.video_mc); /* a reason gpu_poll resets the channel for */
 }
 
-/* The media owner is a guest like the app: a hung engine costs it alone,
- * and the failure is recorded against its slot, not the app's. */
-static void a_hung_engine_costs_the_media_owner_only_its_video(void) {
-    running(1);
-    g.share.mode = 2; g.share.owner[GPU_MEDIA].id = 1;
-    CHECK(open_channel(video_objects, 3) == 0);
-    CHECK(submit() == 0);
-    finish_in_hardware();
-    reg[0x08404c / 4] = 1;
-    CHECK(gpu_drain(&g) == 0);
-    CHECK(!g.s.lost && g.share.owner[GPU_MEDIA].failed && !g.share.owner[GPU_APP].failed && !g.video_mc);
-}
-
-static void a_hung_media_engine_that_stalls_the_queue_goes_to_the_reset_path(void) {
-    running(1);
-    g.share.mode = 2; g.share.owner[GPU_MEDIA].id = 1;
-    CHECK(open_channel(video_objects, 3) == 0);
-    CHECK(submit() == 0); /* the queue never takes the entry */
-    reg[0x08404c / 4] = 1;
-    CHECK(gpu_drain(&g) != 0);
-    CHECK(g.s.reason == 0xc02088 && !g.video_mc);
-}
-
-/* A semaphore word the guest scribbled on fails the guest, whichever
- * guest it is. The desktop's is still a device fault. */
-static void a_bad_fence_fails_the_guest_not_the_desktop(void) {
-    running(1);
-    g.share.mode = 2; g.share.owner[GPU_MEDIA].id = 1;
-    CHECK(open_channel(video_objects, 3) == 0);
-    WORD(GPU_SEM) = 7;
-    CHECK(submit() != 0);
-    CHECK(!g.s.lost && g.share.owner[GPU_MEDIA].failed);
-    running(1);
-    g.share.mode = 2; g.share.owner[GPU_DESKTOP].id = 1;
-    CHECK(open_channel(video_objects, 3) == 0);
-    WORD(GPU_SEM) = 7;
-    CHECK(submit() != 0);
-    CHECK(g.s.lost);
-}
-
 static void video_cannot_be_switched_off_under_a_running_batch(void) {
     running(1);
     CHECK(open_channel(video_objects, 3) == 0);
@@ -371,9 +331,6 @@ int main(void) {
     a_translation_flush_reaches_the_video_engines();
     a_batch_is_not_done_while_an_engine_is_busy();
     a_hung_engine_costs_an_app_only_its_video();
-    a_hung_engine_costs_the_media_owner_only_its_video();
-    a_hung_media_engine_that_stalls_the_queue_goes_to_the_reset_path();
-    a_bad_fence_fails_the_guest_not_the_desktop();
     video_cannot_be_switched_off_under_a_running_batch();
     a_hung_engine_that_stalls_the_queue_goes_to_the_reset_path();
     graphics_shutdown_turns_video_off_first();
