@@ -62,21 +62,16 @@ static int alloc_cb(void *p, uint32_t client, uint64_t n, uint32_t align,
                     uint64_t *cookie, uint64_t *va) {
     struct gpu *g=p;
     /* Promotion may have consumed room after the initial quota check. */
-    if (gpu_guest(g) && !(flags & TVK_BUF_SYSTEM)) {
+    if (gpu_app(g) && !(flags & TVK_BUF_SYSTEM)) {
         uint64_t charge=kind ? (n+GPU_CHUNK-1)&~(uint64_t)(GPU_CHUNK-1) : n;
-        if (gpu_media(g)) {
-            if (!media_fits(g,app_bytes(g,(client&65535u)-1),charge)) return TVK_ALLOC_FULL;
-        } else {
-            /* Small buffers may go a little further. Patina filled its share on
-             * YouTube, was refused 4 KiB, and Apple's OpenGL aborted (2026-12-31). */
-            uint64_t spare=!kind && n<=256u<<10 ? 8u<<20 : 0;
-            if (charge+app_bytes(g,(client&65535u)-1)>app_room(g,spare)) return TVK_ALLOC_FULL;
-        }
+        /* Small buffers may go a little further. Patina filled its share on
+         * YouTube, was refused 4 KiB, and Apple's OpenGL aborted (2026-12-31). */
+        uint64_t spare=!kind && n<=256u<<10 ? 8u<<20 : 0;
+        if (charge+app_bytes(g,(client&65535u)-1)>app_room(g,spare)) return TVK_ALLOC_FULL;
     }
-    if (gpu_guest(g) && (flags & TVK_BUF_SYSTEM)) {
+    if (gpu_app(g) && (flags & TVK_BUF_SYSTEM)) {
         struct tvk_client *c=&g->clients[(client&65535u)-1];
-        uint64_t cap=gpu_media(g) ? MEDIA_SYSTEM : app_system(g);
-        if (c->system_used>=cap || n>cap-c->system_used) return -1;
+        if (n>app_system(g)-c->system_used) return -1;
     }
     if (start(p, client)) return -1;
     return gpu_alloc(p, client, n, align, domain, kind, flags, cookie, va);
@@ -84,10 +79,6 @@ static int alloc_cb(void *p, uint32_t client, uint64_t n, uint32_t align,
 
 static int channel_cb(void *p, uint32_t client, uint64_t ref,
                       const struct tvk_engine_object *obj, uint32_t n, uint64_t *cookie) {
-    struct gpu *g=p;
-    /* The shared request already refused these; hold the line here too, so
-     * no path hands the media process a graphics engine. */
-    if (gpu_media(g) && !media_objects(obj,n)) return -1;
     return start(p, client) || gpu_channel_create(p, client, ref, obj, n, cookie);
 }
 
@@ -95,12 +86,10 @@ static int relocate_cb(void *p, uint32_t client, uint64_t cookie, int to_system,
                        uint64_t *new_cookie, uint64_t *new_va) {
     if (start(p, client)) return -1;
     struct gpu *g=p;
-    if (gpu_guest(g)) {
+    if (gpu_app(g)) {
         if (cookie<GPU_MOVE_BASE || cookie>=GPU_MOVE_END) return -1;
         unsigned index=(client&65535u)-1;
         uint64_t bytes=(uint64_t)g->move[(cookie-GPU_MOVE_BASE)/GPU_CHUNK].pages*TVK_PAGE_SIZE;
-        /* The media process's buffers are never movable pictures. */
-        if (gpu_media(g)) return -1;
         if (to_system ? bytes+g->clients[index].moved_used>g->core.move_limit/2 :
             ((bytes+65535)&~65535ull)+app_bytes(g,index)>app_arena(g)) return -1;
     }
@@ -110,7 +99,7 @@ static int relocate_cb(void *p, uint32_t client, uint64_t cookie, int to_system,
 static int import_cb(void *p, uint32_t client, uint64_t address, uint64_t size,
                      uint64_t *cookie, uint64_t *va) {
     struct gpu *g = p;
-    if (!g->wire_user || gpu_media(g)) return -1; /* before the chip is brought up for nothing */
+    if (!g->wire_user) return -1; /* before the chip is brought up for nothing */
     return start(g, client) || gpu_import(g, client, address, size, cookie, va);
 }
 
