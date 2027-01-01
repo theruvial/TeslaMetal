@@ -4,6 +4,7 @@
 #import "TVKMetal.h"
 #import <IOSurface/IOSurface.h>
 #include "Desktop.h"
+#include "Imports.h"
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <objc/runtime.h>
@@ -91,6 +92,7 @@ static dispatch_queue_t submissions,completions;
 static BOOL inlineSubmit; // TVK_INLINE_SUBMIT, inline-submit: a command that is alone is submitted on the thread that commits
 static BOOL earlyFinish;  // TVK_EARLY_FINISH, early-finish: waiters wake after the handlers, not after the recording is freed
 static BOOL chipReads;    // TVK_CHIP_READS, chip-reads: the chip fetches a changed shared picture itself (chipRead)
+static BOOL keepImports;  // TVK_KEEP_IMPORTS, keep-imports: the desktop keeps other programs' pictures registered with the chip (Imports.h)
 static BOOL urgentQueues; // TVK_QUEUE_QOS, queue-qos: both queues ask for user-interactive priority
 static BOOL switchedOn(NSString *dir,const char *variable,NSString *file){
     const char *s=getenv(variable);
@@ -205,6 +207,7 @@ static BOOL start(void) {
     inlineSubmit=switchedOn(dir,"TVK_INLINE_SUBMIT",@"inline-submit");
     earlyFinish=switchedOn(dir,"TVK_EARLY_FINISH",@"early-finish");
     chipReads=switchedOn(dir,"TVK_CHIP_READS",@"chip-reads");
+    keepImports=desktopProgram()&&switchedOn(dir,"TVK_KEEP_IMPORTS",@"keep-imports");
     urgentQueues=switchedOn(dir,"TVK_QUEUE_QOS",@"queue-qos");
     dispatch_queue_attr_t order=DISPATCH_QUEUE_SERIAL;
     if(urgentQueues)order=dispatch_queue_attr_make_with_qos_class(order,QOS_CLASS_USER_INTERACTIVE,0);
@@ -752,28 +755,41 @@ static BOOL transfer(TVCommand *c,TVTexture *t,MTLOrigin o,MTLSize s,TVBuffer *b
 // The command retains every destination through tvFinish, even in borrowed
 // mode. Slots refer to the texture by identity only. Dealloc drops its slot
 // before ARC releases backing. No idle slot owns a surface.
-typedef struct {
-    const void *owner;
-    void *address;
-    size_t bytes;
-    VkBuffer buffer;
-    VkDeviceMemory memory;
-    uint64_t used;
-    BOOL busy;
-} TVImport;
-static TVImport imports[8];
+// An entry kept between pictures (Imports.h) belongs to the surface instead and holds it, so that its address cannot
+// pass to another picture while the chip still has these pages.
+static TVSlot imports[TVSlots];
+static struct { VkBuffer buffer; VkDeviceMemory memory; const void *surface; } importParts[TVSlots];
 static uint64_t importClock;
-static void dropImport(TVImport *i){
-    if(i->buffer)vkDestroyBuffer(gpu,i->buffer,NULL);
-    if(i->memory)vkFreeMemory(gpu,i->memory,NULL);
-    *i=(TVImport){0};
+static void dropImport(int n){
+    if(importParts[n].buffer)vkDestroyBuffer(gpu,importParts[n].buffer,NULL);
+    if(importParts[n].memory)vkFreeMemory(gpu,importParts[n].memory,NULL);
+    if(importParts[n].surface)CFRelease(importParts[n].surface);
+    memset(&importParts[n],0,sizeof importParts[n]);
+    imports[n]=(TVSlot){0};
 }
 static void releaseImport(const void *owner,BOOL destroy){
     @synchronized([TVBuffer class]){
-        for(unsigned n=0;n<8;n++)if(imports[n].owner==owner){
-            if(destroy)dropImport(&imports[n]);
-            else imports[n].busy=NO;
-        }
+        int n=owner?tvSlotFind(imports,owner):-1;
+        if(n<0)return;
+        if(destroy)dropImport(n);
+        else{imports[n].busy=NO;imports[n].when=CACurrentMediaTime();}
+    }
+}
+// A closed video's pictures must not stay wired. One timer runs while anything is kept.
+static void dropStale(void){
+    @synchronized([TVBuffer class]){
+        static BOOL waiting;
+        int n;
+        BOOL any=NO;
+        while((n=tvSlotStale(imports,CACurrentMediaTime()))>=0)dropImport(n);
+        for(n=0;n<TVSlots;n++)any|=imports[n].owner&&imports[n].kept;
+        if(!any||waiting)return;
+        waiting=YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)((TV_KEPT_SECONDS+.1)*1e9)),
+            dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
+                @synchronized([TVBuffer class]){waiting=NO;}
+                dropStale();
+            });
     }
 }
 #ifdef TVK_WATCH
@@ -812,39 +828,22 @@ static void reportStores(double elapsed){
 // A live buffer holds a busy slot for its entire lifetime. Only idle
 // IOSurface entries may be evicted. The kernel enforces global quotas.
 static unsigned importRefusals; // by the driver, not by the limits here
-static VkBuffer importOnce(const void *owner,void *address,size_t bytes,BOOL metal){
+static int importMost=TVSlots;  // lowered to what the kernel turned out to allow
+static VkBuffer importOnce(const void *owner,void *address,size_t bytes,BOOL metal,BOOL kept){
     @synchronized([TVBuffer class]){
-        size_t total=0,pinnedBytes=0;
-        unsigned pinned=0;
-        TVImport *slot=NULL;
-        for(unsigned n=0;n<8;n++){
-            TVImport *i=&imports[n];
-            if(i->owner==owner){
-                if(i->busy)return NULL;
-                if(i->address==address&&i->bytes==bytes){
-                    i->used=++importClock;i->busy=YES;
-                    READ_COUNT(reused);
-                    return i->buffer;
-                }
-                dropImport(i);
+        int n=tvSlotFind(imports,owner),act;
+        if(n>=0){
+            if(imports[n].busy)return NULL;
+            if(imports[n].address==address&&imports[n].bytes==bytes){
+                imports[n].used=++importClock;imports[n].busy=YES;
+                READ_COUNT(reused);
+                return importParts[n].buffer;
             }
-            if(!i->owner)slot=i;
-            total+=i->bytes;
-            if(i->busy){pinnedBytes+=i->bytes;pinned++;}
-
+            dropImport(n);
         }
-        // Do not evict every idle surface only to discover the live
-        // imports already leave too little space for this request.
-        if(pinned==8||bytes>(32u<<20)-pinnedBytes)return NULL;
-        while(!slot||total+bytes>(32u<<20)){
-            TVImport *old=NULL;
-            for(unsigned n=0;n<8;n++){
-                TVImport *i=&imports[n];
-                if(i->owner&&!i->busy&&(!old||i->used<old->used))old=i;
-            }
-            if(!old)return NULL;
-            total-=old->bytes;dropImport(old);slot=old;
-        }
+        while((act=tvSlotRoom(imports,bytes,kept,importMost,&n))==TVSlotDrop)dropImport(n);
+        if(act==TVSlotNone)return NULL;
+        __typeof__(&importParts[0]) slot=&importParts[n];
         VkExternalMemoryBufferCreateInfo external={.sType=VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
             .handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
         if(vkCreateBuffer(gpu,&(VkBufferCreateInfo){.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -865,34 +864,47 @@ static VkBuffer importOnce(const void *owner,void *address,size_t bytes,BOOL met
         if(type==memory.memoryTypeCount||r.size!=bytes||vkAllocateMemory(gpu,&(VkMemoryAllocateInfo){
             .sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,.pNext=&host,.memoryTypeIndex=type,.allocationSize=bytes},
             NULL,&slot->memory)||vkBindBufferMemory(gpu,slot->buffer,slot->memory,0)){
-            importRefusals++;dropImport(slot);return NULL;
+            importRefusals++;dropImport(n);
+            int have=0;
+            for(int i=0;i<TVSlots;i++)have+=imports[i].owner!=NULL;
+            importMost=MIN(importMost,MAX(have,desktopProgram()?TVSlotsSafe:2));
+            return NULL;
         }
-        slot->owner=owner;slot->address=address;slot->bytes=bytes;slot->busy=YES;slot->used=++importClock;
+        imports[n]=(TVSlot){.owner=owner,.address=address,.bytes=bytes,.used=++importClock,.busy=YES,.kept=kept};
+        if(kept)slot->surface=CFRetain(owner);
         if(!metal){READ_COUNT(created);}
         return slot->buffer;
     }
 }
 // An ordinary program may import nothing at all, or only two pieces at once (tvkshare). Make room by letting go of
 // what is idle, and after four refusals without one success stop asking: a copy does the job.
-static VkBuffer importHost(const void *owner,void *address,size_t bytes,BOOL metal){
-    if(desktopProgram())return importOnce(owner,address,bytes,metal);
+static VkBuffer importAny(const void *owner,void *address,size_t bytes,BOOL metal,BOOL kept){
     @synchronized([TVBuffer class]){
         static BOOL worked;
-        if(!worked&&importRefusals>=4)return NULL;
-        for(;;){
+        const BOOL desktop=desktopProgram();
+        if(!desktop&&!worked&&importRefusals>=4)return NULL;
+        for(unsigned tries=0;;tries++){
             unsigned before=importRefusals;
-            VkBuffer b=importOnce(owner,address,bytes,metal);
+            VkBuffer b=importOnce(owner,address,bytes,metal,kept);
             if(b)worked=YES;
             if(b||before==importRefusals)return b;
-            TVImport *old=NULL;
-            for(unsigned n=0;n<8;n++){
-                TVImport *i=&imports[n];
-                if(i->owner&&!i->busy&&(!old||i->used<old->used))old=i;
-            }
-            if(!old)return NULL;
+            // The desktop lets go of kept pictures only, and not of all of them for one that can never be registered.
+            int old=tvSlotOldest(imports,desktop);
+            if(old<0||(desktop&&tries==3))return NULL;
             dropImport(old);
         }
     }
+}
+static VkBuffer importHost(const void *owner,void *address,size_t bytes,BOOL metal){
+    return importAny(owner,address,bytes,metal,NO);
+}
+// Another program's whole picture, kept for its next turn. Release it with the surface as the owner.
+static VkBuffer importKept(IOSurfaceRef s,size_t *bytes){
+    void *base=IOSurfaceGetBaseAddress(s);
+    if(!keepImports||!(*bytes=tvKeptSpan((uintptr_t)base,IOSurfaceGetAllocSize(s))))return NULL;
+    VkBuffer b=importAny(s,base,*bytes,NO,YES);
+    if(b)dropStale();
+    return b;
 }
 // Acquire locks in surface ID order. Only one plane per surface can take
 // this route. Other planes are staged after all write locks are released.
@@ -960,7 +972,7 @@ static void reclaimIdle(void){
     dropSpares(0);
     @synchronized([TVBuffer class]){
         spareReadback=nil;
-        for(unsigned n=0;n<8;n++)if(imports[n].owner&&!imports[n].busy)dropImport(&imports[n]);
+        for(int n;(n=tvSlotOldest(imports,0))>=0;)dropImport(n);
     }
 }
 #endif
@@ -1042,7 +1054,11 @@ static BOOL chipRead(TVTexture *t,char *base,size_t start,size_t stride,size_t t
 #ifdef TVK_TIMELINE
     double asked=CACurrentMediaTime();
 #endif
-    VkBuffer from=importHost((__bridge const void *)t,base+start-lead,bytes,NO);
+    size_t whole=0;
+    const void *owner=(__bridge const void *)t->backing;
+    VkBuffer from=importKept((__bridge IOSurfaceRef)t->backing,&whole);
+    if(from)lead=start;
+    else from=importHost(owner=(__bridge const void *)t,base+start-lead,bytes,NO);
 #ifdef TVK_TIMELINE
     fetchImport=CACurrentMediaTime()-asked;
 #endif
@@ -1059,7 +1075,7 @@ static BOOL chipRead(TVTexture *t,char *base,size_t start,size_t stride,size_t t
             ok=!c->failure;
         }
     }
-    releaseImport((__bridge const void *)t,NO);
+    releaseImport(owner,NO);
     return ok;
 }
 // The surface is authoritative between submissions. Never hold a surface lock
@@ -1121,7 +1137,7 @@ static BOOL surfacePixels(TVTexture *t,void *ptr,NSUInteger row,MTLRegion r,BOOL
 // All changed pictures of one command in one submission, both planes of a video in one import. One by one, a video frame
 // waited for the chip three or four times and wired its pages as often: 13 of 30 ms (2026-12-30). Whatever does not fit
 // here keeps its old seed, so surfacePixels takes it afterwards.
-typedef struct { size_t from,to,start,stride; BOOL first; } TVFetch;
+typedef struct { size_t from,to,start,stride; const void *import; } TVFetch; // import: who to release it for
 static void fetchTogether(NSArray<TVTexture *> *list){
     const char *off=getenv("TVK_NO_SURFACE_IMPORT");
     NSUInteger n=list.count;
@@ -1155,12 +1171,16 @@ static void fetchTogether(NSArray<TVTexture *> *list){
 #ifdef TVK_TIMELINE
             double asked=CACurrentMediaTime();
 #endif
-            VkBuffer b=importHost((__bridge const void *)list[i],(char *)IOSurfaceGetBaseAddress(s)+from,to-from,NO);
+            size_t whole=0;
+            const void *owner=s;
+            VkBuffer b=importKept(s,&whole);
+            if(b)from=0;
+            else b=importHost(owner=(__bridge const void *)list[i],(char *)IOSurfaceGetBaseAddress(s)+from,to-from,NO);
 #ifdef TVK_TIMELINE
             importing+=CACurrentMediaTime()-asked;made+=b!=VK_NULL_HANDLE;
 #endif
             if(!b)continue;
-            f[i].first=YES;
+            f[i].import=owner;
             for(NSUInteger j=i;j<n;j++)if(with[j]){
                 TVTexture *t=list[j];
                 [c->keep addObject:t];name(c,t);
@@ -1179,7 +1199,7 @@ static void fetchTogether(NSArray<TVTexture *> *list){
         if(any){
             [c commit];
             for(NSUInteger i=0;i<n;i++){
-                if(f[i].first)releaseImport((__bridge const void *)list[i],NO);
+                if(f[i].import)releaseImport(f[i].import,NO);
                 if(copied[i]&&!c->failure){list[i]->seeded=YES;list[i]->seed=seeds[i];}
             }
         }
@@ -1237,8 +1257,7 @@ static void volume(TVTexture *t,void *ptr,NSUInteger row,NSUInteger image,MTLReg
 - (BOOL)hasSurfaceImport{
     if(base)return [(id)base hasSurfaceImport];
     @synchronized([TVBuffer class]){
-        for(unsigned i=0;i<8;i++)if(imports[i].owner==(__bridge const void *)self)return YES;
-        return NO;
+        return tvSlotFind(imports,(__bridge const void *)self)>=0;
     }
 }
 - (IOSurfaceRef)iosurface{return (__bridge IOSurfaceRef)backing;}

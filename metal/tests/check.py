@@ -37,6 +37,10 @@ with tempfile.TemporaryDirectory(dir=here) as folder:
     subprocess.run([tools/'clang.exe', '-std=c11', '-Wall', '-Werror', here/'imports_test.c', '-o', imports],
                    cwd=tmp, env=env, check=True)
     subprocess.run([imports], cwd=tmp, env=env, check=True)
+    slots = tmp/'slots.exe'
+    subprocess.run([tools/'clang.exe', '-std=c11', '-Wall', '-Werror', here/'slots_test.c', '-o', slots],
+                   cwd=tmp, env=env, check=True)
+    subprocess.run([slots], cwd=tmp, env=env, check=True)
     desktop = tmp/'desktop.exe'
     subprocess.run([tools/'clang.exe', '-std=c11', '-Wall', '-Werror', '-O2',
                     '-I'+str(here.parents[1]/'vulkan/mesa/include'), here/'desktop_test.c', '-o', desktop], cwd=tmp, env=env, check=True)
