@@ -20,7 +20,9 @@ struct tvkv_gpu {
 struct tvkv_frame {
     uint32_t index;          /* in decoding order */
     int32_t poc, sequence;   /* display order: by sequence, then poc */
-    uint32_t width, height;  /* what nv12 holds, after cropping (made even) */
+    /* What nv12 holds, after cropping (made even). A stream can change its picture size, so these can differ from
+     * one picture to the next: a callback that sized its own buffers for the first picture must check every one. */
+    uint32_t width, height;
     const uint8_t *nv12;     /* the two fields woven and the tiling undone */
     const uint8_t *luma, *chroma; /* as the chip wrote them */
     size_t luma_bytes, chroma_bytes;
