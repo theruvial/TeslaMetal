@@ -20,9 +20,11 @@ struct TVKFlip {
         map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
         if (!map || map->getLength() < 0x648000) { OSSafeReleaseNULL(map); return false; }
         bar = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+        // Another chip keeps nothing: a kept bar made the next call answer yes (review 2027-01-01).
+        if (((rd(0) >> 20) & 511) != 0xaf) { bar = nullptr; OSSafeReleaseNULL(map); return false; }
         page = stolen(TVKFeed::Place, 2 * TVKFeed::Bytes, true); // the list and TVKGPU's word after it
         if (page) words = reinterpret_cast<volatile uint32_t *>(page->getVirtualAddress());
-        return ((rd(0) >> 20) & 511) == 0xaf;
+        return true;
     }
     // For Feed.h, after a system sleep.
     uint32_t state() const { return words ? words[TVKFeed::State] : 0; }

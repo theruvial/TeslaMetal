@@ -210,6 +210,47 @@ class Switches(unittest.TestCase):
         self.assertIn("homeTries = 0;", work[:work.index("else {")].split("screenSwitch.quick(at)")[1])
 
 
+class FlipOpen(unittest.TestCase):
+    def test_a_chip_that_failed_the_check_still_fails_the_next_time(self):
+        source = """
+#include <stdint.h>
+typedef unsigned IOOptionBits; typedef int IOReturn;
+enum { kIOPCIConfigBaseAddress0 = 0x10, kIOMapInhibitCache = 1, kIOMapReadOnly = 2, kIODirectionInOut = 3,
+       kIODirectionOut = 1, kIOReturnSuccess = 0, kIOReturnNoDevice = 1, kIOReturnNotReady = 2, kIOReturnTimeout = 3 };
+#define IOLog(...) ((void)0)
+#define OSSafeReleaseNULL(p) do { if (p) (p)->release(); (p) = nullptr; } while (0)
+static void OSSynchronizeIO() {} static void IODelay(unsigned) {} static void IOSleep(unsigned) {}
+static void clock_get_uptime(uint64_t *t) { *t = 0; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *n) { *n = t; }
+static uint32_t chip;
+struct IOMemoryMap { uint64_t getLength() { return 0x1000000; } uintptr_t getVirtualAddress() { return (uintptr_t)&chip; }
+    void release() {} };
+struct IOPCIDevice { IOMemoryMap *mapDeviceMemoryWithRegister(int, int) { static IOMemoryMap m; return &m; } };
+struct IOMemoryDescriptor { static IOMemoryDescriptor *withAddressRange(uint64_t, uint32_t, int, void *) { return nullptr; }
+    IOMemoryMap *map(IOOptionBits) { return nullptr; } void release() {} };
+#include "kext/Flip.h"
+extern "C" __declspec(dllexport) int open_twice(unsigned id) {
+    chip = id;
+    TVKFlip flip; IOPCIDevice pci;
+    const int first = flip.open(&pci), second = flip.open(&pci);
+    return first * 10 + second;
+}
+extern "C" void *memset(void *p, int v, __SIZE_TYPE__ n) { for (__SIZE_TYPE__ i = 0; i < n; ++i) ((volatile char *)p)[i] = (char)v; return p; }
+"""
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            def run(name, *args):
+                subprocess.run([tool(name), *args], check=True, cwd=tmp, env=dict(os.environ, TEMP=tmp, TMP=tmp))
+            Path(tmp, "f.cpp").write_text(source)
+            run("clang", "-fno-exceptions", "-fno-rtti", "-ffreestanding", "-I", ROOT, "-c", "f.cpp", "-o", "f.obj")
+            run("lld-link", "/dll", "/noentry", "/nodefaultlib", "/out:f.dll", "f.obj")
+            dll = c.CDLL(str(Path(tmp, "f.dll")))
+            try:
+                self.assertEqual(dll.open_twice(0x0af000a2), 11)
+                self.assertEqual(dll.open_twice(0x0a8000a2), 0)
+            finally:
+                _ctypes.FreeLibrary(dll._handle)
+
+
 class Gates(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
