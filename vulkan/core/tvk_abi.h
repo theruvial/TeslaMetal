@@ -62,8 +62,8 @@ enum { TVK_BUF_GPU_READONLY = 1, TVK_BUF_SYSTEM = 2,
 #define TVK_OP_IMPORT 13u
 
 #define TVK_IMPORT_MAX_BYTES (8u << 20)   // one import: 2048 pages
-#define TVK_IMPORT_MAX_BUFFERS 8u         // imports wired at once, over all programs
-#define TVK_IMPORT_MAX_TOTAL (32u << 20)  // pages wired at once: 8192
+#define TVK_IMPORT_MAX_BUFFERS 40u        // imports wired at once, over all programs. It was 8: a video has up to 29 pictures (2027-01-01)
+#define TVK_IMPORT_MAX_TOTAL (64u << 20)  // pages wired at once: 16384
 enum { TVK_ACCESS_READ = 1, TVK_ACCESS_WRITE = 2 }; // submit and map access
 enum { TVK_WAIT_WRITE = 1, TVK_WAIT_NOWAIT = 2 };   // wait flags
 // Engine classes tesla-vulkan creates on MCP89 (M2MF, 2D, compute, NVAF 3D).

@@ -199,7 +199,7 @@ def main():
                     _IOSurfaceGetWidth _IOSurfaceGetHeight _IOSurfaceGetPlaneCount
                     _IOSurfaceGetBytesPerElement _IOSurfaceGetPixelFormat _IOSurfaceGetAllocSize
                     _IOSurfaceGetBytesPerRow _IOSurfaceGetElementHeight _IOSurfaceGetElementWidth
-                    _IOSurfaceGetID _IOSurfaceLock _IOSurfaceUnlock _IOSurfaceGetBaseAddress _IOSurfaceGetBaseAddressOfPlane _IOSurfaceGetBytesPerElementOfPlane _IOSurfaceGetBytesPerRowOfPlane _IOSurfaceGetElementHeightOfPlane _IOSurfaceGetElementWidthOfPlane _IOSurfaceGetHeightOfPlane _IOSurfaceGetWidthOfPlane _IOSurfaceGetSeed _dispatch_after _dispatch_time _CFBridgingRelease _IOObjectRelease _IORegistryEntryCreateCFProperty _IOServiceGetMatchingService _IOServiceMatching
+                    _IOSurfaceGetID _IOSurfaceLock _IOSurfaceUnlock _IOSurfaceGetBaseAddress _IOSurfaceGetBaseAddressOfPlane _IOSurfaceGetBytesPerElementOfPlane _IOSurfaceGetBytesPerRowOfPlane _IOSurfaceGetElementHeightOfPlane _IOSurfaceGetElementWidthOfPlane _IOSurfaceGetHeightOfPlane _IOSurfaceGetWidthOfPlane _IOSurfaceGetSeed _CFRetain _CFRelease _dispatch_after _dispatch_time _CFBridgingRelease _IOObjectRelease _IORegistryEntryCreateCFProperty _IOServiceGetMatchingService _IOServiceMatching
                 """.split())
                 allowed.update(s for s in rust if s.startswith('_tvk_m2v_'))
                 allowed.update({'_tvk_layer_open','_tvk_layer_close','_tvk_layer_publish'})

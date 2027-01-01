@@ -30,7 +30,7 @@
 extern "C" {
 extern kern_return_t _start(kmod_info_t *, void *);
 extern kern_return_t _stop(kmod_info_t *, void *);
-KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.53", _start, _stop);
+KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.56", _start, _stop);
 __private_extern__ kmod_start_func_t *_realmain = nullptr;
 __private_extern__ kmod_stop_func_t *_antimain = nullptr;
 __private_extern__ int _kext_apple_cc = __APPLE_CC__;
@@ -265,6 +265,13 @@ class TVKGPU : public IOService, public Apertures {
     TVKRelight relight;
     uint32_t *biosImage = nullptr; // the chip's video BIOS copy, for the panel's scripts
     unsigned biosSize = 0;
+    // The video engines' firmware, kept while they are on: parking the chip switches them off, and nobody loads
+    // them again (2027-01-01: no video after a sleep until the loader was run by hand).
+    enum : unsigned { VideoFirst = 66048, VideoSecond = 50688, VideoThird = 16128, VideoBytes = VideoFirst + VideoSecond + VideoThird };
+    uint32_t *videoImages = nullptr;
+    int startVideo(const uint32_t *);
+    void keepVideo(uint32_t *);
+    void reloadVideo();
     bool wakeSwitch = false, cold = false; // tvkwake=1 (Wake.h); cold from the restore until the chip is up again
     void sleepNow();
     void relightPanel();
@@ -277,7 +284,7 @@ class TVKGPU : public IOService, public Apertures {
     size_t imageBytes = GPU_FULL_PT+0x4000;
     unsigned queued[2] = {}, streak = 0;
     // tvkhold=1..8 (ms), off by default. quiet: when the desktop's last batch ended.
-    uint64_t grace = 0, longest = 0, quiet = 0, held = 0, forced = 0;
+    uint64_t grace = 0, longest = 0, quiet = 0, held = 0, forced = 0, away = 0; // away: all the time apps waited
     bool holds(uint32_t client, uint64_t asked) {
         const bool busy = __atomic_load_n(&queued[GPU_DESKTOP],__ATOMIC_SEQ_CST) || (g->pending && !gpu_app(g));
         // An app that has the turn only makes way for a desktop batch already waiting.
@@ -295,6 +302,7 @@ class TVKGPU : public IOService, public Apertures {
         }
         if (waited) {
             ++held;
+            away+=mach_absolute_time()-asked;
             if (mach_absolute_time()-asked>=longest) ++forced;
         }
         return waited;
@@ -1111,8 +1119,12 @@ void TVKGPU::closeID(uint32_t client) {
     if (g->share.mode) {
         unsigned role=client==g->share.owner[GPU_APP].id ? GPU_APP : GPU_DESKTOP;
         if (!client || client!=g->share.owner[role].id) return;
-        if (role==GPU_APP && grace)
-            IOLog("TVKGPU: app made way %llu times, %llu to the limit\n",held,forced);
+        if (role==GPU_APP && grace) {
+            uint64_t ns;
+            absolutetime_to_nanoseconds(away,&ns);
+            (void)ns; // stand-in IOLog discards arguments
+            IOLog("TVKGPU: app made way %llu times, %llu to the limit, %llu ms in all\n",held,forced,ns/1000000);
+        }
         if (parked && !g->s.lost) {
             (role==GPU_APP ? deferredApp : deferredClose)=client;
             if (!sleeping) resume();
@@ -1251,6 +1263,30 @@ void TVKGPU::relightPanel() {
     TVKRelight::tell(io, TVKRelight::inUse(io));
 }
 
+// Under the device lock.
+int TVKGPU::startVideo(const uint32_t *images) {
+    static const uint32_t size[3] = {VideoFirst, VideoSecond, VideoThird};
+    gpu_video_fw fw[3];
+    for (unsigned e = 0; e < 3; e++) {
+        fw[e].image = images;
+        fw[e].bytes = size[e];
+        images += size[e] / 4;
+    }
+    return gpu_video_start(g, fw);
+}
+
+void TVKGPU::keepVideo(uint32_t *images) {
+    if (videoImages) IOFree(videoImages, VideoBytes);
+    videoImages = images;
+}
+
+// After every wake of the chip. A failure leaves video off and the desktop alone.
+void TVKGPU::reloadVideo() {
+    if (!videoImages || g->video_mc || g->s.lost) return;
+    if (startVideo(videoImages)) IOLog("TVKGPU: video did not come back after parking\n");
+    else IOLog("TVKGPU: video back after parking\n");
+}
+
 void TVKGPU::resume() {
     if (sleeping) return;
     TVKWakeIo io{g};
@@ -1285,6 +1321,7 @@ void TVKGPU::resume() {
         cold = false;
         if (!up) { g->s.lost=1; keepLost(); return; }
         wakeFull();
+        reloadVideo();
         if (deferredApp) { uint32_t id=deferredApp; deferredApp=0; closeID(id); }
         if (deferredClose) { uint32_t id=deferredClose; deferredClose=0; closeID(id); }
         return;
@@ -1302,6 +1339,7 @@ void TVKGPU::resume() {
     } else {
         g->rebind = resumeRef != 0;
         wakeFull();
+        reloadVideo();
         IOLog("TVKGPU: resumed, active %u rebind %u\n", g->s.active, g->rebind);
     }
     if (deferredClose) {
@@ -1661,6 +1699,7 @@ void TVKGPU::cleanup() {
     if (powered) PMstop();
     if (biosImage) IOFree(biosImage, TVKWake::Bios);
     biosImage = nullptr;
+    keepVideo(nullptr);
     biosSize = 0;
     powered = false;
     if (vmImage) IOFree(vmImage,imageBytes);
@@ -1724,7 +1763,12 @@ IOReturn TVKGPU::newUserClient(task_t task, void *security, UInt32 type, IOUserC
     if (!attached || !c->start(this)) {
         if (attached) c->detach(this);
         c->release();
-        return sharing && openedID==TVK_E_BUSY ? kIOReturnBusy : kIOReturnNoResources;
+        if (!sharing || openedID!=TVK_E_BUSY) return kIOReturnNoResources;
+        // Monterey gives the program kIOReturnUnsupported for every refusal (seen 2027-01-01). So say here whom
+        // it concerns: that one may ask again, and a program that is not let in at all still knows at once.
+        int32_t pid=proc_selfpid();
+        setProperty("TVKBusyFor",&pid,sizeof pid);
+        return kIOReturnBusy;
     }
     *out = c;
     return kIOReturnSuccess;
@@ -1924,8 +1968,7 @@ int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
 // input turn them off. The images are code that runs on the GPU with access to memory, so
 // only root may send them, and only on a Mac booted with tvkvideo=1.
 IOReturn TVKGPUClient::video(IOExternalMethodArguments *a) {
-    static const uint32_t size[3] = {66048, 50688, 16128};
-    const size_t total = 66048 + 50688 + 16128;
+    const size_t total = TVKGPU::VideoBytes;
     if (arg("tvkvideo") != 1 || kauth_cred_getuid(kauth_cred_get()) || !privileged(owner, false, false))
         return kIOReturnNotPrivileged;
     auto desc = a->structureInputDescriptor;
@@ -1952,16 +1995,11 @@ IOReturn TVKGPUClient::video(IOExternalMethodArguments *a) {
     if (dev->available() && id && !isInactive() && !dev->isInactive()) {
         int rc;
         if (images) {
-            gpu_video_fw fw[3];
-            const uint32_t *next = images;
-            for (unsigned e = 0; e < 3; e++) {
-                fw[e].image = next;
-                fw[e].bytes = size[e];
-                next += size[e] / 4;
-            }
-            rc = gpu_video_start(dev->g, fw);
-        } else
+            rc = dev->startVideo(images);
+        } else {
             rc = gpu_video_stop(dev->g);
+            if (!rc) dev->keepVideo(nullptr); // switched off on purpose, so a wake leaves it off
+        }
         IOLog("TVKGPU: video %s rc=%d\n", images ? "start" : "stop", rc);
         for (unsigned e = 0; images && e < 3; e++)
             IOLog("TVKGPU: video engine %u caps %08x limits %08x intr %08x fault %08x\n", e,
@@ -1970,6 +2008,10 @@ IOReturn TVKGPUClient::video(IOExternalMethodArguments *a) {
             IOLog("TVKGPU: video clock 41a4 %08x 471c %08x e820 %08x %08x e8a0 %08x %08x\n",
                   dev->g->video_clock[0], dev->g->video_clock[1], dev->g->video_clock[2], dev->g->video_clock[3],
                   dev->g->video_clock[4], dev->g->video_clock[5]);
+        if (images && !rc) {
+            dev->keepVideo(images);
+            images = nullptr;
+        }
         a->scalarOutput[0] = static_cast<uint64_t>(static_cast<int64_t>(rc));
         result = kIOReturnSuccess;
     }
