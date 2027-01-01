@@ -15,9 +15,12 @@ pins tvReduction's own table (regression guard, identical before/after),
 and (b) reads the caller's default limit out of TVKMetal.m and computes
 the effective scale for the size table.
 
+It needs a C compiler: CLANG_BIN, or cc, gcc or clang on PATH. Without one it
+fails. Until 2027-01-01 it then checked a Python copy of tvReduction and said OK.
+
 Usage: test_plane_reduction.py <project-root>
 Exit 0 = PASS, 1 = FAIL (fails on the older code)."""
-import pathlib, re, subprocess, sys, tempfile
+import os, pathlib, re, shutil, subprocess, sys, tempfile
 
 root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".")
 bad = 0
@@ -49,30 +52,20 @@ desktop = root / "metal/Desktop.h"
 with tempfile.TemporaryDirectory() as td:
     td = pathlib.Path(td)
     (td / "Desktop.h").write_bytes(desktop.read_bytes())
-    exe = td / "reduction_table"
-    cc = None
-    for cand in ("cc", "gcc", "clang"):
-        r = subprocess.run(["which", cand], capture_output=True, text=True)
-        if r.returncode == 0:
-            cc = cand
-            break
+    exe = td / "reduction_table.exe"
+    folder = os.environ.get("CLANG_BIN")
+    cc = shutil.which("clang", path=folder) if folder else None
+    cc = cc or next(filter(None, map(shutil.which, ("cc", "gcc", "clang"))), None)
     if cc is None:
-        print("NOTE: no C compiler found; tvReduction table checked by formula instead")
-        tvred = {}
-        for (w, h, ch) in TVRED:
-            s, ww, hh = 1, w, h
-            while ww * hh * ch > (4 << 20):
-                ww, hh, s = (ww + 1) // 2, (hh + 1) // 2, s * 2
-            tvred[(w, h, ch)] = s
-    else:
-        r = subprocess.run([cc, "-std=c99", "-I", str(td), "-o", str(exe),
-                            str(here / "reduction_table.c")], capture_output=True, text=True)
-        assert r.returncode == 0, "reduction_table.c failed to compile: " + r.stderr
-        out = subprocess.run([str(exe)], capture_output=True, text=True).stdout
-        tvred = {}
-        for line in out.splitlines():
-            w, h, ch, s = line.split()
-            tvred[(int(w), int(h), int(ch))] = int(s)
+        sys.exit("FAIL: NOT CHECKED, no C compiler: set CLANG_BIN or put one on PATH")
+    r = subprocess.run([cc, "-std=c99", "-I", str(td), "-o", str(exe),
+                        str(here / "reduction_table.c")], capture_output=True, text=True)
+    assert r.returncode == 0, "reduction_table.c failed to compile: " + r.stderr
+    out = subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout
+    tvred = {}
+    for line in out.splitlines():
+        w, h, ch, s = line.split()
+        tvred[(int(w), int(h), int(ch))] = int(s)
 for key, want in TVRED.items():
     got = tvred.get(key)
     if got != want:
