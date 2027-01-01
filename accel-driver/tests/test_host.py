@@ -64,11 +64,71 @@ class Ownership(unittest.TestCase):
 
 
 class Screen(unittest.TestCase):
-    def test_the_screen_resource_needs_tvkscan_and_nothing_gives_its_memory_back(self):
+    def test_the_screen_resource_is_given_from_level_2_on_and_never_without_the_frame_lock(self):
+        # Runs the real tvkFramesStart and initFramebufferResource at both levels. Until 2027-01-01 this only read
+        # the text, and still passed after the resource stopped needing tvkscan (tvkGive is on by default).
+        display = (ROOT/"kext/Display.cpp").read_text()
+        give, = re.findall(r"^int tvkGive = \d;$", display, re.M)
+        scanning, = re.findall(r"^static inline bool scanning\(\) .*$", display, re.M)
+        source = """
+#define IOLog(...) ((void)0)
+#define PIPELOG(...) ((void)0)
+#define TVK_H 800
+typedef unsigned long long IOByteCount; typedef void *thread_call_t; typedef int IOLock;
+static int tvkPipeLevel, tvkScan, nullLocks, lockThere, given;
+static void IOLockLock(IOLock *l) { if (!l) ++nullLocks; } static void IOLockUnlock(IOLock *l) { if (!l) ++nullLocks; }
+static IOLock *IOLockAlloc() { return &lockThere; }
+static thread_call_t thread_call_allocate(void *, void *) { return &lockThere; }
+static void pointerStart() {} static void tvkStartReady() {} static void tvkStartSee() {} static void scanOwes() {}
+static void *showWorker, *scanTimeout; static thread_call_t scanTimer;
+static struct { IOLock *lock; thread_call_t worker; bool mapped; struct { unsigned bytesPerRow; } info; } frames;
+struct IOAccelMemory {}; struct IOAccelResource2 {};
+struct Picture { unsigned long long getPhysicalSegment(int, IOByteCount *n) { *n = 5120ull * TVK_H; return 0x1000; }
+    unsigned long long getLength() { return 5120ull * TVK_H; } };
+static Picture framebuffer;
+static IOAccelMemory *tvkScanoutMemory(void *, IOAccelResource2 *, unsigned long long, unsigned long long, unsigned) {
+    static IOAccelMemory m; ++given; return &m; }
+struct TVKDisplayPipe { void *owner; unsigned index; Picture *picture;
+    IOAccelMemory *initFramebufferResource(unsigned int, IOAccelResource2 *); };
+""" + "\n".join([give, scanning, body("kext/Display.cpp", "bool tvkFramesStart("),
+                    body("kext/Display.cpp", "IOAccelMemory *TVKDisplayPipe::initFramebufferResource(")]) + """
+// 0: nothing given. 1: given. -1: a lock that does not exist was taken.
+extern "C" __declspec(dllexport) int ask(int level, int giving, int scan, unsigned at, unsigned index, int mapped) {
+    frames.lock = nullptr; frames.worker = nullptr; nullLocks = 0;
+    tvkPipeLevel = level; tvkGive = giving; tvkScan = scan;
+    if (!tvkFramesStart()) return -2;
+    frames.mapped = mapped; frames.info.bytesPerRow = 5120;
+    IOAccelResource2 resource; TVKDisplayPipe pipe = { nullptr, index, &framebuffer };
+    const bool got = pipe.initFramebufferResource(at, &resource) != nullptr;
+    return nullLocks ? -1 : got;
+}
+extern "C" __declspec(dllexport) int giving_at_boot() { return tvkGive; }
+"""
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            def run(name, *args):
+                subprocess.run([tool(name), *args], check=True, cwd=tmp, env=dict(os.environ, TEMP=tmp, TMP=tmp))
+            Path(tmp, "r.cpp").write_text(source)
+            run("clang", "-fno-exceptions", "-fno-rtti", "-ffreestanding", "-c", "r.cpp", "-o", "r.obj")
+            run("lld-link", "/dll", "/noentry", "/nodefaultlib", "/out:r.dll", "r.obj")
+            dll = c.CDLL(str(Path(tmp, "r.dll")))
+            try:
+                self.assertEqual(dll.giving_at_boot(), 1)
+                #         level, tvkGive, tvkscan, at, index, mapped
+                self.assertEqual(dll.ask(2, 1, 0, 0, 0, 1), 1)  # by default, with no tvkscan
+                self.assertEqual(dll.ask(2, 0, 1, 0, 0, 1), 1)
+                self.assertEqual(dll.ask(2, 0, 0, 0, 0, 1), 0)
+                self.assertEqual(dll.ask(2, 1, 0, 1, 0, 1), 0)
+                self.assertEqual(dll.ask(2, 1, 0, 0, 1, 1), 0)
+                self.assertEqual(dll.ask(2, 1, 0, 0, 0, 0), 0)
+                for giving, scan in ((1, 0), (0, 1), (1, 2)):
+                    self.assertEqual(dll.ask(1, giving, scan, 0, 0, 1), 0)  # level 1 has no lock
+            finally:
+                _ctypes.FreeLibrary(dll._handle)
+
+    def test_nothing_gives_the_screen_resources_memory_back(self):
         boot = body("kext/TVKAccel.cpp", "static kern_return_t validateParents(")
         self.assertIn('tvkScan = tvkPipeLevel == 2 && (scan == 1 || scan == 2) ? scan : 0;', boot)
         ask = body("kext/Display.cpp", "IOAccelMemory *TVKDisplayPipe::initFramebufferResource(")
-        self.assertLess(ask.index("!scanning()"), ask.index("tvkScanoutMemory("))
         self.assertNotRegex(ask, r"screenInfo|mapScreen|tvkScreen")
         text = (ROOT/"kext/Objects.h").read_text()
         self.assertIn("if (screenAt || !backing) return;", text)
