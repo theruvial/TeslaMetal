@@ -18,6 +18,13 @@ class Lows(unittest.TestCase):
         layer = read('TVKMetal.m')
         self.assertIn('(a->image!=b->image||a->level+sl!=b->level+dl||a->slice+ss!=b->slice+ds)&&', layer)
 
+    def test_a_command_that_was_not_admitted_still_runs_its_scheduled_handlers(self):
+        layer = read('TVKMetal.m')
+        refused = layer[layer.index('@"command admission timeout"'):]
+        refused = refused[:refused.index('[self releaseRecording];')]
+        self.assertLess(refused.index('scheduledDone=YES;'), refused.index('for(MTLCommandBufferHandler block in scheduled)block(self);'))
+        self.assertLess(refused.index('in scheduled)block(self);'), refused.index('in handlers)block(self);'))
+
 
 if __name__ == '__main__':
     unittest.main()

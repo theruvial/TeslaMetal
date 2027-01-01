@@ -3088,9 +3088,13 @@ static TVTexture *attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAtt
         [self fail:recursive?@"recursive commit would block completion":@"command admission timeout"];
         [self settle];
         @synchronized(self){state=MTLCommandBufferStatusError;}
+        // The scheduled handlers run too, and first: a program may count on both (review 2027-01-01). The flag is set
+        // before them, so that one may call waitUntilScheduled.
+        [gate lock];scheduledDone=YES;[gate broadcast];[gate unlock];
 #ifdef TVK_PRESSURE
         inFlightWorker++;
 #endif
+        for(MTLCommandBufferHandler block in scheduled)block(self);
         for(MTLCommandBufferHandler block in handlers)block(self);
 #ifdef TVK_PRESSURE
         inFlightWorker--;
