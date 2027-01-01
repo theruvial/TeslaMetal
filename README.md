@@ -40,6 +40,8 @@ What the private build of this code did on the test Mac:
 - **Screen tints and colour profiles reach the screen** with `tvkcolour=1` and a small login program, see [accel-driver/README.md](accel-driver/README.md#brightness-and-colour).
 - **Night Shift works**, slider, fade and schedule. macOS only offers it on this Mac with [FeatureUnlock](https://github.com/acidanthera/FeatureUnlock), which isn't part of this repo. macOS's tint doesn't reach our driver, so two small programs read the setting and make the tint. See [accel-driver/README.md](accel-driver/README.md#brightness-and-colour).
 - **Sleep and wake work**, also by closing and opening the lid, with `tvkwake=1` and `tvklid=1`. The desktop came back in three real sleeps in a row, each time about 0.75 seconds after power returned. The first wake showed a garbled picture for a moment, the later two didn't. After the lid closes it takes about 90 seconds until the Mac is asleep. We tested with `sudo pmset -a hibernatemode 0` and on the charger only.
+- The command memory of a program may now push its old pictures out of graphics memory. A video page lost drawing commands when its share was full.
+- A short wake in the dark no longer makes the driver forget that the Mac is going to sleep. The screen stayed black after a long sleep. Tested on a PC only so far.
 - A program that reads or writes outside its memory now loses only its own work. The chip is reset under it and the desktop keeps running (tested on the chip, 2026-12-31).
 - Video in a browser draws faster: the memory behind each picture is reused. One 720p60 clip went from 28 to 39 to 47 pictures a second on the display.
 - 3D textures and counting visibility queries work in the Metal layer.
