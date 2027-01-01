@@ -321,19 +321,32 @@ tvk_GetDeviceImageSubresourceLayoutKHR(VkDevice device, const VkDeviceImageSubre
 VKAPI_ATTR VkResult VKAPI_CALL
 tvk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount, const VkBindImageMemoryInfo *pBindInfos)
 {
+   VK_FROM_HANDLE(tvk_device, dev, device);
+   VkResult result = VK_SUCCESS;
    for (uint32_t i = 0; i < bindInfoCount; i++) {
       VK_FROM_HANDLE(tvk_device_memory, mem, pBindInfos[i].memory);
       VK_FROM_HANDLE(tvk_image, img, pBindInfos[i].image);
+      const VkBindMemoryStatusKHR *status =
+         vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS_KHR);
+
+      /* No memory handle: the program wants a swapchain's memory (VkBindImageMemorySwapchainInfoKHR). An image of
+       * ours is not laid out like a swapchain's picture (tvk_CreateImage does not read VkImageSwapchainCreateInfoKHR),
+       * so this one is refused and the others go on. NULL was read here before (review 2027-01-01). */
+      if (!mem) {
+         VkResult r = vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "binding an image to a swapchain's memory is not supported");
+         if (status && status->pResult)
+            *status->pResult = r;
+         result = r;
+         continue;
+      }
 
       img->mem = mem;
       img->addr = mem->bo.offset + pBindInfos[i].memoryOffset;
 
-      const VkBindMemoryStatusKHR *status =
-         vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS_KHR);
       if (status && status->pResult)
          *status->pResult = VK_SUCCESS;
    }
-   return VK_SUCCESS;
+   return result;
 }
 
 /* ---- Tablas de texturas y samplers ---- */
