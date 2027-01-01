@@ -855,6 +855,22 @@ tvk_device_free_ring(struct tvk_device *dev)
       tvk_bo_free(dev->fd, &dev->big);
 }
 
+/* The locks and the reference table that tvk_device_init_engines makes. A creation that failed after it kept them
+ * (review 2027-01-01). */
+static void
+tvk_device_free_locks(struct tvk_device *dev)
+{
+   if (!dev->bo_refs)
+      return; /* not made yet */
+   simple_mtx_destroy(&dev->code_lock);
+   simple_mtx_destroy(&dev->txc_lock);
+   _mesa_hash_table_u64_destroy(dev->bo_refs);
+   simple_mtx_destroy(&dev->bo_refs_lock);
+   simple_mtx_destroy(&dev->bda_lock);
+   simple_mtx_destroy(&dev->map_lock);
+   simple_mtx_destroy(&dev->tls_lock);
+}
+
 #define OUT_MTHD(subc, mthd, n) (p[c++] = tvk_pkhdr((subc), (mthd), (n)))
 #define OUT(v) (p[c++] = (uint32_t)(v))
 #define OUT1(subc, mthd, v) do { OUT_MTHD(subc, mthd, 1); OUT(v); } while (0)
@@ -1239,6 +1255,7 @@ fail_cache:
 fail_chan:
    tvk_device_free_bos(dev);
    tvk_device_free_ring(dev);
+   tvk_device_free_locks(dev);
    tvk_channel_free(&dev->chan);
 fail_fd:
    tvk_platform_close(dev->fd);
@@ -1264,15 +1281,9 @@ tvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       dev->fs_vacio->vk.ops->destroy(&dev->vk, &dev->fs_vacio->vk, &dev->vk.alloc);
    tvk_device_free_bos(dev);
    tvk_device_free_ring(dev);
-   simple_mtx_destroy(&dev->code_lock);
-   simple_mtx_destroy(&dev->txc_lock);
-   _mesa_hash_table_u64_destroy(dev->bo_refs);
-   simple_mtx_destroy(&dev->bo_refs_lock);
-   simple_mtx_destroy(&dev->bda_lock);
-   simple_mtx_destroy(&dev->map_lock);
    if (dev->tls_nuevo.handle)
       tvk_bo_free(dev->fd, &dev->tls_nuevo);
-   simple_mtx_destroy(&dev->tls_lock);
+   tvk_device_free_locks(dev);
    tvk_channel_free(&dev->chan);
    tvk_platform_close(dev->fd);
    vk_device_finish(&dev->vk);
