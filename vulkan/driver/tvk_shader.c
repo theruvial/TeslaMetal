@@ -2502,6 +2502,13 @@ tvk_vertprog_assign_slots(struct nv50_ir_prog_info_out *info)
    struct tvk_gfx_prog *prog = info->driverPriv;
    unsigned i, n = 0, c;
 
+   /* in[] and out[] hold TVK_MAX_VARYINGS entries and the linkage loops to in_nr/out_nr. A count past the tables
+    * used to be stored as it came, so the linkage read beyond them (review 2027-01-01). Refuse the shader. */
+   if (info->numInputs > TVK_MAX_VARYINGS || info->numOutputs > TVK_MAX_VARYINGS) {
+      tvk_report("tvk: shader refused, %u inputs and %u outputs, the tables hold %u", info->numInputs,
+                 info->numOutputs, TVK_MAX_VARYINGS);
+      return -1;
+   }
    for (i = 0; i < info->numInputs && i < 16; ++i) {
       prog->in[i] = (struct tvk_varying) {
          .id = i, .sn = info->in[i].sn, .si = info->in[i].si, .hw = n, .mask = info->in[i].mask,
@@ -2596,8 +2603,11 @@ tvk_fragprog_assign_slots(struct nv50_ir_prog_info_out *info)
                info->in[i].slot[c] = nintp++;
       } else {
          unsigned j = info->in[i].flat ? m++ : n++;
-         if (j >= 16)
-            continue;
+         if (j >= TVK_MAX_VARYINGS) {
+            /* was dropped silently, and in[n] below then read past the table */
+            tvk_report("tvk: fragment shader refused, more than %u inputs besides the position", TVK_MAX_VARYINGS);
+            return -1;
+         }
          if (info->in[i].sn == TGSI_SEMANTIC_COLOR)
             prog->bfc[info->in[i].si] = j;
          else if (info->in[i].sn == TGSI_SEMANTIC_PRIMID)
@@ -3094,7 +3104,7 @@ tvk_write_code(struct tvk_device *dev, struct tvk_shader *sh)
 }
 
 /* A slow or failed compile, where a program without a terminal can still show it. */
-static void
+void
 tvk_report(const char *format, ...)
 {
    va_list args;
