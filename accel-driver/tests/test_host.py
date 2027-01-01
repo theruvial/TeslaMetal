@@ -200,6 +200,15 @@ class Timers(unittest.TestCase):
             self.assertNotIn("thread_call_cancel_wait(", path.read_text(encoding="utf8"), path.name)
 
 
+    def test_the_accelerator_waits_for_its_timers_and_forgets_itself_when_stopped(self):
+        stop = body("kext/TVKAccel.cpp", "void stop(IOService *provider) override")
+        before = stop[:stop.index("IOGraphicsAccelerator2::stop(provider)")]
+        waits = [before.index(f"thread_call_cancel_wait({call})") for call in ("goodCall", "syncCall", "undoCall")]
+        self.assertEqual(waits, sorted(waits))  # a running goodCall arms syncCall, so it is waited for first
+        self.assertIn("if (tvkNode == this) tvkNode = nullptr;", before)
+        self.assertIn("if (tvkScanService == this) tvkScanService = nullptr;", before)
+
+
 class Switches(unittest.TestCase):
     def test_a_failed_return_to_the_firmware_picture_is_tried_again(self):
         text = (ROOT/"kext/Present.inc").read_text()

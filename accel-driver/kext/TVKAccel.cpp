@@ -270,6 +270,14 @@ public:
         bootStop();
         tvkPresentOff();
         __atomic_store_n(&published, false, __ATOMIC_RELEASE);
+        // The boot timers and two other files hold this object: wait for a timer that is running, and let go of the rest
+        // (review 2027-01-01). goodCall first, as it arms syncCall.
+        if (goodCall) thread_call_cancel_wait(goodCall);
+        if (syncCall) thread_call_cancel_wait(syncCall);
+        if (undoCall) thread_call_cancel_wait(undoCall);
+        extern IOService *tvkNode, *tvkScanService;
+        if (tvkNode == this) tvkNode = nullptr;
+        if (tvkScanService == this) tvkScanService = nullptr;
         IOGraphicsAccelerator2::stop(provider);
     }
 
