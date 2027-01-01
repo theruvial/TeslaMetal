@@ -30,7 +30,7 @@
 extern "C" {
 extern kern_return_t _start(kmod_info_t *, void *);
 extern kern_return_t _stop(kmod_info_t *, void *);
-KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.51", _start, _stop);
+KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.54", _start, _stop);
 __private_extern__ kmod_start_func_t *_realmain = nullptr;
 __private_extern__ kmod_stop_func_t *_antimain = nullptr;
 __private_extern__ int _kext_apple_cc = __APPLE_CC__;
@@ -1008,7 +1008,11 @@ void TVKGPU::finish(bool wait) {
     if (!g->pending && !guestActive()) quiet=mach_absolute_time();
     noteVideo();
     if (before != g->resets)
-        IOLog("TVKGPU: reset %u failed batch %llu trap %x\n", g->resets, g->s.completed, g->s.value[21]);
+        // nouveau nv50_fb_intr: the address is in words 3 to 5, bit 8 of word 5 says read. A write below 4 GiB leaves
+        // word 5 at zero, so the channel in words 1 and 2 tells whether there is a record.
+        IOLog("TVKGPU: reset %u failed batch %llu reason %x trap %x fault %s %02x%04x%04x\n", g->resets, g->s.completed,
+              g->s.reason, g->s.value[21], !(g->vm_fault[1] | g->vm_fault[2]) ? "none" : g->vm_fault[5] & 0x100 ? "read" : "write",
+              g->vm_fault[5] & 0xff, g->vm_fault[4] & 0xffff, g->vm_fault[3] & 0xffff);
     else if (!g->pending && !g->s.lost && !(guestActive() &&
              g->share.owner[g->s.active==g->share.owner[GPU_MEDIA].id ? GPU_MEDIA : GPU_APP].failed)) {
         uint64_t start = clockNS(nullptr);
@@ -1932,8 +1936,9 @@ int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
               rc, used*4, largest*4, images);
         if (rc==TVK_E_QUOTA && g->share.refused && dev->refusedLines < 32) {
             ++dev->refusedLines;
-            IOLog("TVKGPU: app refused, limit %u (1 objects 2 imports 3 its share 4 system), holds %u objects %u KiB\n",
-                  g->share.refused, g->share.held_objects, g->share.held_arena);
+            IOLog("TVKGPU: app refused %llu KiB (domain %u kind %x), limit %u (1 objects 2 imports 3 its share 4 system), holds %u objects %u KiB\n",
+                  ((const tvk_buffer_create_req *)q)->size>>10, ((const tvk_buffer_create_req *)q)->domain,
+                  ((const tvk_buffer_create_req *)q)->kind, g->share.refused, g->share.held_objects, g->share.held_arena);
         }
         if (g->core.move_images) {
             struct tvk_move_report r;

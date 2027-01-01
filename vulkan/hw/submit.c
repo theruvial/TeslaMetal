@@ -16,7 +16,7 @@ enum {
 _Static_assert(TVK_MAX_PUSHES + 2 < IB_COUNT, "reserve one empty IB slot");
 _Static_assert(GPU_IB + 8 * IB_COUNT <= GPU_PUSH, "IB overlaps fence commands");
 
-/* First failure only. Leave MMU selectors, interrupts and all state intact.
+/* First failure only. Leave interrupts and all state intact; of the MMU only the record selector moves.
  * Holes have zero address. Two offsets above BAR0 denote stolen words.
  * Unit gates follow the step runner. Never probe an engine in reset. */
 /* Bit 7 of 0x400108: a shader processor stopped. nouveau's nv50_gr_tp_trap and nv50_gr_mp_trap name the reason and the
@@ -46,6 +46,20 @@ static void mp_trap(struct gpu *g)
     }
 }
 
+/* A page fault leaves six words behind 0x100c94, picked by bits 24-26 of 0x100c90 (nouveau nv50_fb_intr): the
+ * channel's instance in words 1 and 2, the address in 3 to 5. Bit 31 is left set; only gpu_restart acknowledges. */
+void gpu_vm_record(struct gpu *g)
+{
+    uint32_t at=rd(g,0x100c90);
+    if (at==UINT32_MAX || !(at&0x80000000)) return;
+    at&=0x00ffffff;
+    for (unsigned i=0; i<6; ++i) {
+        wr(g,0x100c90,at|i<<24);
+        g->vm_fault[i]=rd(g,0x100c94);
+    }
+    wr(g,0x100c90,at);
+}
+
 int gpu_fault(struct gpu *g, uint32_t reason)
 {
     static const uint32_t regs[] = {
@@ -61,6 +75,7 @@ int gpu_fault(struct gpu *g, uint32_t reason)
         g->s.reg[i] = g->s.value[i] = 0;
     g->s.lost = 1;
     g->s.reason = reason;
+    for (unsigned i = 0; i < 6; ++i) g->vm_fault[i] = 0;
     uint32_t mc = rd(g, 0x200);
     for (unsigned i = 0; i < sizeof regs / sizeof regs[0]; ++i) {
         uint32_t a = regs[i];
@@ -83,6 +98,7 @@ int gpu_fault(struct gpu *g, uint32_t reason)
         g->s.reg[12 + i] = 0x406804 + 4 * i;
         g->s.value[12 + i] = rd(g, 0x406804 + 4 * i);
     }
+    if (mc != UINT32_MAX) gpu_vm_record(g);
     return -1;
 }
 
@@ -103,6 +119,23 @@ static int healthy(struct gpu *g)
     if (rd(g, 0x400110)) return gpu_fault(g, 0x400110);
     if (rd(g, 0x406800) & 0x7fffffffu) return gpu_fault(g, 0x406800);
     return 0;
+}
+
+/* The trap bits of 0x400108 for units that read or write memory: M2MF, VFETCH, CCACHE, TEXTURE, MP, PROP. */
+enum { MEMORY_TRAPS = 0x002 | 0x004 | 0x010 | 0x040 | 0x080 | 0x100 };
+
+/* Which losses are a bad memory access by the channel that was running, and safe to reset around. One batch is
+ * outstanding and owners switch only when idle, so that channel's owner sent it. Anything else stays fatal. */
+static int recoverable(struct gpu *g)
+{
+    uint32_t stat = g->s.value[20], trap = g->s.value[21];
+    if ((stat & ~0x00200000u) || (trap & ~(uint32_t)MEMORY_TRAPS)) return 0;
+    if (g->s.reason == 0x100c90) {
+        /* The record must name this channel: instance address >> 12. */
+        uint32_t inst = g->vm_fault[2] << 16 | (g->vm_fault[1] & 0xffff);
+        return inst == gpu_private(g, GPU_INST) >> 12;
+    }
+    return (g->s.reason == 0x400100 || g->s.reason == 0x400108) && trap;
 }
 
 /* Child virtual addresses all fit 32 bits. Length is bytes, bit 31 is
@@ -310,9 +343,7 @@ int gpu_poll(struct gpu *g)
             g->s.reason==0x400380 || g->s.reason==0x400384 ||
             g->s.reason==0x400388 || g->s.reason==0x400700);
         if (!g->recover || g->reset_failed || !seq || !g->s.bound ||
-            (!hang && ((g->s.reason != 0x400100 && g->s.reason != 0x400108) ||
-            /* nv50_gr_intr: only TRAP and only TP/MP. Mixed faults stay fatal. */
-            (g->s.value[20] & ~0x00200000u) || g->s.value[21] != 0x80)) ||
+            (!hang && !recoverable(g)) ||
             (g->resets >= 3 && now - g->reset_time[slot] < 60000000000ull))
             return -1;
         if (gpu_restart(g, g->ref)) {

@@ -178,6 +178,7 @@ typedef long dispatch_once_t;
 #define DISPATCH_QUEUE_SERIAL NULL
 #define DISPATCH_QUEUE_PRIORITY_DEFAULT 0
 #define QOS_CLASS_DEFAULT 0x15
+#define QOS_CLASS_UTILITY 0x11
 dispatch_queue_t dispatch_get_main_queue(void);
 dispatch_queue_t dispatch_get_global_queue(long,unsigned long);
 typedef NSObject *dispatch_queue_attr_t;

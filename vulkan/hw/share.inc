@@ -230,7 +230,7 @@ int gpu_shared_request(struct gpu *g, uint32_t id,
                 /* The core can move this app's old pictures out, or put a new one
                  * in system memory. alloc_cb and relocate_cb hold the same limits,
                  * so let it try (2026-12-31: an app got 59 MiB and no more). */
-                int movable = q->domain==TVK_DOMAIN_VRAM && !(q->flags & TVK_BUF_SYSTEM) && q->size<=app_arena(g) &&
+                int movable = !(q->flags & TVK_BUF_SYSTEM) && q->size<=app_arena(g) &&
                               (g->core.move_images || (g->core.spill_images && q->kind));
                 if (q->size > left && !movable) { d->refused = q->flags & TVK_BUF_SYSTEM ? 4 : 3; return TVK_E_QUOTA; }
             }
