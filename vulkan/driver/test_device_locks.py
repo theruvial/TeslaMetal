@@ -22,5 +22,7 @@ destroyed = device[device.index('\ntvk_DestroyDevice('):]
 assert 'tvk_device_free_locks(dev);' in destroyed[:destroyed.index('\n}\n')]
 read = draw.index('dev->tsc_smp[d->tsc]')
 lock = draw.rindex('simple_mtx_lock(&dev->txc_lock);', 0, read)
-assert read - lock < 200 and draw.index('simple_mtx_unlock(&dev->txc_lock);', read) - read < 200
+unlock = draw.index('simple_mtx_unlock(&dev->txc_lock);', read)
+# one lock around the loop over the units, nothing else unlocking in between
+assert read - lock < 400 and unlock - read < 300 and 'simple_mtx_unlock' not in draw[lock:read]
 print('A failed creation frees its locks, and the sampler table is read under its lock')

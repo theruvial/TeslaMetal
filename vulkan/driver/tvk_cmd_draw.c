@@ -1061,19 +1061,15 @@ tvk_emit_textures(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, const
    /* textureGather con comparación: la operación de cada sampler (tvk_lower_gather_cmp_instr) */
    if (sh->gather_cmp) {
       uint32_t ops[TVK_MAX_TEXTURES];
+      /* A set may keep the slot of a destroyed sampler, and another thread may be destroying the one that has it
+       * now. The table is read under its lock (review 2027-01-01), taken once for all units: this runs per draw. */
+      simple_mtx_lock(&dev->txc_lock);
       for (uint32_t u = 0; u < TVK_MAX_TEXTURES; u++) {
          const struct tvk_descriptor *d = u < sh->smp_count ? tvk_slot_image_desc(ds, &sh->smp[u]) : NULL;
-         ops[u] = VK_COMPARE_OP_ALWAYS;
-         if (d && d->tsc) {
-            /* A set may keep the slot of a destroyed sampler, and another thread may be destroying the one that has it
-             * now. The table is read under its lock (review 2027-01-01). */
-            simple_mtx_lock(&dev->txc_lock);
-            const struct tvk_sampler *smp = dev->tsc_smp[d->tsc];
-            if (smp)
-               ops[u] = smp->cmp;
-            simple_mtx_unlock(&dev->txc_lock);
-         }
+         const struct tvk_sampler *smp = d && d->tsc ? dev->tsc_smp[d->tsc] : NULL;
+         ops[u] = smp ? smp->cmp : VK_COMPARE_OP_ALWAYS;
       }
+      simple_mtx_unlock(&dev->txc_lock);
       tvk_cmd_1(cmd, subc, cb_addr, (TVK_CB_AUX_CMP(stage, 0) << (8 - 2)) | TVK_CB_AUX);
       p = tvk_cmd_mthd_ni(cmd, subc, cb_data, TVK_MAX_TEXTURES);
       memcpy(p, ops, sizeof(ops));
