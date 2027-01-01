@@ -13,4 +13,10 @@ for name, call in (('tvk_meta_blit(', 'vk_meta_blit_image2('), ('tvk_meta_resolv
     body = text[text.index('void\n' + name):]
     body = body[:body.index('\n}\n')]
     assert body.index('tvk_meta_begin(cmd, s);') < body.index(call) < body.index('tvk_meta_end(cmd, s);')
+# The chip copies the condition's value into an upload buffer and the CPU reads it back for indirect commands. Listed
+# as read only, that buffer is not copied back to the CPU.
+text = (Path(__file__).resolve().parent/'tvk_cmd_buffer.c').read_text(encoding='utf8')
+body = text[text.index('tvk_CmdBeginConditionalRenderingEXT('):]
+body = body[:body.index('\n}\n')]
+assert body.index('tvk_cmd_upload(') < body.index('tvk_cmd_ref_bo(cmd, bo, true);') < body.index('tvk_cmd_m2mf_copy(')
 print('Meta blits and resolves pause conditional rendering.')

@@ -817,6 +817,9 @@ tvk_CmdBeginConditionalRenderingEXT(VkCommandBuffer commandBuffer,
    /* el valor (32 bits) se copia en la palabra 1 de un bloque a cero; el hardware compara las dos mitades */
    memset(map, 0, 32);
    const uint64_t addr = bo->offset + off;
+   /* The chip writes the value here and tvk_cond_pasa reads it. Only a buffer listed as written is copied back for
+    * the CPU (review 2027-01-01). */
+   tvk_cmd_ref_bo(cmd, bo, true);
    tvk_cmd_ref_bo(cmd, &buf->mem->bo, false);
    tvk_cmd_serialize(cmd);
    tvk_cmd_m2mf_copy(cmd, addr + 4, buf->addr + pInfo->offset, 4);
