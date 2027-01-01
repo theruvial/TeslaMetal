@@ -21,7 +21,7 @@ The kernel extension checks requests and memory pages. It does **not** check the
 
 This is kext **1.3.59** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2027-01-01).
 
-**1.3.58 has run on the test Mac for a short time only** (2027-01-01): the desktop, hardware decoding, display off and on, and one real sleep of 3 minutes. New since 1.3.53: the chip's video decoder comes back by itself after a sleep, WindowServer can keep a playing video's pictures registered with the chip (`keep-imports`, not tried on a Mac yet), and a program asks again when another one has the chip. Don't use 1.3.56: if the decoder was on when the Mac fell asleep, the chip didn't come back. macOS refused to load 1.3.57.
+**1.3.59 has run on the test Mac for a short time only** (2027-01-01): the desktop, hardware decoding, display off and on, a 720p60 player on the chip beside an open browser (50 to 54 pictures a second and once 41, against 55 alone), each of the two killed while drawing, and one short sleep with both open. New since 1.3.53: `tvkplayer=1`, the chip's video decoder comes back by itself after a sleep, WindowServer can keep a playing video's pictures registered with the chip (`keep-imports`, not tried on a Mac yet), and a program asks again when another one has the chip. Don't use 1.3.56: if the decoder was on when the Mac fell asleep, the chip didn't come back. macOS refused to load 1.3.57.
 
 What the private build of this code did on the test Mac:
 
