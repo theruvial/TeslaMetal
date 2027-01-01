@@ -19,9 +19,11 @@ The kernel extension checks requests and memory pages. It does **not** check the
 
 ## Which version this is
 
-This is kext **1.3.59** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2027-01-01).
+This is kext **1.3.60** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2027-01-01).
 
-**1.3.59 has run on the test Mac for a short time only** (2027-01-01): the desktop, hardware decoding, display off and on, a 720p60 player on the chip beside an open browser (50 to 54 pictures a second and once 41, against 55 alone), each of the two killed while drawing, and one short sleep with both open. New since 1.3.53: `tvkplayer=1`, the chip's video decoder comes back by itself after a sleep, WindowServer can keep a playing video's pictures registered with the chip (`keep-imports`, not tried on a Mac yet), and a program asks again when another one has the chip. Don't use 1.3.56: if the decoder was on when the Mac fell asleep, the chip didn't come back. macOS refused to load 1.3.57.
+**1.3.60 hasn't run on a Mac yet.** New in it: the panel stays dark during a dark wake, `tvkaccelpipe=1` no longer crashes at the start, visibility queries outlive a borrowed command, shaders with too many inputs or outputs are refused, and a submit can't lose a buffer's mapping to another thread.
+
+**1.3.59 has run on the test Mac for a short time** (2027-01-01): the desktop, hardware decoding, display off and on, a 720p60 player on the chip beside an open browser (50 to 54 pictures a second and once 41, against 55 alone), each of the two killed while drawing, and a sleep of over two hours that included a dark wake. New in it since 1.3.53: `tvkplayer=1`, the chip's video decoder comes back by itself after a sleep, WindowServer can keep a playing video's pictures registered with the chip (`keep-imports`, not tried on a Mac yet), and a program asks again when another one has the chip. Don't use 1.3.56: if the decoder was on when the Mac fell asleep, the chip didn't come back. macOS refused to load 1.3.57.
 
 What the private build of this code did on the test Mac:
 
@@ -117,7 +119,7 @@ bash build-on-mac.sh live
 
 The kernel extension has no Apple developer signature. Loading it requires weaker System Integrity Protection settings. macOS may also ask for approval in Security & Privacy. **Keep a recovery boot entry with `tvkoff=1`.**
 
-Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.59 for a first install or upgrade 1.3.53. Check the loaded version after a restart.
+Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.60 for a first install or upgrade 1.3.53. Check the loaded version after a restart.
 
 The driver leaves the chip alone unless you set a level. By default only root can open it. The demos check for root too.
 
