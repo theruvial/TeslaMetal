@@ -466,7 +466,10 @@ static int buffer_create(struct tvk_core *core, struct tvk_client *c, uint32_t c
     uint32_t flags = q->flags;
     int rc = full ? TVK_ALLOC_FULL :
         core->ops->alloc(core->ctx, client, size, q->align, q->domain, q->kind, flags, &cookie, &va);
-    if (rc == TVK_ALLOC_FULL && vram && core->move_images && core->ops->relocate &&
+    // Command buffers and rings ask for GART without SYSTEM and live in the
+    // same arena, so pictures move out for them too. They were refused, and
+    // a refused ring loses the command that needed it (2026-12-31).
+    if (rc == TVK_ALLOC_FULL && !sys && core->move_images && core->ops->relocate &&
         size <= quota) {
         // Before spilling the new picture, evict cold ones — one at a
         // time, retrying the allocation after each: the back end, not the
@@ -475,7 +478,7 @@ static int buffer_create(struct tvk_core *core, struct tvk_client *c, uint32_t c
         // sixteen victims per create; then today's spill path runs.
         for (int attempt = 0; attempt < 16; attempt++) {
             if (!evict_cold(core, c, client, size)) break;
-            full = size > quota || c->vram_used > quota - size;
+            full = vram && (size > quota || c->vram_used > quota - size);
             if (full) continue; // the quota is still short; evict another
             rc = core->ops->alloc(core->ctx, client, size, q->align, q->domain, q->kind,
                                    flags, &cookie, &va);

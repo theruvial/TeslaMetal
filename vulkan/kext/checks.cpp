@@ -274,11 +274,20 @@ extern "C" __declspec(dllexport) int check(){
     CHECK(s->sleeping);
     panelAction(s,nullptr,kIOMessageDeviceHasPoweredOn,s,nullptr,0);
     CHECK(!device->s.up && !resumed);
+    // macOS announces a sleep once. After two hours it wakes for a moment in the dark and sleeps again without a word:
+    // the chip lost its power unparked and the screen stayed black (2026-12-31).
+    s->setPowerState(1,nullptr);
+    CHECK(!s->sleeping);
+    s->setPowerState(0,nullptr);
+    CHECK(s->sleeping && !device->s.up);
+    const int dark=resumed;
     sleepAction(s,nullptr,kIOMessageSystemHasPoweredOn,s,nullptr,0);
-    CHECK(device->s.up && resumed==1 && device->s.active==client);
+    CHECK(device->s.up && resumed==dark+1 && device->s.active==client);
+    s->setPowerState(0,nullptr); // awake for good: a lower state alone is no sleep
+    CHECK(!s->sleeping && device->s.up);
     panelAction(s,nullptr,kIOMessageDeviceWillPowerOff,s,nullptr,0);
     panelAction(s,nullptr,kIOMessageDeviceHasPoweredOn,s,nullptr,0);
-    CHECK(device->s.up && resumed==2 && !device->s.lost);
+    CHECK(device->s.up && resumed==dark+2 && !device->s.lost);
     CHECK(!c->clientClose());
     c->release();
     s->stop(&pci);s->release();
@@ -1056,6 +1065,8 @@ extern "C" __declspec(dllexport) int check(){
         CHECK(!device->s.lost && device->s.up);
         CHECK(regs[0x100e10/4]==GPU_PHYS>>12 && regs[0x614104/4]==0x000d0125 && regs[0x61c080/4]==0xb98);
         CHECK((regs[0x200/4]&~(1u<<12))==(units&~(1u<<12)) && regs[0x61c084/4]==(0x5e8|1u<<31));
+        number.wide=0xffffffffu; CHECK(s->setProperties(&asked)==kIOReturnNotReady); // still a dark wake
+        sleepAction(s,nullptr,kIOMessageSystemHasPoweredOn,s,nullptr,0);
         uid=1; CHECK(s->setProperties(&asked)==kIOReturnNotPrivileged && !s->replays); uid=0;
         asked.number=nullptr; CHECK(s->setProperties(&asked)==kIOReturnUnsupported); asked.number=&number;
         number.wide=1ull<<44; CHECK(s->setProperties(&asked)==kIOReturnBadArgument && !s->replays);
@@ -1248,8 +1259,9 @@ extern "C" __declspec(dllexport) int check(){
     a={}; a.structureInput=&create; a.structureInputSize=sizeof(create);
     goSleep(s);
     CHECK(!device->s.up);
+    const int before=resumed;
     arenaWords[(GPU_PT-GPU_BASE)/4]^=1;
     sleepAction(s,nullptr,kIOMessageSystemHasPoweredOn,s,nullptr,0);
-    CHECK(device->s.lost && !device->s.up && resumed==3);
+    CHECK(device->s.lost && !device->s.up && resumed==before);
     return 0;
 }

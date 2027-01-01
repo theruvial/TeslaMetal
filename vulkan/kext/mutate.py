@@ -13,6 +13,7 @@ mutants = [
  ('a signal spins', 'kext/TVKGPU.cpp', 'delta,THREAD_UNINT);\n            }\n        }', 'delta,THREAD_ABORTSAFE);\n            }\n        }'),
  ('logout while waiting', 'kext/TVKGPU.cpp', 'waited && !admitted()', 'waited && !dev'),
  ('anyone may replay a wake', 'kext/TVKGPU.cpp', 'if (kauth_cred_getuid(kauth_cred_get()) || !TVKGPUClient::privileged(current_task(), false, false))', 'if (0)'),
+ ('a dark wake forgets the sleep', 'kext/TVKGPU.cpp', 'IOLog("TVKGPU: power back\\n");', 'going = false;'),
  ('a replay without a wake', 'kext/TVKGPU.cpp', 'wakeSwitch && woke && !sleeping', 'wakeSwitch && !sleeping'),
  ('buffer route tries the port', 'kext/Relight.h', 'if (route != 2) {', 'if (1) {'),
  ('port route falls back to the buffer', 'kext/Relight.h', 'if (route != 1) {', 'if (1) {'),

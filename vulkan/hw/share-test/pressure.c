@@ -228,6 +228,19 @@ int main(int argc,char **argv) {
     desk=fill(0,0x70,0);
     CHECK(desk>=110*M);
     apart();
+    for (unsigned r=0;r<2;r++) while (count[r]) destroy(r,count[r]-1);
+    /* The arena full of drawn pictures, with room left to move them. The driver's own command memory asks for the
+     * other domain but lives in the same arena, so it may push old pictures out as well. It could not (2026-12-31). */
+    for (app=0;app<160*M;app+=2*M) { CHECK(!create(1,2*M,0x70,0)); submit_at(1,count[1]-1); CHECK(!gpu_sync(&dev)); }
+    for (unsigned i=0;i<16;i++) {
+        struct tvk_buffer_create_req q={.hdr=HEADER(q,BUFFER_CREATE),.size=M,.align=4096,.domain=TVK_DOMAIN_GART};
+        struct item *t=&live[1][count[1]];
+        CHECK(count[1]<LIVE && !CALL(1,q,t->r));
+        t->tag=2u<<28|++serial;
+        for (uint64_t p=0;p<M;p+=PAGE) { uint32_t *w=see(1,t->r.gpu_va+p); CHECK(w && !*w); *w=t->tag; }
+        count[1]++;
+    }
+    apart();
     unsigned refused[2]={0},batches=0,deaths=0;
     for (step=1;step<=steps;step++) {
         unsigned role=pick(2),what=pick(100);
