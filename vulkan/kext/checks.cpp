@@ -1183,6 +1183,23 @@ extern "C" __declspec(dllexport) int check(){
         wakeArg=0;
         for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
     }
+    { // A sleep while no client has the chip up: nothing is parked, but a cold wake still ends with the panel's
+      // step done, the display word off Busy and cold cleared (it used to stay set and skip the next start's checks).
+        static uint32_t before[0x400000];
+        for (unsigned i=0;i<0x400000;++i) before[i]=regs[i];
+        recoveryArg=1; wakeArg=1; regs[0x1540/4]=0xf7030003;
+        s=new TVKGPU;
+        CHECK(s->start(&pci) && !device->s.up);
+        const unsigned word=(0x700000+(TVKRelight::Word&0xffff))/4;
+        goSleep(s);
+        CHECK(!s->parked && regs[word]==TVKRelight::Busy);
+        regs[0x100e10/4]=regs[0x100e14/4]=0; regs[0x200/4]=0x40030000; regs[0x32f4/4]=0; regs[0x2604/4]=0x0f7b96f9;
+        s->setPowerState(1,nullptr);
+        CHECK(s->woke && !s->cold && regs[word]!=TVKRelight::Busy && !device->s.lost);
+        s->stop(&pci); s->release();
+        wakeArg=0;
+        for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
+    }
     { // Nothing is written back unless it was saved going down, and only a cold chip counts as cold.
         static struct Chip { // a register file; reading `bad` raises the bus fault, as a dead address does
             uint32_t at[1024]={}, v[1024]={}, bad=0, writes=0, faults=0; unsigned n=0; bool fetched=false;

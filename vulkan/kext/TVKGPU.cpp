@@ -1313,6 +1313,15 @@ void TVKGPU::resume() {
     } else if (wakeSwitch && wakeState.saved)
         TVKRelight::tell(io, TVKRelight::inUse(io)); // it never lost its power
     if (!parked) {
+        // It slept while the chip was not up, or lost: park() left early and there is nothing to bring back. The
+        // registers of a cold chip were still put back above, so the panel and the two flags need their wake too.
+        // Without this the panel stayed dark, the display word stayed at Busy, and a cold that stayed true made the
+        // next start skip its display checks (review 2027-01-01).
+        if (cold) {
+            IOLog("TVKGPU wake: the chip was not running when it slept, lost %u\n", g->s.lost);
+            relightPanel();
+            cold = false;
+        }
         wakeFull();
         return;
     }
