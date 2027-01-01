@@ -353,7 +353,7 @@ static int planes_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
 // visible through the view. The second completion must see stored BGRA bytes.
 static int desktop_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
 {
-    if (![d supportsTextureSampleCount:1] || [d supportsTextureSampleCount:4] ||
+    if (![d supportsTextureSampleCount:1] || ![d supportsTextureSampleCount:4] || [d supportsTextureSampleCount:2] ||
         ![d newSharedEvent] || ![d newFence] || [d newHeapWithDescriptor:[MTLHeapDescriptor new]]) return 0;
     NSDictionary *props=@{(__bridge NSString *)kIOSurfaceWidth:@8,
         (__bridge NSString *)kIOSurfaceHeight:@4, (__bridge NSString *)kIOSurfaceBytesPerElement:@4,
