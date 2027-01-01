@@ -208,6 +208,19 @@ extern "C" __declspec(dllexport) int check() {
     CHECK(s.setInterruptState(ref, 0) == 0); c->fn(c->arg, nullptr); CHECK(blanks == 1);
     CHECK(s.unregisterInterrupt(ref) == 0); c->fn(c->arg, nullptr); CHECK(c->entered == 3);
 
+    // stop() waits for a vblank that has left the queue but not begun, also when it arms itself again on the way.
+    {
+        static TVKFlight f; static thread_call_t t; static int ran; static bool again;
+        t = thread_call_allocate([](thread_call_param_t, thread_call_param_t) {
+            TVKFlight::Run run(f); ++ran; if (again) { again = false; f.arm(t, 1); } }, nullptr);
+        CHECK(f.finish(t) && f.finish(nullptr) && !slept);      // never armed: nothing to wait for
+        f.arm(t, 1); CHECK(f.finish(t) && !ran && !slept);      // still waiting: taken out, never runs
+        f.arm(t, 1); t->waiting = false; flying = t; again = true;
+        CHECK(f.finish(t) && ran == 1 && slept == 1 && !t->waiting);
+        f.arm(t, 1); t->waiting = false;                        // one that never ends is not waited for for ever
+        CHECK(!f.finish(t) && slept == 2001);
+    }
+
     // Real sleep, only with tvkscreensleep=1: macOS is allowed to sleep, and a wake reports what the chip lost.
     static NVDA z;
     argSleep = 1;

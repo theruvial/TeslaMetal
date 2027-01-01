@@ -189,10 +189,15 @@ class Timers(unittest.TestCase):
         text = (ROOT/"screen/TVKScreen.cpp").read_text()
         stop = text[text.index("void stop(IOService *provider) override {"):]
         stop = stop[:stop.index("IOFramebuffer::stop(provider)")]
-        self.assertIn("thread_call_cancel_wait(lidTimer)", stop)
-        self.assertIn("thread_call_cancel_wait(vblTimer)", stop)
+        self.assertIn("lidFlight.finish(lidTimer)", stop)
+        self.assertIn("vblFlight.finish(vblTimer)", stop)
         ask = text[text.index("class TVKScreenAsk"):]
-        self.assertIn("thread_call_cancel_wait(later)", ask[ask.index("void stop("):])
+        self.assertIn("flight.finish(later)", ask[ask.index("void stop("):])
+
+    def test_no_kext_asks_for_the_wait_macos_offers_nobody(self):
+        # kmutil refused the screen driver for it (2027-01-01): "could not find a kext which exports this symbol".
+        for path in [*(ROOT/"screen").glob("*.cpp"), *(ROOT/"screen").glob("*.h"), *(ROOT/"kext").glob("*.cpp")]:
+            self.assertNotIn("thread_call_cancel_wait(", path.read_text(encoding="utf8"), path.name)
 
 
 class Switches(unittest.TestCase):

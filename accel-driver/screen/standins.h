@@ -42,14 +42,16 @@ static uint64_t mach_absolute_time() { static uint64_t t; return t += 1000; }
 static void nanoseconds_to_absolutetime(uint64_t n, uint64_t *a) { *a = n; }
 static void clock_interval_to_deadline(uint32_t n, uint32_t, uint64_t *a) { *a = n; }
 using thread_call_fn = void (*)(thread_call_param_t, thread_call_param_t);
-struct Call { thread_call_fn fn; void *arg; int entered; uint64_t when; };
+struct Call { thread_call_fn fn; void *arg; int entered; uint64_t when; bool waiting; };
 using thread_call_t = Call *;
 static Call calls[8]; static int callCount;
-static thread_call_t thread_call_allocate(thread_call_fn f, void *a) { calls[callCount] = {f, a, 0, 0}; return &calls[callCount++]; }
-static void thread_call_enter_delayed(thread_call_t c, uint64_t when) { ++c->entered; c->when = when; }
+static thread_call_t thread_call_allocate(thread_call_fn f, void *a) { calls[callCount] = {f, a, 0, 0, false}; return &calls[callCount++]; }
+static void thread_call_enter_delayed(thread_call_t c, uint64_t when) { ++c->entered; c->when = when; c->waiting = true; }
 static int cancelled;
-static void thread_call_cancel(thread_call_t) { ++cancelled; }
-static void thread_call_cancel_wait(thread_call_t) { ++cancelled; }
+// True when the call was still waiting, as in xnu. `flying` is one that has left the queue: a sleep lets it run.
+static Call *flying; static int slept;
+static bool thread_call_cancel(thread_call_t c) { ++cancelled; const bool was = c->waiting; c->waiting = false; return was; }
+static void IOSleep(unsigned) { ++slept; if (Call *c = flying) { flying = nullptr; c->fn(c->arg, nullptr); } }
 static void thread_call_free(thread_call_t) {}
 
 alignas(16) static char pool[1 << 20]; static size_t used;
