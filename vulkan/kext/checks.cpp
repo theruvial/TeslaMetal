@@ -50,7 +50,7 @@ int gpu_restart(gpu *g,uint64_t ref){
     g->s.up=1; g->ref=ref; g->s.bound=ref!=0;
     return 0;
 }
-int gpu_down(gpu*){down++;return 0;}
+int gpu_down(gpu*g){down++;g->video_mc=0;return 0;} // as the real one, which stops the video engines
 int gpu_alloc(void*,uint32_t,uint64_t,uint32_t,uint32_t,uint32_t kind,uint32_t,uint64_t*c,uint64_t*v){
     *c=*v=kind ? GPU_USER+0x200000 : GPU_USER;return 0;
 }
@@ -86,12 +86,26 @@ int gpu_poll(gpu*g){return gpu_sync(g);}
 int gpu_fault(gpu*g,uint32_t){g->s.lost=1;return -1;}
 static int videoStarts, videoStops;
 static uint32_t videoSeen[3];
-int gpu_video_start(struct gpu*,const struct gpu_video_fw fw[3]){
+static int videoAnswer;
+int gpu_video_start(struct gpu*g,const struct gpu_video_fw fw[3]){
     ++videoStarts;
     for(int i=0;i<3;i++) videoSeen[i]=fw[i].image[0]^fw[i].bytes;
-    return GPU_VIDEO_OK;
+    if(!videoAnswer) g->video_mc=1;
+    return videoAnswer;
 }
-int gpu_video_stop(struct gpu*){++videoStops;return 0;}
+int gpu_video_stop(struct gpu*g){++videoStops;g->video_mc=0;return 0;}
+static uint32_t videoBlob[(66048+50688+16128)/4];
+// The firmware loader, as root: the three images, or nothing to switch the engines off.
+static IOReturn loadVideo(IOUserClient *c,uint64_t *out,bool on){
+    videoBlob[0]=1; videoBlob[66048/4]=2; videoBlob[(66048+50688)/4]=3;
+    Descriptor d={videoBlob,sizeof videoBlob,0,0,0};
+    IOExternalMethodArguments a={};
+    a.scalarOutput=out; a.scalarOutputCount=1; if(on) a.structureInputDescriptor=&d;
+    const int had=videoArg; videoArg=1;
+    auto rc=c->externalMethod(3,&a,nullptr,nullptr,nullptr);
+    videoArg=had;
+    return rc;
+}
 
 #define CHECK(c) do{if(!(c))return __LINE__;}while(0)
 #define HEADER(op,T) {TVK_MAGIC,TVK_ABI_VERSION,TVK_OP_##op,sizeof(T),0}
@@ -288,6 +302,39 @@ extern "C" __declspec(dllexport) int check(){
     panelAction(s,nullptr,kIOMessageDeviceWillPowerOff,s,nullptr,0);
     panelAction(s,nullptr,kIOMessageDeviceHasPoweredOn,s,nullptr,0);
     CHECK(device->s.up && resumed==dark+2 && !device->s.lost);
+    {   // A sleep switches the video engines off, and a program had to load them again by hand (2027-01-01).
+        CHECK(!device->video_mc);
+        CHECK(!loadVideo(c,out,true) && !out[0] && device->video_mc);
+        for (uint32_t &word : videoBlob) word=0; // the driver has its own copy
+        int starts=videoStarts;
+        goSleep(s);
+        CHECK(!device->video_mc && videoStarts==starts);
+        s->setPowerState(1,nullptr);
+        CHECK(device->s.up && device->video_mc && videoStarts==starts+1);
+        CHECK(videoSeen[0]==(1u^66048) && videoSeen[1]==(2u^50688) && videoSeen[2]==(3u^16128));
+        sleepAction(s,nullptr,kIOMessageSystemHasPoweredOn,s,nullptr,0);
+        CHECK(videoStarts==starts+1);
+        // The display's own sleep parks the chip too.
+        panelAction(s,nullptr,kIOMessageDeviceWillPowerOff,s,nullptr,0);
+        CHECK(!device->video_mc);
+        panelAction(s,nullptr,kIOMessageDeviceHasPoweredOn,s,nullptr,0);
+        CHECK(device->video_mc && videoStarts==starts+2);
+        // Engines that do not come back cost the desktop nothing, and the next wake tries again.
+        videoAnswer=GPU_VIDEO_ENGINE;
+        panelAction(s,nullptr,kIOMessageDeviceWillPowerOff,s,nullptr,0);
+        panelAction(s,nullptr,kIOMessageDeviceHasPoweredOn,s,nullptr,0);
+        CHECK(device->s.up && !device->s.lost && !device->video_mc && videoStarts==starts+3);
+        videoAnswer=0;
+        panelAction(s,nullptr,kIOMessageDeviceWillPowerOff,s,nullptr,0);
+        panelAction(s,nullptr,kIOMessageDeviceHasPoweredOn,s,nullptr,0);
+        CHECK(device->video_mc && videoStarts==starts+4);
+        // Switched off on purpose stays off.
+        CHECK(!loadVideo(c,out,false) && !device->video_mc);
+        panelAction(s,nullptr,kIOMessageDeviceWillPowerOff,s,nullptr,0);
+        panelAction(s,nullptr,kIOMessageDeviceHasPoweredOn,s,nullptr,0);
+        CHECK(device->s.up && !device->video_mc && videoStarts==starts+4);
+        CHECK(!loadVideo(c,out,true) && device->video_mc); // still held at the end, where a leak would show
+    }
     CHECK(!c->clientClose());
     c->release();
     s->stop(&pci);s->release();
@@ -1029,11 +1076,13 @@ extern "C" __declspec(dllexport) int check(){
         CHECK(tell(TVK_PRESENT_CPU)==kIOReturnError); // the switch failed, nothing is settled
         tlbFails=0;
         CHECK(!invoke(ws,&create,sizeof create) && !out[0] && !gpu_app(device));
+        s->keepVideo(static_cast<uint32_t *>(IOMalloc(TVKGPU::VideoBytes)));
+        device->video_mc=1;
         goSleep(s);
-        CHECK(!device->s.up);
+        CHECK(!device->s.up && !device->video_mc);
         CHECK(!c->clientDied()); c->release();
         sleepAction(s,nullptr,kIOMessageSystemHasPoweredOn,s,nullptr,0);
-        CHECK(!device->share.owner[GPU_APP].id && device->s.up);
+        CHECK(!device->share.owner[GPU_APP].id && device->s.up && device->video_mc);
         CHECK(!invoke(ws,&create,sizeof create) && !out[0]);
         CHECK(!ws->clientClose()); ws->release();
         uid=501; // an app alone has the chip, the desktop isn't there yet

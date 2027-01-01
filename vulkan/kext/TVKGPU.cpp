@@ -265,6 +265,13 @@ class TVKGPU : public IOService, public Apertures {
     TVKRelight relight;
     uint32_t *biosImage = nullptr; // the chip's video BIOS copy, for the panel's scripts
     unsigned biosSize = 0;
+    // The video engines' firmware, kept while they are on: parking the chip switches them off, and nobody loads
+    // them again (2027-01-01: no video after a sleep until the loader was run by hand).
+    enum : unsigned { VideoFirst = 66048, VideoSecond = 50688, VideoThird = 16128, VideoBytes = VideoFirst + VideoSecond + VideoThird };
+    uint32_t *videoImages = nullptr;
+    int startVideo(const uint32_t *);
+    void keepVideo(uint32_t *);
+    void reloadVideo();
     bool wakeSwitch = false, cold = false; // tvkwake=1 (Wake.h); cold from the restore until the chip is up again
     void sleepNow();
     void relightPanel();
@@ -1256,6 +1263,30 @@ void TVKGPU::relightPanel() {
     TVKRelight::tell(io, TVKRelight::inUse(io));
 }
 
+// Under the device lock.
+int TVKGPU::startVideo(const uint32_t *images) {
+    static const uint32_t size[3] = {VideoFirst, VideoSecond, VideoThird};
+    gpu_video_fw fw[3];
+    for (unsigned e = 0; e < 3; e++) {
+        fw[e].image = images;
+        fw[e].bytes = size[e];
+        images += size[e] / 4;
+    }
+    return gpu_video_start(g, fw);
+}
+
+void TVKGPU::keepVideo(uint32_t *images) {
+    if (videoImages) IOFree(videoImages, VideoBytes);
+    videoImages = images;
+}
+
+// After every wake of the chip. A failure leaves video off and the desktop alone.
+void TVKGPU::reloadVideo() {
+    if (!videoImages || g->video_mc || g->s.lost) return;
+    if (startVideo(videoImages)) IOLog("TVKGPU: video did not come back after parking\n");
+    else IOLog("TVKGPU: video back after parking\n");
+}
+
 void TVKGPU::resume() {
     if (sleeping) return;
     TVKWakeIo io{g};
@@ -1290,6 +1321,7 @@ void TVKGPU::resume() {
         cold = false;
         if (!up) { g->s.lost=1; keepLost(); return; }
         wakeFull();
+        reloadVideo();
         if (deferredApp) { uint32_t id=deferredApp; deferredApp=0; closeID(id); }
         if (deferredClose) { uint32_t id=deferredClose; deferredClose=0; closeID(id); }
         return;
@@ -1307,6 +1339,7 @@ void TVKGPU::resume() {
     } else {
         g->rebind = resumeRef != 0;
         wakeFull();
+        reloadVideo();
         IOLog("TVKGPU: resumed, active %u rebind %u\n", g->s.active, g->rebind);
     }
     if (deferredClose) {
@@ -1666,6 +1699,7 @@ void TVKGPU::cleanup() {
     if (powered) PMstop();
     if (biosImage) IOFree(biosImage, TVKWake::Bios);
     biosImage = nullptr;
+    keepVideo(nullptr);
     biosSize = 0;
     powered = false;
     if (vmImage) IOFree(vmImage,imageBytes);
@@ -1934,8 +1968,7 @@ int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
 // input turn them off. The images are code that runs on the GPU with access to memory, so
 // only root may send them, and only on a Mac booted with tvkvideo=1.
 IOReturn TVKGPUClient::video(IOExternalMethodArguments *a) {
-    static const uint32_t size[3] = {66048, 50688, 16128};
-    const size_t total = 66048 + 50688 + 16128;
+    const size_t total = TVKGPU::VideoBytes;
     if (arg("tvkvideo") != 1 || kauth_cred_getuid(kauth_cred_get()) || !privileged(owner, false, false))
         return kIOReturnNotPrivileged;
     auto desc = a->structureInputDescriptor;
@@ -1962,16 +1995,11 @@ IOReturn TVKGPUClient::video(IOExternalMethodArguments *a) {
     if (dev->available() && id && !isInactive() && !dev->isInactive()) {
         int rc;
         if (images) {
-            gpu_video_fw fw[3];
-            const uint32_t *next = images;
-            for (unsigned e = 0; e < 3; e++) {
-                fw[e].image = next;
-                fw[e].bytes = size[e];
-                next += size[e] / 4;
-            }
-            rc = gpu_video_start(dev->g, fw);
-        } else
+            rc = dev->startVideo(images);
+        } else {
             rc = gpu_video_stop(dev->g);
+            if (!rc) dev->keepVideo(nullptr); // switched off on purpose, so a wake leaves it off
+        }
         IOLog("TVKGPU: video %s rc=%d\n", images ? "start" : "stop", rc);
         for (unsigned e = 0; images && e < 3; e++)
             IOLog("TVKGPU: video engine %u caps %08x limits %08x intr %08x fault %08x\n", e,
@@ -1980,6 +2008,10 @@ IOReturn TVKGPUClient::video(IOExternalMethodArguments *a) {
             IOLog("TVKGPU: video clock 41a4 %08x 471c %08x e820 %08x %08x e8a0 %08x %08x\n",
                   dev->g->video_clock[0], dev->g->video_clock[1], dev->g->video_clock[2], dev->g->video_clock[3],
                   dev->g->video_clock[4], dev->g->video_clock[5]);
+        if (images && !rc) {
+            dev->keepVideo(images);
+            images = nullptr;
+        }
         a->scalarOutput[0] = static_cast<uint64_t>(static_cast<int64_t>(rc));
         result = kIOReturnSuccess;
     }
