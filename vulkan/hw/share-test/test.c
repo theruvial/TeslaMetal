@@ -51,7 +51,7 @@ struct scene {
     struct tvk_bo bo[NRES+1];
     struct tvk_submit_req submit;
 };
-static struct scene scenes[2];
+static struct scene scenes[GPU_OWNERS];
 static void prepare(unsigned role) {
     struct scene *s=&scenes[role];
     memset(s,0,sizeof *s);
@@ -217,7 +217,7 @@ static void test_the_desktop_keeps_forty_imports_and_the_app_still_two(void) {
     CHECK(CALL(d.owner[0].id,q,r)==TVK_E_NOMEM && pins==40);
     CHECK(!depart(&dev,&d,1) && !depart(&dev,&d,0) && !pins);
 }
-static uint32_t image[2*BANK_BYTES/4];
+static uint32_t image[GPU_OWNERS*BANK_BYTES/4];
 static void test_sleep_preserves_both_owners_or_rejects_a_changed_table(void) {
     setup(1);
     prepare(0); prepare(1); draw(1);
@@ -532,7 +532,87 @@ static void test_engines_attached_once_survive_every_switch(void) {
     CHECK(!CALL(d.owner[0].id,q[0],done) && !gpu_sync(&dev) && !dev.s.lost);
     CHECK(!depart(&dev,&d,0));
 }
+/* Desktop, app and a player of our own, in that order of joining. */
+static void enroll_three(void) {
+    boot(3);
+    memset(&d,0,sizeof d);
+    hw.enabled=1;
+    gpu_enable_system(&dev,1,wire,unwire);
+    gpu_enable_import(&dev,import_page);
+    d.owners=3;
+    CHECK(!gpu_share_enable(&dev,1) && dev.core.config.vram_size==LIMIT-GPU_BASE-3*BANK_BYTES);
+    for (unsigned i=0;i<3;i++) CHECK(!enroll(&dev,&d,i));
+}
+static void setup_three(void) { enroll_three(); for (unsigned i=0;i<3;i++) prepare(i); }
+static void test_without_its_switch_there_is_no_player(void) {
+    setup(1);
+    CHECK(d.owners==2 && gpu_enroll(&dev,GPU_PLAYER)==TVK_E_DEVICE);
+}
+static void test_three_draw_in_turn_with_their_own_tables(void) {
+    setup_three();
+    for (unsigned a=0x4600000;a<LIMIT;a+=4096) {
+        unsigned owner=hw.owner[(a-CLIENT)/4096];
+        for (unsigned i=0;i<3;i++) CHECK(!!entry(i,a)==(owner && owner==d.owner[i].id));
+    }
+    for (unsigned a=0x4100000;a<0x4600000;a+=4096) /* nobody's buffer lies in the control memory */
+        CHECK(!hw.owner[(a-CLIENT)/4096]);
+    for (unsigned i=0;i<12;i++) { draw((i*2)%3); CHECK(!gpu_sync(&dev) && hw.draws==i+1); }
+}
+static void test_any_order_of_closing_leaves_the_others_drawing(void) {
+    static const uint8_t order[6][3]={{0,1,2},{0,2,1},{1,0,2},{1,2,0},{2,0,1},{2,1,0}};
+    for (unsigned k=0;k<6;k++) {
+        setup_three();
+        for (unsigned n=0;n<3;n++) {
+            if (n<2) draw(order[k][n]); /* dies with its own batch running; the simulator takes no two of one client in a row */
+            CHECK(!depart(&dev,&d,order[k][n]) && !dev.s.lost);
+            for (unsigned m=n+1;m<3;m++) { draw(order[k][m]); CHECK(!gpu_sync(&dev)); }
+        }
+        CHECK(!dev.s.up);
+        for (unsigned i=0;i<ARRAY_N(dev.occupied);i++) CHECK(!dev.occupied[i]);
+    }
+}
+static void test_a_fault_costs_only_the_one_that_made_it(void) {
+    for (unsigned who=1;who<3;who++) {
+        setup_three(); dev.recover=1;
+        fault_and_recover(who);
+        for (unsigned i=0;i<3;i++) CHECK(!!d.owner[i].failed==(i==who) && d.owner[i].resets==(i==who));
+        struct tvk_submit_reply r;
+        CHECK(CALL(d.owner[who].id,scenes[who].submit,r)==TVK_E_DEVICE);
+        draw(0); CHECK(!gpu_sync(&dev));
+        draw(3-who); CHECK(!gpu_sync(&dev) && !dev.s.lost);
+        CHECK(!depart(&dev,&d,who) && !enroll(&dev,&d,who)); /* and its place is free again */
+    }
+}
+static void test_sleep_keeps_all_three_or_rejects_a_changed_table(void) {
+    setup_three();
+    draw(2);
+    CHECK(!power(&dev,&d,image,0) && !power(&dev,&d,image,1));
+    for (unsigned i=0;i<3;i++) { draw(i); CHECK(!gpu_sync(&dev)); }
+    CHECK(!power(&dev,&d,image,0));
+    *phys(0x4500000)^=1;
+    CHECK(power(&dev,&d,image,1)==TVK_E_DEVICE && dev.s.lost && !hw.bind);
+}
+static void test_a_player_may_not_show_pictures_or_hoard_objects(void) {
+    enroll_three();
+    unsigned id=d.owner[GPU_PLAYER].id;
+    struct tvk_show_req show={.hdr=HEADER(show,SHOW)};
+    CHECK(dispatch_request(&dev,&d,id,&show,sizeof show,NULL,0)==TVK_E_PERM);
+    struct tvk_import_req import={.hdr=HEADER(import,IMPORT),.address=0x10000,.size=4096};
+    struct tvk_buffer_reply r;
+    CHECK(CALL(id,import,r)==TVK_E_PERM);
+    unsigned n=0;
+    struct tvk_buffer_create_req q={.hdr=HEADER(q,BUFFER_CREATE),.size=4096,.align=4096,.domain=TVK_DOMAIN_VRAM};
+    while (n<128) { CHECK(!CALL(id,q,r)); ++n; }
+    CHECK(CALL(id,q,r)==TVK_E_QUOTA && dev.share.refused==1);
+    CHECK(!CALL(d.owner[1].id,q,r) && !CALL(d.owner[0].id,q,r));
+}
 int main(void) {
+    test_without_its_switch_there_is_no_player();
+    test_three_draw_in_turn_with_their_own_tables();
+    test_any_order_of_closing_leaves_the_others_drawing();
+    test_a_fault_costs_only_the_one_that_made_it();
+    test_sleep_keeps_all_three_or_rejects_a_changed_table();
+    test_a_player_may_not_show_pictures_or_hoard_objects();
     test_engines_attached_once_survive_every_switch();
     test_looking_the_device_up_takes_no_turn();
     test_an_unstarted_client_closes_without_touching_the_chip();

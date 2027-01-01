@@ -242,7 +242,7 @@ int gpu_submit(void *ctx, uint64_t cookie, uint64_t seq,
     if (slot >= IB_COUNT || rd(g, IB_GET) != slot) return gpu_fault(g, IB_GET);
     if (ld(g, gpu_private(g, GPU_SEM)) != g->fence) {
         if (!gpu_app(g)) return gpu_fault(g,GPU_SEM);
-        g->share.owner[GPU_APP].failed=1;
+        g->share.owner[gpu_role(g)].failed=1;
         return -1;
     }
 
@@ -295,7 +295,7 @@ static int sample(struct gpu *g)
     if (now_ns(g) - (g->deadline - WATCHDOG_NS) >= WATCHDOG_NS) {
         /* Only the client's payload is missing. GET, CACHE1 and GR are idle. */
         if (gpu_app(g) && reason==GPU_SEM) {
-            g->share.owner[GPU_APP].failed=1;
+            g->share.owner[gpu_role(g)].failed=1;
             return 0;
         }
         /* A hung video engine: switch the engines off and fail only the app that used them.
@@ -303,7 +303,7 @@ static int sample(struct gpu *g)
         if (gpu_app(g) && g->video_mc && gpu_video_bound(g)) {
             gpu_video_kill(g);
             if (reason != IB_GET && reason != 0x3270) {
-                g->share.owner[GPU_APP].failed=1;
+                g->share.owner[gpu_role(g)].failed=1;
                 return 0;
             }
         }
@@ -351,10 +351,10 @@ int gpu_poll(struct gpu *g)
             g->s.lost = 1;
             return -1;
         }
-        if (app) g->share.owner[GPU_APP].failed=1;
+        if (app) g->share.owner[gpu_role(g)].failed=1;
         g->reset_time[slot] = now;
         ++g->resets;
-        ++g->share.owner[app ? GPU_APP : GPU_DESKTOP].resets;
+        ++g->share.owner[gpu_role(g)].resets;
         g->s.completed = seq;
         if (tvk_failed(&g->core, g->ref, seq)) return gpu_fault(g, IB_GET);
         return g->s.lost ? -1 : 0;
@@ -363,7 +363,7 @@ int gpu_poll(struct gpu *g)
         uint64_t seq = g->pending;
         g->pending = 0;
         g->s.completed = seq;
-        if ((gpu_app(g) && g->share.owner[GPU_APP].failed ? tvk_failed : tvk_completed)(&g->core, g->ref, seq)) return gpu_fault(g, IB_GET);
+        if ((gpu_app(g) && g->share.owner[gpu_role(g)].failed ? tvk_failed : tvk_completed)(&g->core, g->ref, seq)) return gpu_fault(g, IB_GET);
     }
     return g->s.lost ? -1 : 0;
 }

@@ -71,9 +71,10 @@ static void IOFree(void*,size_t){--allocated;}
 void *operator new(size_t n){return IOMalloc(n);}
 void operator delete(void *p) noexcept {IOFree(p,0);}
 // "tvkdirect" and "tvkdesktop" share k[3]=='d'; k[4] separates them.
-static int videoArg, idleArg;
+static int videoArg, idleArg, playerArg;
 static bool PE_parse_boot_argn(const char *k,int *v,unsigned){
     if(k[3]=='i' && k[4]=='d') { *v=idleArg; return idleArg!=0; }
+    if(k[3]=='p' && k[4]=='l') { *v=playerArg; return playerArg!=0; }
     if(k[3]=='v') { *v=videoArg; return videoArg!=0; }
     if(k[3]=='s' && k[4]=='h') { *v=shareArg; return true; }
     if(k[3]=='w') { *v=wakeArg; return wakeArg!=0; }

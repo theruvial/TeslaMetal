@@ -65,7 +65,9 @@ struct gpu_io {
  void (*delay)(void*,uint32_t); /* us */
  int (*safe)(void*); /* 0 safe */
 };
-enum { GPU_DESKTOP, GPU_APP, GPU_OWNERS };
+/* The player's place is for our own video programs, beside an app that keeps the chip while it is open (2027-01-01).
+ * It exists only when share.owners is 3. */
+enum { GPU_DESKTOP, GPU_APP, GPU_PLAYER, GPU_OWNERS };
 struct gpu_owner {
     uint32_t id, initialized, count, rebind, failed, resets;
     uint64_t ref, submitted, completed;
@@ -88,6 +90,7 @@ static inline int gpu_hold_app(uint64_t now,uint64_t asked,uint64_t quiet,unsign
 struct gpu_dispatch {
     struct gpu_owner owner[GPU_OWNERS];
     uint32_t mode, sleeping, stride;
+    uint32_t owners; /* places in use, 2 or 3. Set before gpu_share_enable; 0 means 2 */
     uint32_t refused, held_objects, held_arena; /* why the app got nothing: 1 objects, 2 imports, 3 its share, 4 system */
 };
 
@@ -149,9 +152,14 @@ int gpu_depart(struct gpu *,unsigned);
 int gpu_power(struct gpu *,uint32_t *,int);
 int gpu_shared_request(struct gpu *,uint32_t,const void *,size_t,void *,size_t);
 int gpu_finish_mapping(struct gpu *,uint64_t);
-static inline int gpu_app(const struct gpu *g) {
- return g->share.mode && g->s.active && g->s.active == g->share.owner[GPU_APP].id;
+/* Whose turn it is. Nobody's counts as the desktop's. */
+static inline unsigned gpu_role(const struct gpu *g) {
+ for (unsigned i = GPU_APP; g->share.mode && g->s.active && i < GPU_OWNERS; i++)
+  if (g->s.active == g->share.owner[i].id) return i;
+ return GPU_DESKTOP;
 }
+/* Anyone but the desktop. */
+static inline int gpu_app(const struct gpu *g) { return gpu_role(g) != GPU_DESKTOP; }
 static inline uint32_t gpu_scatter_base(const struct gpu *g) {
  return g->limit > GPU_96_END ? GPU_HIGH_SCATTER : GPU_SCATTER;
 }
