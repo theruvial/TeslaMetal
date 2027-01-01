@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
 # Install the video-engine firmware start-up step. Dry run unless --apply.
 # Never reboots, never changes boot arguments, never stops the engines.
 # Firmware is NVIDIA's and is never in this repository: FIRMWARE_FOLDER is a

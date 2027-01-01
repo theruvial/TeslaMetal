@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
 # Turn the video firmware start-up step off, or remove it. Dry run unless --apply.
 # This never stops already-running engines and never changes boot arguments:
 # loaded firmware stays loaded until restart or a root stop.

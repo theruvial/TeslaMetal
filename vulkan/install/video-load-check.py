@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Exercise disposable copies of the video firmware scripts. No real firmware, no macOS tools."""
 from pathlib import Path
 import os

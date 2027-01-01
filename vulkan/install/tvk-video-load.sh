@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
 # Root start-up step for the video engines. Installed as /Library/TVK/tvk-video-load.sh
 # and run by the local.tvk.video LaunchDaemon. It only asks the loader to hand the
 # engine firmware to TVKGPU; it does not touch the desktop start path.
