@@ -1220,6 +1220,24 @@ extern "C" __declspec(dllexport) int check(){
         wakeArg=0;
         for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
     }
+    { // A sleep that did not take the chip's power: the display word is set once, not again on every later request.
+        static uint32_t before[0x400000];
+        for (unsigned i=0;i<0x400000;++i) before[i]=regs[i];
+        recoveryArg=1; wakeArg=1; regs[0x1540/4]=0xf7030003;
+        s=new TVKGPU;
+        CHECK(s->start(&pci));
+        const unsigned word=(0x700000+(TVKRelight::Word&0xffff))/4;
+        goSleep(s);
+        CHECK(regs[word]==TVKRelight::Busy);
+        s->setPowerState(1,nullptr);
+        CHECK(!s->woke && regs[word]!=TVKRelight::Busy);
+        regs[word]=0x1234;
+        s->resume(); // what every request does
+        CHECK(regs[word]==0x1234);
+        s->stop(&pci); s->release();
+        wakeArg=0;
+        for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
+    }
     { // Nothing is written back unless it was saved going down, and only a cold chip counts as cold.
         static struct Chip { // a register file; reading `bad` raises the bus fault, as a dead address does
             uint32_t at[1024]={}, v[1024]={}, bad=0, writes=0, faults=0; unsigned n=0; bool fetched=false;

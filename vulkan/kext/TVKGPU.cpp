@@ -1310,8 +1310,12 @@ void TVKGPU::resume() {
         wakeState.restore(io, wakeSay);
         cold = true;
         woke = true;
-    } else if (wakeSwitch && wakeState.saved)
+    } else if (wakeSwitch && wakeState.saved) {
         TVKRelight::tell(io, TVKRelight::inUse(io)); // it never lost its power
+        // Done with what was saved, or every request would set the word again until the next cold wake
+        // (review 2027-01-01). The next sleep saves anew.
+        wakeState.saved = false;
+    }
     if (!parked) {
         // It slept while the chip was not up, or lost: park() left early and there is nothing to bring back. The
         // registers of a cold chip were still put back above, so the panel and the two flags need their wake too.
