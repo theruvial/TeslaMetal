@@ -209,6 +209,13 @@ class Timers(unittest.TestCase):
         self.assertIn("if (tvkScanService == this) tvkScanService = nullptr;", before)
 
 
+class Pipes(unittest.TestCase):
+    def test_a_pipe_the_family_refused_is_not_kept_as_the_first(self):
+        init = body("kext/Display.cpp", "bool TVKDisplayPipe::init(")
+        after = init[init.index("IOAccelLegacyDisplayPipe::init(accel, machine, fb, at);"):]
+        self.assertIn("if (!ok && tvkFirstPipe == this) tvkFirstPipe = nullptr;", after)
+
+
 class Switches(unittest.TestCase):
     def test_a_failed_return_to_the_firmware_picture_is_tried_again(self):
         text = (ROOT/"kext/Present.inc").read_text()
