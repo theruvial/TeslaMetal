@@ -1,6 +1,6 @@
 /* Run the production draw encoder with CPU-only objects. No shader compiler or chip. */
 #include "../tvk_private.h"
-#define tvk_cond_pausa(...) abort()
+#define tvk_cond_pausa(...) ((void)0) /* no conditional rendering here; a blit or resolve pauses it since 2027-01-01 */
 #define tvk_resolve(...) abort()
 #define tvk_zs_guardar(...) (abort(),0)
 #define tvk_zs_restaurar(...) abort()
@@ -67,7 +67,7 @@ static void setup(void){
    d->vi=&cmd.dyn_vi;cmd.dyn_vi.attributes_valid=3;
    cmd.dyn_vi.attributes[1].offset=16;d->vi_binding_strides[0]=32;
    cmd.gfx.vb[0].bo=&bo;cmd.gfx.vb[0].addr=0x10000;cmd.gfx.vb[0].size=4096;
-   cmd.gfx.ib.bo=&bo;cmd.gfx.ib.size=2;
+   bo.size=4096;cmd.gfx.ib.bo=&bo;cmd.gfx.ib.size=2;
    d->ia.primitive_topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
    d->vp.viewport_count=d->vp.scissor_count=1;
    d->vp.viewports[0]=(VkViewport){0,800,1280,-800,0,1};

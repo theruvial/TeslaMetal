@@ -21,7 +21,7 @@ The kernel extension checks requests and memory pages. It does **not** check the
 
 This is kext **1.3.60** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2027-01-01).
 
-**1.3.60 hasn't run on a Mac yet.** New in it: the panel stays dark during a dark wake, `tvkaccelpipe=1` no longer crashes at the start, visibility queries outlive a borrowed command, shaders with too many inputs or outputs are refused, and a submit can't lose a buffer's mapping to another thread.
+**1.3.60 hasn't run on a Mac yet.** New in it: the panel stays dark during a dark wake, `tvkaccelpipe=1` no longer crashes at the start, visibility queries outlive a borrowed command, shaders with too many inputs or outputs are refused, a submit can't lose a buffer's mapping to another thread, indices and indirect arguments are read only inside their buffers, the video engines come back when the chip starts again, and a wake is finished even if the chip wasn't running at the sleep.
 
 **1.3.59 has run on the test Mac for a short time** (2027-01-01): the desktop, hardware decoding, display off and on, a 720p60 player on the chip beside an open browser (50 to 54 pictures a second and once 41, against 55 alone), each of the two killed while drawing, and a sleep of over two hours that included a dark wake. New in it since 1.3.53: `tvkplayer=1`, the chip's video decoder comes back by itself after a sleep, WindowServer can keep a playing video's pictures registered with the chip (`keep-imports`, not tried on a Mac yet), and a program asks again when another one has the chip. Don't use 1.3.56: if the decoder was on when the Mac fell asleep, the chip didn't come back. macOS refused to load 1.3.57.
 

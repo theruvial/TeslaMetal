@@ -49,6 +49,8 @@ static thread_call_t thread_call_allocate(thread_call_fn f, void *a) { calls[cal
 static void thread_call_enter_delayed(thread_call_t c, uint64_t when) { ++c->entered; c->when = when; }
 static int cancelled;
 static void thread_call_cancel(thread_call_t) { ++cancelled; }
+static void thread_call_cancel_wait(thread_call_t) { ++cancelled; }
+static void thread_call_free(thread_call_t) {}
 
 alignas(16) static char pool[1 << 20]; static size_t used;
 static void *IOMalloc(size_t n) { void *p = pool + used; used += (n + 15) & ~size_t(15); if (used > sizeof pool) __builtin_trap(); return p; }
