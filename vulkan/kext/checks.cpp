@@ -1159,6 +1159,10 @@ extern "C" __declspec(dllexport) int check(){
         CHECK(io.reg(0x100e10)==0xaf000 && io.reg(0xe820)==0x01010015 && io.reg(0xe824)==0x12345);
         CHECK(io.reg(0x4120)==0x001c3021 && io.reg(0x4160)==0x3e063121);
         CHECK(io.reg(0x4194)==0x77); // could not be read going down, so never written
+        // Asleep with the video engines still on (2027-01-01 13:16, 1.3.56): written back like that, the chip was refused.
+        io.reg(0x200)=0xc5f3b113; io.reg(0x100e10)=0xaf000; w.save(io,say);
+        io.reg(0x200)=0xc0110111; io.reg(0x100e10)=0; w.restore(io,say);
+        CHECK(io.reg(0x200)==0xc0912111);
         { // The picture: the saved methods are sent again, the supervisor answered, the panel script run.
             static uint8_t rom[512];
             static struct Engine { // Chip plus a display engine that walks the three supervisor stages

@@ -15,6 +15,7 @@ mutants = [
  ('logout while waiting', 'kext/TVKGPU.cpp', 'waited && !admitted()', 'waited && !dev'),
  ('anyone may replay a wake', 'kext/TVKGPU.cpp', 'if (kauth_cred_getuid(kauth_cred_get()) || !TVKGPUClient::privileged(current_task(), false, false))', 'if (0)'),
  ('a dark wake forgets the sleep', 'kext/TVKGPU.cpp', 'IOLog("TVKGPU: power back\\n");', 'going = false;'),
+ ('asleep with video on', 'kext/Wake.h', ' & ~0x05428002u', ''),
  ('no video after a sleep', 'kext/TVKGPU.cpp', '        reloadVideo();\n        IOLog(', '        IOLog('),
  ('no video after a sleep with sharing', 'kext/TVKGPU.cpp', '        reloadVideo();\n        if (deferredApp)', '        if (deferredApp)'),
  ('video comes back though switched off', 'kext/TVKGPU.cpp', 'if (!rc) dev->keepVideo(nullptr);', ''),
