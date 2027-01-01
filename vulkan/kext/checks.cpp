@@ -1205,7 +1205,9 @@ extern "C" __declspec(dllexport) int check(){
         CHECK(w.cold(io));
         io.reg(0x140)=1; io.reg(0x2140)=0xbfffffff; // a cold chip's masks can hold anything
         io.reg(0x610010)=0;
+        io.reg(0x61c084)=0x40000412; // the firmware lights the panel fully
         w.restore(io,say);
+        CHECK(io.reg(0x61c084)==1u<<31); // it was dark going down: 0 has to be applied too (a dark wake lit it, 2027-01-01)
         CHECK(io.reg(0x610010)==1); // the display's memory exactly as it was, without nouveau's 8
         CHECK(!io.reg(0x140) && !io.reg(0x2140) && !io.fetched);
         CHECK(io.reg(0x200)==0xc0912111); // what gpu_preflight asks for
