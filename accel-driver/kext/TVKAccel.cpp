@@ -193,6 +193,9 @@ public:
             tvkPanelPower(true);
             return kIOReturnSuccess;
         }
+        // Steps 22 to 24 draw over the first present picture and switch the screen without flipLock. Not with tvkflip=1,
+        // where that picture may be the one on the screen (review 2027-01-01).
+        if (step >= 22 && step < 25 && tvkPresentMode) return kIOReturnBusy;
         if (step >= 20 && step < 25) return flip.step(step, OSDynamicCast(IOPCIDevice, card));
         if (!machine || !machine->getFramebufferCount()) return kIOReturnNotReady;
         IOLog("TVKAccel poke %u\n", step);

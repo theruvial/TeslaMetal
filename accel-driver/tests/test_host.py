@@ -217,6 +217,12 @@ class Pipes(unittest.TestCase):
 
 
 class Switches(unittest.TestCase):
+    def test_the_root_picture_tests_are_refused_while_pictures_are_switched(self):
+        poke = body("kext/TVKAccel.cpp", "IOReturn pokeMachine(unsigned step)")
+        refusal = "if (step >= 22 && step < 25 && tvkPresentMode) return kIOReturnBusy;"
+        self.assertIn(refusal, poke)
+        self.assertLess(poke.index(refusal), poke.index("flip.step("))
+
     def test_a_failed_return_to_the_firmware_picture_is_tried_again(self):
         text = (ROOT/"kext/Present.inc").read_text()
         work = text[text.index("static void flipWork("):text.index("static void switchTo(")]
