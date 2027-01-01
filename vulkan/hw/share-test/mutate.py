@@ -29,7 +29,7 @@ mutants=[
  ('media object cap',dispatch,'role==MEDIA ? MEDIA_OBJECTS :','0 ? MEDIA_OBJECTS :'),
  ('media graphics channel',dispatch,'if (o[i].oclass!=TVK_CLASS_MSVLD','if (0 && o[i].oclass!=TVK_CLASS_MSVLD'),
  ('media imports',dispatch,'if (role==MEDIA && h->op==TVK_OP_IMPORT) return TVK_E_PERM;','/* missing */'),
- ('media takes the desktop fifth',dispatch,'uint64_t keep=g->core.config.vram_size/5;','uint64_t keep=0;'),
+ ('media takes the desktop fifth',dispatch,'if (keep>8ull<<20) keep=8ull<<20;','keep=0;'),
  ('pool keeps third bank',dispatch,'pool=g->limit-GPU_BASE-OWNERS*stride','pool=g->limit-GPU_BASE-2*stride'),
  ('depart keeps third bank',dispatch,'i<(OWNERS*d->stride-(1u<<20))>>18; ++i) g->occupied[i]=0','i<(2*d->stride-(1u<<20))>>18; ++i) g->occupied[i]=0'),
  ('priority inversion','include/tvk_hw.h','app ? streak<8 : streak>=8','app ? streak>=8 : streak<8'),

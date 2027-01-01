@@ -56,10 +56,14 @@ static uint64_t app_room(struct gpu *g,uint64_t spare) {
     return most<third ? third : most>2*third+spare ? 2*third+spare : most&~65535ull;
 }
 static uint64_t app_arena(struct gpu *g) { return app_room(g,0); }
-/* The media process may not take the desktop's fifth either: under memory
- * pressure decoding refuses instead of squeezing the desktop. */
+/* The media process leaves the desktop room too, but a fifth of the pool
+ * (35 MiB of a 175 MiB pool) refused the decoder's first 1 MiB buffer
+ * with 32 MiB free and the desktop holding 143 MiB (2027-01-01): the decoder's arena
+ * working set is small and fixed, and the desktop can move pictures out.
+ * Keep the fifth on small pools, 8 MiB at most. */
 static int media_fits(struct gpu *g,uint64_t held,uint64_t charge) {
     uint64_t keep=g->core.config.vram_size/5;
+    if (keep>8ull<<20) keep=8ull<<20;
     return held<MEDIA_ARENA && charge<=MEDIA_ARENA-held &&
            charge+keep<=gpu_arena_free(g);
 }
