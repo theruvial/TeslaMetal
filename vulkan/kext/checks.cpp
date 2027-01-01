@@ -917,6 +917,13 @@ extern "C" __declspec(dllexport) int check(){
             taken[k]=true;
         }
     }
+    // Every block height that is let through keeps the looks inside the picture; the register's larger ones do not.
+    for (unsigned h=0;h<=5;++h) {
+        CHECK(tvkStorageFits(0x8000|h));
+        for (unsigned i=0;i<TVK_LOOKS;++i)
+            CHECK(tvkBlockAt(tvkLookX(i),tvkLookY(i),h)+4<=TVK_CONSOLE_BYTES);
+    }
+    for (unsigned h=6;h<16;++h) CHECK(!tvkStorageFits(0x8000|h));
     // Through the card's window the pixels must be the ones in stolen memory.
     pci.bar1.address=windowBar; pci.bar1.n=0x10000000;
     console.v_baseAddr=windowBar+0x10000;
