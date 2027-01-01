@@ -320,6 +320,17 @@ static void video_cannot_be_switched_off_under_a_running_batch(void) {
     CHECK(gpu_video_stop(&g) != 0 && g.video_mc);
 }
 
+static void a_recoverable_fault_in_a_video_batch_reaches_the_reset(void) {
+    running(1); g.recover = 1;
+    CHECK(open_channel(video_objects, 3) == 0);
+    CHECK(submit() == 0);
+    reg[0x400100 / 4] = 0x200000; reg[0x400108 / 4] = 0x40; /* a memory trap, which gpu_poll recovers from */
+    gpu_poll(&g);
+    /* The engines no longer stand in the way of the reset. This register model does not hold all the state the
+     * reset itself checks, so whether it then succeeds is the sharing test's subject, not this one's. */
+    CHECK(g.s.reason == 0x400100 && !g.video_mc);
+}
+
 int main(void) {
     a_video_channel_binds_three_engines();
     video_and_graphics_do_not_mix_on_a_channel();
@@ -332,6 +343,7 @@ int main(void) {
     a_batch_is_not_done_while_an_engine_is_busy();
     a_hung_engine_costs_an_app_only_its_video();
     video_cannot_be_switched_off_under_a_running_batch();
+    a_recoverable_fault_in_a_video_batch_reaches_the_reset();
     a_hung_engine_that_stalls_the_queue_goes_to_the_reset_path();
     graphics_shutdown_turns_video_off_first();
     recovery_turns_video_off_before_it_checks_the_chip();
