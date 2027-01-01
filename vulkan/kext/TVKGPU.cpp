@@ -1954,7 +1954,8 @@ int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
         (void)used; (void)images; // stand-in IOLog discards arguments
         IOLog("TVKGPU: create rc=%d arena_used_KiB=%u largest_free_KiB=%u tiled=%u\n",
               rc, used*4, largest*4, images);
-        if (rc==TVK_E_QUOTA && g->share.refused)
+        // A shorter request has no fields to print: they would be read past its end (review 2027-01-01).
+        if (rc==TVK_E_QUOTA && g->share.refused && n==sizeof(tvk_buffer_create_req))
             IOLog("TVKGPU: app refused %llu KiB (domain %u kind %x), limit %u (1 objects 2 imports 3 its share 4 system), holds %u objects %u KiB\n",
                   ((const tvk_buffer_create_req *)q)->size>>10, ((const tvk_buffer_create_req *)q)->domain,
                   ((const tvk_buffer_create_req *)q)->kind, g->share.refused, g->share.held_objects, g->share.held_arena);
