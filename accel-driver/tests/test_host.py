@@ -152,6 +152,13 @@ class Locks(unittest.TestCase):
         text = body("kext/Surface.cpp", "void didSubmitSwap(")
         self.assertLess(text.index("tvkPaintStroke("), text.index("tvkShow(capture)"))
 
+    def test_the_panel_light_is_taken_over_only_with_the_display_registers_open(self):
+        text = (ROOT/"kext/Display.cpp").read_text()
+        connect = text[text.index("void tvkPointerConnect("):text.index("static void panelTaken(")]
+        self.assertIn("const bool can = on && panelCall && screenSwitch.bar;", connect)
+        self.assertNotIn("on && panelCall ?", connect)
+        self.assertEqual(connect.count("can ? reinterpret_cast<void *>(&tvkPanel"), 2)
+
     def test_only_root_can_read_the_panel(self):
         text = body("kext/TVKAccel.cpp", "IOReturn setProperties(")
         self.assertLess(text.index("kIOClientPrivilegeAdministrator"), text.index("tvkPhoto("))
