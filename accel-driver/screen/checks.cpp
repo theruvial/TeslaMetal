@@ -17,8 +17,9 @@ static int lit = 1;
 static void setLight(bool on) { lit = on; }
 static uint32_t applied = 9999;
 static void setSlider(uint32_t v) { applied = v; }
-static struct { int tables, none; uint32_t blue; } coloured;
-static void setColour(const uint16_t *t) { if (t) { ++coloured.tables; coloured.blue = t[255 * 4 + 2]; } else ++coloured.none; }
+static struct { int tables, none, unlocked; uint32_t blue; } coloured;
+// The table must be handed over under the driver's one lock, so that it cannot change half way.
+static void setColour(const uint16_t *t) { coloured.unlocked += !IOLockAlloc()->held; if (t) { ++coloured.tables; coloured.blue = t[255 * 4 + 2]; } else ++coloured.none; }
 static void sinkMove(int x, int y, bool visible) { sunk.x = x; sunk.y = y; sunk.visible = visible; }
 
 static IOPCIDevice card; static IOService nub; static OSNumber dependent, head; static OSData edidData;
@@ -120,6 +121,7 @@ extern "C" __declspec(dllexport) int check() {
     CHECK(s.setGammaTable(3, 256, 11, warm) == 0 && !coloured.tables);
     CHECK(s.callPlatformFunction(&colourName, false, reinterpret_cast<void *>(&setColour), nullptr, nullptr, nullptr) == 0);
     CHECK(coloured.tables == 1 && coloured.blue == 1023u << 3);
+    CHECK(!coloured.unlocked);
     CHECK(s.setGammaTable(3, 256, 11, black, false) == 0 && coloured.tables == 1 && !coloured.none);
     for (unsigned c = 0; c < 3; ++c) for (unsigned i = 0; i < 256; ++i) warm[c * 256 + i] = uint16_t((i * 257) >> 5);
     CHECK(s.setGammaTable(3, 256, 11, warm) == 0 && coloured.tables == 1 && coloured.none == 1);
