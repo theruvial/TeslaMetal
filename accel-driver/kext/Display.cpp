@@ -1393,7 +1393,9 @@ IOAccelMemory *TVKDisplayPipe::initFramebufferResource(unsigned int at, IOAccelR
     // nullptr is the family's own default: it gets no memory object for the
     // screen. The swap worker copies the locked picture.
     tvkStartSee();
-    if ((!scanning() && !__atomic_load_n(&tvkGive, __ATOMIC_ACQUIRE)) || at || index || !resource) {
+    // frames.lock exists only at tvkaccelpipe=2 (tvkFramesStart). Since tvkGive defaults to 1 the first test no longer
+    // stops level 1, and IOLockLock(nullptr) is a panic (review 2027-01-01).
+    if ((!scanning() && !__atomic_load_n(&tvkGive, __ATOMIC_ACQUIRE)) || at || index || !resource || !frames.lock) {
         PIPELOG("framebuffer resource %u asked for, none given", at);
         return nullptr;
     }

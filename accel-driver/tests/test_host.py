@@ -75,6 +75,15 @@ class Screen(unittest.TestCase):
         self.assertLess(text.index("if (screenAt) { address() = screenAt; return true; }"),
                         text.index("backing = IOBufferMemoryDescriptor::inTaskWithOptions"))
 
+    def test_the_screen_resource_is_refused_while_the_frame_lock_does_not_exist(self):
+        # The lock is made only at tvkaccelpipe=2; at level 1 the family's request met IOLockLock(nullptr).
+        start = body("kext/Display.cpp", "bool tvkFramesStart(")
+        self.assertLess(start.index("if (tvkPipeLevel != 2) return true;"), start.index("frames.lock = IOLockAlloc()"))
+        ask = body("kext/Display.cpp", "IOAccelMemory *TVKDisplayPipe::initFramebufferResource(")
+        refusal = ask[:ask.index("return nullptr;")]
+        self.assertIn("!frames.lock", refusal)
+        self.assertLess(ask.index("return nullptr;"), ask.index("IOLockLock(frames.lock)"))
+
     def test_staged_screen_pictures_hold_back_scheduling_only_under_tvkscan(self):
         boot = body("kext/TVKAccel.cpp", "bool start(IOService *provider) override")
         self.assertIn('__atomic_load_n(&tvkScan, __ATOMIC_ACQUIRE)) setProperty("TVKPanelStore", true)', boot)
