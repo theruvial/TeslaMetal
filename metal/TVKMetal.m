@@ -2483,8 +2483,10 @@ SLOTS(Fragment,fragment)
     if(([a isKindOfClass:[TVTexture class]]&&a->scale)||([b isKindOfClass:[TVTexture class]]&&b->scale)){
         [cmd fail:@"texture blit on reduced IOSurface"];return;
     }
+    // One image may be both ends, but not one level and slice of it: those could overlap (review 2027-01-01).
     VALIDATE(region(a,o,n,sl,ss)&&region(b,d,n,dl,ds)&&a->pixel==b->pixel&&
-             a->image!=b->image&&trackSurface(cmd,a,NO)&&trackSurface(cmd,b,YES));
+             (a->image!=b->image||a->level+sl!=b->level+dl||a->slice+ss!=b->slice+ds)&&
+             trackSurface(cmd,a,NO)&&trackSurface(cmd,b,YES));
     [cmd->keep addObject:a];[cmd->keep addObject:b];name(cmd,(TVResource *)a);name(cmd,(TVResource *)b);barrier(cmd->cb);
     NOTE(cmd," image %lux%lu",(unsigned long)n.width,(unsigned long)n.height);
     vkCmdCopyImage(cmd->cb,a->image,VK_IMAGE_LAYOUT_GENERAL,b->image,VK_IMAGE_LAYOUT_GENERAL,1,&(VkImageCopy){

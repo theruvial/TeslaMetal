@@ -14,6 +14,10 @@ class Lows(unittest.TestCase):
         begin = read('Pass.inc')
         self.assertIn('e->targets[j]==t->image&&e->attached[j]->level==t->level&&e->attached[j]->slice==t->slice', begin)
 
+    def test_a_texture_copy_may_go_between_two_subresources_of_one_image(self):
+        layer = read('TVKMetal.m')
+        self.assertIn('(a->image!=b->image||a->level+sl!=b->level+dl||a->slice+ss!=b->slice+ds)&&', layer)
+
 
 if __name__ == '__main__':
     unittest.main()
