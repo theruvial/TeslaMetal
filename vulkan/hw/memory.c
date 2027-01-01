@@ -601,8 +601,12 @@ static int move_in(struct gpu *g, uint64_t cookie)
     g->moving = 0;
     rec->sys = 0;
     int rc = gpu_tlb(g);
+    /* A failed invalidate leaves the device lost, and the chip may still hold a translation to these pages. They stay
+     * wired and are never handed back, as system_release and move_release keep theirs. This path unwired them whatever
+     * the result (review 2027-01-01). */
+    if (rc) return rc;
     if (g->unwire(src)) g->system_lost = 1;
-    return rc;
+    return 0;
 }
 
 int gpu_relocate(void *ctx, uint32_t client, uint64_t cookie, int to_system,
