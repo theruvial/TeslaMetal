@@ -38,6 +38,8 @@ for script in [Path('build-on-mac.sh'),*Path('.').glob('*/build.sh'),Path('raw/r
     bash=Path('C:/Program Files/Git/bin/bash.exe')
     if bash.exists():
         subprocess.run([bash,'--noprofile','--norc','-n',script.as_posix()],check=True)
+    else:
+        print('SKIPPED: shell syntax of',script.as_posix(),'(no bash at',str(bash)+')',flush=True)
 def run(*args):
     print('Running',*args,flush=True)
     subprocess.run([sys.executable,'-B',*args],check=True,timeout=240)
