@@ -45,7 +45,7 @@ What the private build of this code did on the test Mac:
 - A program that reads or writes outside its memory now loses only its own work. The chip is reset under it and the desktop keeps running (tested on the chip, 2026-12-31).
 - Video in a browser draws faster: the memory behind each picture is reused. One 720p60 clip went from 28 to 39 to 47 pictures a second on the display.
 - 3D textures and counting visibility queries work in the Metal layer.
-- **The chip decodes H.264 video**, with firmware you fetch yourself ([Video decoder](#video-decoder)). Every picture we compared, up to 1920x1080, was identical to ffmpeg's. With `system,overlap`, 720p ran at about 82 pictures a second and an upscaled 1080p clip at about 43. That is about twice as fast as 1.3.38. No app uses it yet, only our test program.
+- **The chip decodes H.264 video**, with firmware you fetch yourself ([Video decoder](#video-decoder)). Every picture we compared, up to 1920x1080, was identical to ffmpeg's. With `system,overlap`, 720p ran at about 82 pictures a second and an upscaled 1080p clip at about 43. That is about twice as fast as 1.3.38. [TeslaTube](https://github.com/theruvial/TeslaTube), our YouTube player, uses it too. It played 720p60 at about 51 pictures a second beside the desktop.
 - With `tvkhold=2` a busy program slows the desktop less. A moving blurred window beside one ran at about 57 pictures a second, up from 40. The other program got about 40% less done.
 - The Metal layer now takes BC1 to BC7 compressed pictures, 4x multisampling and more pixel formats.
 - The Metal layer and the translator understand more of what macOS's own OpenGL sends: whole-number pixel formats, swizzled views, combined depth and stencil, and pictures turned over. **OpenGL itself is not in this copy**, because the bridge to it is under another licence (GPL-3.0).
@@ -197,7 +197,9 @@ sudo ./tvk-metal-video decode "$HOME/tvk-firmware" clip.h264 - 600 0 system,over
 
 The second line is the fast way. The `0` means no fixed rate. `system` puts the pictures in normal memory, `overlap` starts the next picture early, and `split` times each engine by itself.
 
-Tried so far: four progressive H.264 clips from 400x300 to 1920x1080. Interlaced video and other codecs are not.
+To watch YouTube this way, see [TeslaTube](https://github.com/theruvial/TeslaTube).
+
+Tried so far with the test program: four progressive H.264 clips from 400x300 to 1920x1080. Interlaced video and other codecs are not.
 
 ## Experimental switches
 
