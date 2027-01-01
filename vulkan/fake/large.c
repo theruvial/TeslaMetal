@@ -43,6 +43,9 @@ static uint32_t *tvk_cmd_space(struct tvk_cmd_buffer *c,unsigned n) {
    assert(c->cmds.n<=ARRAY_N(c->cmds.data));
    return c->cmds.data+c->cmds.n-n;
 }
+#include "../driver/tvk_borrow.h"
+/* The locks are empty here, so tvk_bo_borrow and tvk_bo_return do not use their device. */
+#pragma clang diagnostic ignored "-Wunused-parameter"
 #include "submit.inc"
 /* As in checks/sync.c, model the Mesa loss sink. No external waits or signals. */
 #define VK_TIMEOUT 2

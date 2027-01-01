@@ -33,6 +33,7 @@ struct tvk_device {
    int code_lock;
    uint32_t ring_used, bda_count;
    int bda_lock;
+   int map_lock;
    bool run_global, run_global_write, restoring, published;
 };
 struct tvk_device_memory { struct tvk_bo bo; };
@@ -130,6 +131,7 @@ int tvk_bo_wait(tvk_dev_t fd, struct tvk_bo *bo, bool write, bool no_block)
    if (recover && waited == 1) return TVK_BATCH_FAILED;
    return fail_wait ? -EIO : 0;
 }
+#include "../tvk_borrow.h"
 #include "queue.inc"
 static int tvk_run_cmd(struct tvk_device *dev, struct tvk_cmd_buffer *cmd)
 {

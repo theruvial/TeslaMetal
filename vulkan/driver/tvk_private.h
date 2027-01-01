@@ -256,6 +256,7 @@ struct tvk_device {
    /* bufferDeviceAddress: las memorias con dirección (van en los envíos que usan la memoria global, porque el shader
     * puede llegar a cualquiera) y la TIC RGBA32UI de [0, 2 GiB) para leerla en los shaders gráficos */
    simple_mtx_t bda_lock;
+   simple_mtx_t map_lock;     /* app map/unmap against a submit's borrowed mapping (tvk_borrow.h) */
    struct list_head bda;
    uint32_t bda_count;
    bool run_global, run_global_write;
