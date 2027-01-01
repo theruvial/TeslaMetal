@@ -66,6 +66,8 @@ struct tvk_bo {
    bool scattered;
    bool gpu_written;     /* once a command buffer names it for a GPU write; never cleared (atomic) */
    const void *host;     /* imported memory: the owner's pointer. It has no second mapping. */
+   uint16_t borrows;     /* submits reading through map right now (driver/tvk_borrow.h, under the device's map_lock) */
+   bool borrowed_map;    /* the mapping belongs to those readers, not to the app: the last one removes it */
 };
 
 /* Optional private Metal entry point. Only BO-relative offsets cross TVK1. */

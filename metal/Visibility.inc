@@ -25,7 +25,9 @@
         VALIDATE(!vkCreateQueryPool(gpu,&(VkQueryPoolCreateInfo){.sType=VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
             .queryType=VK_QUERY_TYPE_OCCLUSION,.queryCount=TVPoolQueries},NULL,&p->pool));
         if(!pools)pools=[NSMutableArray array];
-        [pools addObject:p];[cmd->keep addObject:p];
+        // A borrowed command (unretained references) has no keep list; its own objects go in inlineData, as in
+        // Pass.inc. Otherwise the pool died with the encoder, before the recorded queries ran (review 2027-01-01).
+        [pools addObject:p];[(cmd->inlineData?:cmd->keep) addObject:p];
     }
     [offsets appendBytes:&at length:8];
     vkCmdBeginQuery(cmd->cb,((TVQueries *)pools.lastObject)->pool,i%TVPoolQueries,0);
