@@ -132,6 +132,7 @@ int tvk_bo_wait(tvk_dev_t fd, struct tvk_bo *bo, bool write, bool no_block)
    return fail_wait ? -EIO : 0;
 }
 #include "../tvk_borrow.h"
+#include "../tvk_inside.h"
 #include "queue.inc"
 static int tvk_run_cmd(struct tvk_device *dev, struct tvk_cmd_buffer *cmd)
 {

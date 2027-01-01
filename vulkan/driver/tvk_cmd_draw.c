@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "tvk_private.h"
+#include "tvk_inside.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1425,6 +1426,17 @@ tvk_emit_draw(struct tvk_cmd_buffer *cmd, const struct tvk_draw *d)
 {
    if (!d->count || !d->instances)
       return;
+   /* Indices are copied by the processor at submit: only those inside the buffer are drawn (tvk_inside.h). The
+    * same arithmetic as tvk_emit_draw_view, in 64 bits so that a huge first index cannot wrap back inside. */
+   struct tvk_draw inside;
+   if (d->indexed) {
+      const uint64_t start = (uint64_t)d->first + ((d->ib_offset & 3) >> (d->isz >> 1));
+      inside = *d;
+      inside.count = d->ib_bo ? tvk_indices_inside(d->ib_bo->size, d->ib_offset & ~3ull, d->isz, start, d->count) : 0;
+      if (!inside.count)
+         return;
+      d = &inside;
+   }
    if (!d->view_mask) {
       tvk_emit_draw_view(cmd, d, 0);
       return;

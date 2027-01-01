@@ -5,6 +5,7 @@
 #include "tvk_private.h"
 #include "tvk_present.h"
 #include "tvk_borrow.h"
+#include "tvk_inside.h"
 
 #include <sys/mman.h>
 
@@ -555,7 +556,8 @@ tvk_run_indirect(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struc
    util_dynarray_init(&tmp->ibs, NULL);
    if (ind->kind == TVK_IND_BYTE_COUNT) {
       /* DrawIndirectByteCount: los vértices que escribió el transform feedback */
-      const uint32_t v = *(const uint32_t *)((const char *)bo->map + ind->offset);
+      const uint32_t v = tvk_records_inside(bo->size, ind->offset, 0, 1, 1) ?
+                         *(const uint32_t *)((const char *)bo->map + ind->offset) : 0;
       struct tvk_draw d = ind->draw;
       d.count = v > ind->count ? (v - ind->count) / ind->stride : 0;
       tvk_emit_draw(tmp, &d);
@@ -573,9 +575,14 @@ tvk_run_indirect(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struc
          free(tmp);
          goto out;
       }
-      count = MIN2(count, *(const uint32_t *)((const char *)cbo->map + ind->count_offset));
+      /* a count that lies outside its buffer draws nothing */
+      count = tvk_records_inside(cbo->size, ind->count_offset, 0, 1, 1) ?
+              MIN2(count, *(const uint32_t *)((const char *)cbo->map + ind->count_offset)) : 0;
       tvk_bo_return(dev, cbo);
    }
+   /* Only the argument records that lie inside the buffer are read (tvk_inside.h): 3 words for a dispatch, 5 for an
+    * indexed draw, 4 for a plain one. */
+   count = tvk_records_inside(bo->size, ind->offset, ind->stride, ind->dispatch ? 3 : ind->draw.indexed ? 5 : 4, count);
    for (uint32_t k = 0; k < count; k++) {
       const uint32_t *a = (const uint32_t *)((const char *)bo->map + ind->offset + (uint64_t)k * ind->stride);
       if (ind->dispatch) {
