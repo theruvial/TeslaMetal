@@ -898,6 +898,18 @@ tvk_deref_unit(const struct tvk_slot_map *map, nir_src src, const int16_t units[
    const int k = tvk_map_idx(map, set, binding);
    int unit = k >= 0 ? units[set][k] : -1;
    r.unit = unit < 0 ? 0 : unit + elem;
+   /* The layout holds more textures, samplers or images than this stage has units: tvk_build_slots stopped at the
+    * table's end, and this one has no unit. Its number used to go on as it was, past the table, and was used as an
+    * index into it later. Now it reads unit 0, like a binding that does not exist, and says so: the picture is
+    * wrong either way, but nothing is read outside the table (review 2027-01-01). Not refused: a program that draws
+    * with one wrong texture is worth more than one that gets no pipeline. A few lines per process are enough. */
+   if (unit >= 0 && r.unit >= max) {
+      static int told;
+      if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 8)
+         tvk_report("shader uses set %u binding %u element %u, but only %u units exist: it reads unit 0",
+                    set, binding, elem, max);
+      r.unit = 0;
+   }
    if (r.dyn) {
       unsigned len = glsl_type_is_array(var->type) ? glsl_get_length(var->type) : 0;
       r.len = MAX2(1, MIN2(len ? len : max, max > r.unit ? max - r.unit : 1));
