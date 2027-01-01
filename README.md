@@ -19,7 +19,7 @@ The kernel extension checks requests and memory pages. It does **not** check the
 
 ## Which version this is
 
-This is kext **1.3.55** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2027-01-01).
+This is kext **1.3.56** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2027-01-01).
 
 What the private build of this code did on the test Mac:
 
@@ -115,7 +115,7 @@ bash build-on-mac.sh live
 
 The kernel extension has no Apple developer signature. Loading it requires weaker System Integrity Protection settings. macOS may also ask for approval in Security & Privacy. **Keep a recovery boot entry with `tvkoff=1`.**
 
-Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.55 for a first install or upgrade 1.3.53. Check the loaded version after a restart.
+Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.56 for a first install or upgrade 1.3.53. Check the loaded version after a restart.
 
 The driver leaves the chip alone unless you set a level. By default only root can open it. The demos check for root too.
 
@@ -215,7 +215,7 @@ These are environment variables for programs that use the libraries. All are off
 | `TVK_GROUP_TEX=N` | `group-tex-N` | Start up to N (2 to 15) texture reads before using the first. 4 was best |
 | `TVK_LAZY_FLUSH` | `lazy-flush` | Flush the chip's caches only when something changed |
 | `TVK_CHIP_READS` | `chip-reads` | Let the chip fetch large changed window and video pictures itself, without the processor copying them. Needs `tvkimport` |
-| `TVK_KEEP_IMPORTS` | `keep-imports` | WindowServer only: keep the pictures of a playing video registered with the chip instead of registering each one again. Works best from TVKGPU 1.3.55, older versions allow eight |
+| `TVK_KEEP_IMPORTS` | `keep-imports` | WindowServer only: keep the pictures of a playing video registered with the chip instead of registering each one again. Works best from TVKGPU 1.3.56, older versions allow eight |
 | `TVK_WIDE_HALF` | `wide-half` | Keep `half` numbers at 32 bits. The last bit of a color can differ |
 
 The measured desktop above ran with all of these except `TVK_WIDE_HALF`. Most of their gains weren't measured one by one.
