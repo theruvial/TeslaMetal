@@ -1441,6 +1441,9 @@ void TVKGPU::halt() {
             closeID(g->share.owner[GPU_APP].id);
             closeID(g->share.owner[GPU_DESKTOP].id);
         } else if (g->s.active) closeID(g->s.active);
+        // Only a desktop that closes lets go of the screen's pictures. With an app on the chip and no desktop, their
+        // descriptors stayed retained (review 2027-01-01). After the above this does nothing.
+        releasePictures();
         gpu_shutdown(g);
         keepLost();
         IOLockWakeup(lock, g, false);

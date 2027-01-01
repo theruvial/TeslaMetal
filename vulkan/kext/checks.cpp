@@ -826,6 +826,27 @@ extern "C" __declspec(dllexport) int check(){
         s->stop(&pci);s->release();
         CHECK(!opens && !tasks && !allocated && !pinned);
     }
+    { // Shut down with an app on the chip and no desktop: the screen's pipe may have handed a picture over, and its
+      // descriptor is given back all the same.
+        shareArg=recoveryArg=1;
+        uid=501; processName="firefox"; consoleOK=1;
+        s=new TVKGPU;
+        CHECK(s->start(&pci));
+        CHECK(!s->newUserClient(task,nullptr,0,&c));
+        a={}; a.scalarOutput=out; a.scalarOutputCount=1;
+        a.structureInput=&create; a.structureInputSize=sizeof create;
+        a.structureOutput=&bo; a.structureOutputSize=sizeof bo;
+        CHECK(!c->externalMethod(0,&a,nullptr,nullptr,nullptr) && !out[0] && device->s.active);
+        OSSymbol keyShow={"TVKPresentV1"};
+        auto identity=new IOMemoryDescriptor;
+        identity->size=sizeof(displayHost);identity->base=userPhys;
+        TVKPresent r={sizeof(TVKPresent),TVK_PRESENT_SHOW,50,42,8192,2,identity};
+        CHECK(s->callPlatformFunction(&keyShow,false,&r,nullptr,nullptr,nullptr)==kIOReturnUnsupported && identity->refs==2);
+        s->stop(&pci);
+        CHECK(identity->refs==1);
+        CHECK(!c->clientClose()); c->release(); s->release(); identity->release();
+        uid=0; consoleOK=0;
+    }
     shareArg=recoveryArg=0;
     showArg=desktopArg=mbArg=sysArg=importArg=0;
     frontWords[0]=frontWords[1]=0;
