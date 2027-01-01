@@ -182,7 +182,9 @@ struct TVKWake {
             if (at == 0x000200) {
                 if (value == ~0u) continue;
                 const uint32_t found = io.rd(at);
-                io.wr(at, value & ~0x00201000u); // both graphics switches stay off (gpu_preflight insists); gpu_up sets them
+                // Both graphics switches and the video engines (hw/video.c) stay off, gpu_preflight insists. gpu_up and
+                // reloadVideo switch them on. Going down, the engines can still be on (2027-01-01: "reason 0x100").
+                io.wr(at, value & ~0x00201000u & ~0x05428002u);
                 io.delay(1000);
                 say(r[i].name, at, value, found, io.rd(at));
             } else if (at == 0x00e820 || at == 0x00e8a0) {

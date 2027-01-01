@@ -19,9 +19,9 @@ The kernel extension checks requests and memory pages. It does **not** check the
 
 ## Which version this is
 
-This is kext **1.3.56** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2027-01-01).
+This is kext **1.3.58** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2027-01-01).
 
-**1.3.56 itself has not run on a Mac yet**, only its tests on a PC. New in it: the chip's video decoder comes back by itself after a sleep, WindowServer can keep a playing video's pictures registered with the chip (`keep-imports`), and a program asks again when another one has the chip.
+**1.3.58 has run on the test Mac for a short time only** (2027-01-01): the desktop, hardware decoding, display off and on, and one real sleep of 3 minutes. New since 1.3.53: the chip's video decoder comes back by itself after a sleep, WindowServer can keep a playing video's pictures registered with the chip (`keep-imports`, not tried on a Mac yet), and a program asks again when another one has the chip. Don't use 1.3.56: if the decoder was on when the Mac fell asleep, the chip didn't come back. macOS refused to load 1.3.57.
 
 What the private build of this code did on the test Mac:
 
@@ -117,7 +117,7 @@ bash build-on-mac.sh live
 
 The kernel extension has no Apple developer signature. Loading it requires weaker System Integrity Protection settings. macOS may also ask for approval in Security & Privacy. **Keep a recovery boot entry with `tvkoff=1`.**
 
-Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.56 for a first install or upgrade 1.3.53. Check the loaded version after a restart.
+Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.58 for a first install or upgrade 1.3.53. Check the loaded version after a restart.
 
 The driver leaves the chip alone unless you set a level. By default only root can open it. The demos check for root too.
 
