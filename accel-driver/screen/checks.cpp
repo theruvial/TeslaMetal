@@ -63,6 +63,7 @@ extern "C" __declspec(dllexport) int check() {
     g = f; g.width = 1920; CHECK(tvkScreenRefusal(g));
     g = f; g.depth = 16; CHECK(tvkScreenRefusal(g));
     g = f; g.barLength[0] = 0x100000; CHECK(tvkScreenRefusal(g));
+    g = f; g.barLength[0] = TVKS_OFFSET / 2; CHECK(tvkScreenRefusal(g)); // shorter than the console's offset
 
     machine();
     TVKTiming t;
