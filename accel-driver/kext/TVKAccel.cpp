@@ -380,9 +380,7 @@ public:
             ONCE("config missing or crosses a page, left alone\n");
             return;
         }
-        for (unsigned i = 0; i < 0x70; i += 16)
-            IOLog("TVKAccel config+0x%02x %016llx %016llx\n", i,
-                  *reinterpret_cast<uint64_t *>(p + i), *reinterpret_cast<uint64_t *>(p + i + 8));
+        // What the family left here is not logged: it holds kernel pointers (review 2027-01-01).
         auto word = [p](unsigned at, uint32_t v) { *reinterpret_cast<uint32_t *>(p + at) = v; };
         auto pair = [p](unsigned at, uint64_t v) { *reinterpret_cast<uint64_t *>(p + at) = v; };
         pair(0x00, reinterpret_cast<uint64_t>("TVKAccelerator"));

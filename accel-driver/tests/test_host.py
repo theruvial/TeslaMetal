@@ -216,6 +216,13 @@ class Pipes(unittest.TestCase):
         self.assertIn("if (!ok && tvkFirstPipe == this) tvkFirstPipe = nullptr;", after)
 
 
+class Logs(unittest.TestCase):
+    def test_the_familys_config_memory_is_not_written_to_the_log(self):
+        # It holds kernel pointers, and anyone can read the log.
+        fill = body("kext/TVKAccel.cpp", "void populateAccelConfig(")
+        self.assertNotIn("reinterpret_cast<uint64_t *>(p + i)", fill)
+
+
 class Switches(unittest.TestCase):
     def test_the_root_picture_tests_are_refused_while_pictures_are_switched(self):
         poke = body("kext/TVKAccel.cpp", "IOReturn pokeMachine(unsigned step)")
