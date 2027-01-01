@@ -336,10 +336,11 @@ static void test_a_media_page_fault_costs_only_the_media_owner(void) {
     unsigned id=d.owner[MEDIA].id;
     CHECK(!CALL(id,video,channel));
     dev.video_mc=1; /* engines on, as the root loader leaves them */
-    struct tvk_submit_req submit={.hdr=HEADER(submit,SUBMIT),.channel=channel.channel,
+    static struct tvk_submit_req submit;
+    submit=(struct tvk_submit_req){.hdr=HEADER(submit,SUBMIT),.channel=channel.channel,
         .buffer_count=1,.push_count=1};
     submit.buffers[0]=(struct tvk_submit_buffer){buffer.handle,3};
-    submit.pushes[0]=(struct tvk_submit_push){0,0,4};
+    submit.pushes[0]=(struct tvk_push){0,0,0,4};
     page_fault_by(MEDIA);
     struct tvk_submit_reply reply;
     CHECK(!CALL(id,submit,reply) && dev.pending);
