@@ -18,6 +18,23 @@ class Borrowed(unittest.TestCase):
         self.assertIn('[(cmd->inlineData?:cmd->keep) addObject:p];', made)
         self.assertIsNone(re.search(r'\[cmd->keep addObject:p\]', made))
 
+    def test_the_snapshot_of_a_framebuffer_fetch_is_kept_by_a_borrowed_command_too(self):
+        s = (METAL / 'TVKMetal.m').read_text(encoding='utf8')
+        snap = s[s.index('- (BOOL)snapshotFetches:(uint32_t)mask{'):]
+        snap = snap[:snap.index('\n}\n')]
+        self.assertIn('[(cmd->inlineData?:cmd->keep) addObject:s];', snap)
+        self.assertNotIn('[cmd->keep addObject:s]', snap)
+
+    def test_a_resumed_pass_gives_stencil_its_own_attachment(self):
+        s = (METAL / 'TVKMetal.m').read_text(encoding='utf8')
+        snap = s[s.index('- (BOOL)snapshotFetches:(uint32_t)mask{'):]
+        snap = snap[:snap.index('\n}\n')]
+        self.assertIn('.pStencilAttachment=passKind&2?&stencil:NULL', snap)
+        self.assertIn('stencil=passStencil', snap)
+        begin = (METAL / 'Pass.inc').read_text(encoding='utf8')
+        self.assertIn('e->passStencil=stencil;', begin)
+        self.assertNotIn('e->passDepth=stencil', begin)
+
 
 if __name__ == '__main__':
     unittest.main()

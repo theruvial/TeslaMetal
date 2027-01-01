@@ -2204,7 +2204,7 @@ enum{ TVPoolQueries=64 };
 @public TVTexture *target,*z; VkImage targets[8]; VkFormat formats[8]; uint32_t alphaMask;
     unsigned unresolved; BOOL lines,usingNormalized;
     TVTexture *attached[8],*snap[8]; // the pass's color textures, and one snapshot texture per index
-    VkRenderingAttachmentInfo passColors[8],passDepth; uint32_t passCount,passKind; // passKind bits: 1 depth, 2 stencil
+    VkRenderingAttachmentInfo passColors[8],passDepth,passStencil; uint32_t passCount,passKind; // passKind bits: 1 depth, 2 stencil
     unsigned resolving; // attachments that have a resolve texture, bits as in `unresolved`
     MTLScissorRect cut; BOOL cutSet; // the covered part of the target a snapshot must copy
     TVBuffer *results; NSMutableArray *pools; NSMutableData *offsets; BOOL counting; // Visibility.inc
@@ -2318,7 +2318,7 @@ SLOTS(Fragment,fragment)
             if(!s){[cmd fail:@"framebuffer fetch: snapshot texture"];return NO;}
             snap[i]=s;
         }
-        [cmd->keep addObject:s];name(cmd,s);
+        [(cmd->inlineData?:cmd->keep) addObject:s];name(cmd,s); // ours, so also kept by a borrowed command
         fetch[i]=s;
     }
     // A count cannot be split across two Vulkan passes.
@@ -2335,11 +2335,14 @@ SLOTS(Fragment,fragment)
     barrier(cmd->cb);
     VkRenderingAttachmentInfo resumed[8];
     for(unsigned i=0;i<8;i++){resumed[i]=passColors[i];resumed[i].loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;}
-    VkRenderingAttachmentInfo deep=passDepth;deep.loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;
+    // Stencil resumes with its own store and resolve, not the depth's (review 2027-01-01): they are two
+    // attachments of the Metal pass even when they are one texture.
+    VkRenderingAttachmentInfo deep=passDepth,stencil=passStencil;
+    deep.loadOp=stencil.loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;
     vkCmdBeginRendering(cmd->cb,&(VkRenderingInfo){.sType=VK_STRUCTURE_TYPE_RENDERING_INFO,
         .renderArea={{0,0},{target->w,target->h}},.layerCount=1,.colorAttachmentCount=passCount,
         .pColorAttachments=resumed,.pDepthAttachment=passKind&1?&deep:NULL,
-        .pStencilAttachment=passKind&2?&deep:NULL});
+        .pStencilAttachment=passKind&2?&stencil:NULL});
     return YES;
 }
 - (void)draw:(MTLPrimitiveType)type start:(NSUInteger)first count:(NSUInteger)n instances:(NSUInteger)instances
