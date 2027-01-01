@@ -1238,6 +1238,18 @@ extern "C" __declspec(dllexport) int check(){
         wakeArg=0;
         for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
     }
+    for (int refused=0;refused<2;refused++) { // Power management that was begun is ended, also without a driver entry.
+        static uint32_t before[0x400000];
+        for (unsigned i=0;i<0x400000;++i) before[i]=regs[i];
+        recoveryArg=1; powerFails=refused; regs[0x1540/4]=0xf7030003;
+        s=new TVKGPU;
+        CHECK(s->start(&pci) && s->joined && s->powered==!refused);
+        s->stop(&pci);
+        CHECK(!s->joined);
+        s->release();
+        powerFails=0;
+        for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
+    }
     for (int moved=0;moved<2;moved++) { // A picture moved out to normal memory is not in the list of app buffers.
         static uint32_t before[0x400000];
         for (unsigned i=0;i<0x400000;++i) before[i]=regs[i];

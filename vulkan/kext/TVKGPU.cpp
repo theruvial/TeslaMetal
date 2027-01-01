@@ -261,6 +261,8 @@ class TVKGPU : public IOService, public Apertures {
     bool sleeping = false, parked = false, dark = false;
     // powered: macOS tells us the real power change. going: it has announced a sleep and not yet said that it is awake again.
     bool powered = false, going = false;
+    // Apart from powered: PMinit and the join are undone also when the driver's entry was refused (review 2027-01-01).
+    bool pmStarted = false;
     TVKWake wakeState;
     TVKRelight relight;
     uint32_t *biosImage = nullptr; // the chip's video BIOS copy, for the panel's scripts
@@ -1670,6 +1672,7 @@ bool TVKGPU::start(IOService *provider) {
                         { 1, kIOPMPowerOn | kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, {} },
                     };
                     PMinit();
+                    pmStarted = true;
                     provider->joinPMtree(this);
                     powered = registerPowerDriver(this, states, 2) == 0;
                     wakeSwitch = arg("tvkwake") == 1;
@@ -1728,7 +1731,8 @@ void TVKGPU::cleanup() {
     if (displayMatch) displayMatch->remove();
     if (displayPower) displayPower->remove();
     if (power) power->remove();
-    if (powered) PMstop();
+    if (pmStarted) PMstop();
+    pmStarted = false;
     if (biosImage) IOFree(biosImage, TVKWake::Bios);
     biosImage = nullptr;
     keepVideo(nullptr);

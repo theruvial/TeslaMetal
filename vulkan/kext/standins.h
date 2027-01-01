@@ -71,7 +71,7 @@ static void IOFree(void*,size_t){--allocated;}
 void *operator new(size_t n){return IOMalloc(n);}
 void operator delete(void *p) noexcept {IOFree(p,0);}
 // "tvkdirect" and "tvkdesktop" share k[3]=='d'; k[4] separates them.
-static int videoArg, idleArg, playerArg;
+static int videoArg, idleArg, playerArg, powerFails;
 static bool PE_parse_boot_argn(const char *k,int *v,unsigned){
     if(k[3]=='i' && k[4]=='d') { *v=idleArg; return idleArg!=0; }
     if(k[3]=='p' && k[4]=='l') { *v=playerArg; return playerArg!=0; }
@@ -400,7 +400,7 @@ struct IOService:OSObject {
     int joined=0;
     void PMinit(){} void PMstop(){joined=0;}
     void joinPMtree(IOService *child){child->joined=1;}
-    IOReturn registerPowerDriver(IOService*,IOPMPowerState*,unsigned long){return 0;}
+    IOReturn registerPowerDriver(IOService*,IOPMPowerState*,unsigned long){return powerFails;}
     void changePowerStateTo(unsigned long){}
     virtual IOReturn setPowerState(unsigned long,IOService*){return 0;}
     virtual IOReturn setProperties(OSObject*){return kIOReturnUnsupported;}
