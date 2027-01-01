@@ -11,6 +11,7 @@ enum {
    kIOMainPortDefault, CLOCK_MONOTONIC, kIOReturnNotPrivileged
 };
 uint32_t mach_task_self(void);
+int getpid(void);
 uint64_t clock_gettime_nsec_np(int);
 CFMutableDictionaryRef IOServiceMatching(const char *);
 int IOServiceGetMatchingServices(uint32_t, CFMutableDictionaryRef, io_iterator_t *);

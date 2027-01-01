@@ -10,6 +10,7 @@ typedef const void *CFDictionaryRef;
 extern const void *kIOSurfaceWidth,*kIOSurfaceHeight,*kIOSurfaceBytesPerElement,
     *kIOSurfaceBytesPerRow,*kIOSurfacePixelFormat;
 void CFRelease(const void *);
+const void *CFRetain(const void *);
 IOSurfaceRef IOSurfaceCreate(CFDictionaryRef);
 int IOSurfaceLock(IOSurfaceRef,unsigned,uint32_t *);
 int IOSurfaceUnlock(IOSurfaceRef,unsigned,uint32_t *);

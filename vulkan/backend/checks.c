@@ -157,28 +157,37 @@ int IORegistryEntryGetRegistryEntryID(io_service_t service, uint64_t *id)
    *id = (1ull << 32) | service;
    return property_error == 1;
 }
+static int busy_for;
+int getpid(void) { return 77; }
 CFTypeRef IORegistryEntryCreateCFProperty(io_service_t service, const char *key, void *a, uint32_t options)
 {
-   assert(service && !strcmp(key, "TVKPCI") && !a && !options);
+   assert(service && !a && !options);
+   if (!strcmp(key, "TVKBusyFor")) {
+      if (!busy_for) return NULL;
+      references++;
+      return &busy_for;
+   }
+   assert(!strcmp(key, "TVKPCI"));
    if (property_error == 2)
       return NULL;
    references++;
    return pci;
 }
-unsigned CFGetTypeID(CFTypeRef obj) { assert(obj == pci); return property_error == 3 ? 2 : 1; }
+unsigned CFGetTypeID(CFTypeRef obj) { if (obj == &busy_for) return 1; assert(obj == pci); return property_error == 3 ? 2 : 1; }
 unsigned CFDataGetTypeID(void) { return 1; }
-long CFDataGetLength(CFTypeRef obj) { assert(obj == pci); return property_error == 4 ? 8 : 9; }
+long CFDataGetLength(CFTypeRef obj) { if (obj == &busy_for) return 4; assert(obj == pci); return property_error == 4 ? 8 : 9; }
 const uint8_t *CFDataGetBytePtr(CFTypeRef obj) { return obj; }
-void CFRelease(CFTypeRef obj) { assert(obj == pci); references--; }
+void CFRelease(CFTypeRef obj) { assert(obj == pci || obj == &busy_for); references--; }
 
 static unsigned open_calls, open_busy;
+static int busy_answer = kIOReturnBusy;
 int IOServiceOpen(io_service_t service, uint32_t task, uint32_t type, io_connect_t *port)
 {
    assert(service && task == 99 && !type);
    open_calls++;
    if (open_busy) {
       open_busy--;
-      return kIOReturnBusy;
+      return busy_answer;
    }
    if (open_error)
       return open_error;
@@ -407,6 +416,26 @@ TEST(test_a_busy_chip_is_asked_again_but_a_refusal_is_final)
    open_calls = open_busy = 0;
    open_error = kIOReturnNotPrivileged;
    assert(tvk_platform_open(PATH_A, &dev) == -EACCES && open_calls == 1);
+}
+
+/* Monterey, 2027-01-01: the program gets "unsupported" for every refusal. */
+TEST(test_a_busy_chip_is_asked_again_when_macos_hides_the_reason)
+{
+   tvk_dev_t dev;
+   busy_answer = kIOReturnUnsupported;
+   busy_for = 77;
+   open_busy = 19;
+   OK(tvk_platform_open(PATH_A, &dev));
+   assert(open_calls == 20 && ports == 1);
+   tvk_platform_close(dev);
+   open_busy = 1000;
+   for (int other = 0; other < 2; other++) { /* not let in at all: another process, or an older kext */
+      busy_for = other ? 78 : 0;
+      open_calls = 0;
+      assert(tvk_platform_open(PATH_A, &dev) == -ENOTSUP && open_calls == 1);
+   }
+   open_busy = busy_for = 0;
+   busy_answer = kIOReturnBusy;
 }
 
 TEST(test_system_query_accepts_only_bounded_pages_and_legacy_stays_usable)

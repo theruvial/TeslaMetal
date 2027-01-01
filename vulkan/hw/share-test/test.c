@@ -8,16 +8,19 @@
 #define CALL(id,q,r) dispatch_request(&dev,&d,id,&q,sizeof(q),&r,sizeof(r))
 unsigned invalidations,reads,regWrites,fifoResets,waits,deathAt,deathQueued;
 
-static struct gpu_system pinned[2];
-static uint64_t dma[2]={0x201000000ull,0x202000000ull};
+enum { PINS=40 };
+static struct gpu_system pinned[PINS];
+static uint64_t dma[PINS];
+static unsigned importer; /* whose own pages the next import takes */
 static unsigned pins;
 static struct gpu_system *wire(void *p,uint32_t n) {
-    CHECK(p==&hw && n==4096 && pins<2);
+    CHECK(p==&hw && n==4096 && pins<PINS);
+    dma[pins]=0x201000000ull+pins*0x1000000ull;
     pinned[pins].dma=&dma[pins];
     return &pinned[pins++];
 }
 static struct gpu_system *import_page(void *p,uint64_t addr,uint32_t n) {
-    if (dev.s.active!=d.owner[APP].id || addr!=0x10000) return NULL;
+    if (dev.s.active!=d.owner[importer].id || addr!=0x10000) return NULL;
     return wire(p,n);
 }
 static int unwire(struct gpu_system *s) {
@@ -28,6 +31,7 @@ static int unwire(struct gpu_system *s) {
 static void setup(unsigned mode) {
     boot(3);
     memset(&d,0,sizeof d);
+    importer=APP;
 
     hw.enabled=1;
     gpu_enable_system(&dev,1,wire,unwire);
@@ -202,6 +206,18 @@ static void test_import_needs_mode_two_and_the_callers_page(void) {
         }
         CHECK(!depart(&dev,&d,1) && !pins && !depart(&dev,&d,0));
     }
+}
+/* A playing video has up to 29 pictures and the desktop keeps them all registered (2027-01-01). */
+static void test_the_desktop_keeps_forty_imports_and_the_app_still_two(void) {
+    setup(2);
+    struct tvk_import_req q={.hdr=HEADER(q,IMPORT),.address=0x10000,.size=4096};
+    struct tvk_buffer_reply r;
+    CHECK(!CALL(d.owner[1].id,q,r) && !CALL(d.owner[1].id,q,r));
+    CHECK(CALL(d.owner[1].id,q,r)==TVK_E_QUOTA);
+    importer=DESKTOP;
+    for (unsigned i=2;i<40;i++) CHECK(!CALL(d.owner[0].id,q,r));
+    CHECK(CALL(d.owner[0].id,q,r)==TVK_E_NOMEM && pins==40);
+    CHECK(!depart(&dev,&d,1) && !depart(&dev,&d,0) && !pins);
 }
 static uint32_t image[GPU_OWNERS*BANK_BYTES/4];
 static void test_sleep_preserves_every_owner_or_rejects_a_changed_table(void) {
@@ -711,6 +727,7 @@ int main(void) {
     test_one_hundred_app_generations_release_every_page();
     test_full_arena_and_object_limits_leave_desktop_room();
     test_import_needs_mode_two_and_the_callers_page();
+    test_the_desktop_keeps_forty_imports_and_the_app_still_two();
     printf("passed production sharing, dispatch %zu gpu %zu\n",sizeof d,sizeof dev);
 }
 const uint32_t *expected_stream, *expected_end;

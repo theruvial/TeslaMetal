@@ -43,6 +43,8 @@ static void proc_selfname(char *out,unsigned n){
     while(i+1<n && processName[i]){out[i]=processName[i];++i;}
     out[i]=0;
 }
+static int busyFor;
+static int proc_selfpid(){return 321;}
 static int directArg,consoleArg,consoleOK,directFlags,desktopArg;
 static int mbArg,mutateTail,wideReads,wideWrites;
 static int combined,failCombined,mixedTypes; // write-combining maps: made, refused on request, asked for wrongly
@@ -392,7 +394,7 @@ struct IOService:OSObject {
     void registerService(){}
     bool isInactive(){return inactive;}
     bool setProperty(const char*,bool){return true;}
-    bool setProperty(const char*,void*,int n){return n==9;}
+    bool setProperty(const char*,void *p,int n){if(n==4)__builtin_memcpy(&busyFor,p,4);return n==9||n==4;}
     void terminate(){inactive=true;}
     int joined=0;
     void PMinit(){} void PMstop(){joined=0;}

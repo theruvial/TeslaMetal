@@ -72,9 +72,18 @@
     callbackThread=nil;scheduledDone=YES;
     [gate broadcast];[gate unlock];
 }
+// Most commands have no scheduled handler. Waking the completion thread only to set a flag cost a switch per command and a
+// fight over the gate, and a caller waiting for the flag also waited for the command before this one (2026-12-31).
+- (void)announceScheduled{
+    if(presents.count){[self deliverScheduled];return;}
+    if(scheduled.count){dispatch_async(completions,^{[self deliverScheduled];});return;}
+    @synchronized(self){state=MTLCommandBufferStatusScheduled;}
+    [gate lock];
+    scheduledDone=YES; // callbackThread is left alone: another command's handlers may be running
+    [gate broadcast];[gate unlock];
+}
 - (void)didSubmit{
     if(started||!fence)return;
     @synchronized(self){started=submitting;}
-    if(presents.count)[self deliverScheduled];
-    else dispatch_async(completions,^{[self deliverScheduled];});
+    [self announceScheduled];
 }

@@ -11,6 +11,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <time.h>
+#include <unistd.h>
 #endif
 
 static int
@@ -84,6 +85,25 @@ tvk_platform_enumerate(int (*found)(const void *, void *), void *ctx)
    return ret;
 }
 
+/* Monterey hands every refused IOServiceOpen over as "unsupported", whatever
+ * the kext returned (seen 2027-01-01), so the retry below never ran. The kext
+ * therefore names the process it last turned away only for a taken place. */
+static int
+only_busy(io_service_t service)
+{
+   int mine = 0;
+   CFTypeRef data = IORegistryEntryCreateCFProperty(service, CFSTR("TVKBusyFor"), NULL, 0);
+   if (!data)
+      return 0;
+   if (CFGetTypeID(data) == CFDataGetTypeID() && CFDataGetLength(data) == 4) {
+      int32_t pid;
+      memcpy(&pid, CFDataGetBytePtr(data), sizeof(pid));
+      mine = pid == getpid();
+   }
+   CFRelease(data);
+   return mine;
+}
+
 /* One app at a time has the chip beside the desktop. The place of one that
  * just ended frees within milliseconds, and our own probe closes right
  * before the real open. A refusal is final and is not asked again. */
@@ -107,9 +127,14 @@ tvk_io_open(uint32_t service, tvk_dev_t *dev)
    if (direct && !strcmp(direct, "1")) type = 1;
 #endif
    int ret;
-   for (unsigned i = 1; (ret = io_error(IOServiceOpen(service, mach_task_self(), type, &port))) == -EBUSY &&
-        i < OPEN_TRIES; i++)
+   for (unsigned i = 1;; i++) {
+      ret = io_error(IOServiceOpen(service, mach_task_self(), type, &port));
+      if (ret == -ENOTSUP && only_busy(service))
+         ret = -EBUSY;
+      if (ret != -EBUSY || i >= OPEN_TRIES)
+         break;
       nap();
+   }
    if (!ret)
       *dev = port;
    return ret;

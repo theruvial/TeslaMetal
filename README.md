@@ -19,7 +19,9 @@ The kernel extension checks requests and memory pages. It does **not** check the
 
 ## Which version this is
 
-This is kext **1.3.55** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2026-12-31).
+This is kext **1.3.57** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2027-01-01).
+
+**1.3.57 itself has not run on a Mac yet**, only its tests on a PC. It combines 1.3.56 with the media-process sharing from 1.3.55 (a third owner for a sandboxed decoder, video-only, with a hang latch). New in it: the chip's video decoder comes back by itself after a sleep, WindowServer can keep a playing video's pictures registered with the chip (`keep-imports`), and a program asks again when another one has the chip.
 
 What the private build of this code did on the test Mac:
 
@@ -41,11 +43,11 @@ What the private build of this code did on the test Mac:
 - **Night Shift works**, slider, fade and schedule. macOS only offers it on this Mac with [FeatureUnlock](https://github.com/acidanthera/FeatureUnlock), which isn't part of this repo. macOS's tint doesn't reach our driver, so two small programs read the setting and make the tint. See [accel-driver/README.md](accel-driver/README.md#brightness-and-colour).
 - **Sleep and wake work**, also by closing and opening the lid, with `tvkwake=1` and `tvklid=1`. The desktop came back in three real sleeps in a row, each time about 0.75 seconds after power returned. The first wake showed a garbled picture for a moment, the later two didn't. After the lid closes it takes about 90 seconds until the Mac is asleep. We tested with `sudo pmset -a hibernatemode 0` and on the charger only.
 - The command memory of a program may now push its old pictures out of graphics memory. A video page lost drawing commands when its share was full.
-- A short wake in the dark no longer makes the driver forget that the Mac is going to sleep. The screen stayed black after a long sleep. Tested on a PC only so far.
+- A short wake in the dark no longer makes the driver forget that the Mac is going to sleep. The screen stayed black after a long sleep. A sleep of 2 hours and 18 minutes with one such wake in it ended at the normal desktop (on the charger, one run, a test build of 1.3.55 with the same fix).
 - A program that reads or writes outside its memory now loses only its own work. The chip is reset under it and the desktop keeps running (tested on the chip, 2026-12-31).
 - Video in a browser draws faster: the memory behind each picture is reused. One 720p60 clip went from 28 to 39 to 47 pictures a second on the display.
 - 3D textures and counting visibility queries work in the Metal layer.
-- **The chip decodes H.264 video**, with firmware you fetch yourself ([Video decoder](#video-decoder)). Every picture we compared, up to 1920x1080, was identical to ffmpeg's. With `system,overlap`, 720p ran at about 82 pictures a second and an upscaled 1080p clip at about 43. That is about twice as fast as 1.3.38. No app uses it yet, only our test program.
+- **The chip decodes H.264 video**, with firmware you fetch yourself ([Video decoder](#video-decoder)). Every picture we compared, up to 1920x1080, was identical to ffmpeg's. With `system,overlap`, 720p ran at about 82 pictures a second and an upscaled 1080p clip at about 43. That is about twice as fast as 1.3.38. [TeslaTube](https://github.com/theruvial/TeslaTube), our YouTube player, uses it too. It played 720p60 at about 51 pictures a second beside the desktop.
 - With `tvkhold=2` a busy program slows the desktop less. A moving blurred window beside one ran at about 57 pictures a second, up from 40. The other program got about 40% less done.
 - The Metal layer now takes BC1 to BC7 compressed pictures, 4x multisampling and more pixel formats.
 - The Metal layer and the translator understand more of what macOS's own OpenGL sends: whole-number pixel formats, swizzled views, combined depth and stencil, and pictures turned over. **OpenGL itself is not in this copy**, because the bridge to it is under another licence (GPL-3.0).
@@ -115,7 +117,7 @@ bash build-on-mac.sh live
 
 The kernel extension has no Apple developer signature. Loading it requires weaker System Integrity Protection settings. macOS may also ask for approval in Security & Privacy. **Keep a recovery boot entry with `tvkoff=1`.**
 
-Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.55 for a first install or upgrade 1.3.52 or 1.3.53. Check the loaded version after a restart.
+Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.57 for a first install or upgrade 1.3.53, 1.3.54, 1.3.55 or 1.3.56. Check the loaded version after a restart.
 
 The driver leaves the chip alone unless you set a level. By default only root can open it. The demos check for root too.
 
@@ -197,7 +199,9 @@ sudo ./tvk-metal-video decode "$HOME/tvk-firmware" clip.h264 - 600 0 system,over
 
 The second line is the fast way. The `0` means no fixed rate. `system` puts the pictures in normal memory, `overlap` starts the next picture early, and `split` times each engine by itself.
 
-Tried so far: four progressive H.264 clips from 400x300 to 1920x1080. Interlaced video and other codecs are not.
+To watch YouTube this way, see [TeslaTube](https://github.com/theruvial/TeslaTube).
+
+Tried so far with the test program: four progressive H.264 clips from 400x300 to 1920x1080. Interlaced video and other codecs are not.
 
 ## Experimental switches
 
@@ -215,6 +219,7 @@ These are environment variables for programs that use the libraries. All are off
 | `TVK_GROUP_TEX=N` | `group-tex-N` | Start up to N (2 to 15) texture reads before using the first. 4 was best |
 | `TVK_LAZY_FLUSH` | `lazy-flush` | Flush the chip's caches only when something changed |
 | `TVK_CHIP_READS` | `chip-reads` | Let the chip fetch large changed window and video pictures itself, without the processor copying them. Needs `tvkimport` |
+| `TVK_KEEP_IMPORTS` | `keep-imports` | WindowServer only: keep the pictures of a playing video registered with the chip instead of registering each one again. Works best from TVKGPU 1.3.57, older versions allow eight |
 | `TVK_WIDE_HALF` | `wide-half` | Keep `half` numbers at 32 bits. The last bit of a color can differ |
 
 The measured desktop above ran with all of these except `TVK_WIDE_HALF`. Most of their gains weren't measured one by one.
