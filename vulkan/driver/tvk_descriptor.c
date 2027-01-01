@@ -27,6 +27,25 @@ tvk_descriptor_is_dynamic(VkDescriptorType type)
           type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
 }
 
+/* Binding numbers are the program's, and the layout holds an entry for each number up to the largest. Far more than
+ * anyone uses, and far from where the count wraps to zero (review 2027-01-01). */
+#define TVK_MAX_BINDING_NUMBER (1u << 16)
+
+static bool
+tvk_count_bindings(const VkDescriptorSetLayoutCreateInfo *info, uint32_t *binding_count, uint32_t *imm_count)
+{
+   *binding_count = *imm_count = 0;
+   for (uint32_t i = 0; i < info->bindingCount; i++) {
+      const VkDescriptorSetLayoutBinding *b = &info->pBindings[i];
+      if (b->binding >= TVK_MAX_BINDING_NUMBER)
+         return false;
+      *binding_count = MAX2(*binding_count, b->binding + 1);
+      if (tvk_descriptor_has_sampler(b->descriptorType) && b->pImmutableSamplers)
+         *imm_count += b->descriptorCount;
+   }
+   return true;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 tvk_CreateDescriptorSetLayout(VkDevice device, const VkDescriptorSetLayoutCreateInfo *pCreateInfo,
                               const VkAllocationCallbacks *pAllocator,
@@ -34,13 +53,9 @@ tvk_CreateDescriptorSetLayout(VkDevice device, const VkDescriptorSetLayoutCreate
 {
    VK_FROM_HANDLE(tvk_device, dev, device);
 
-   uint32_t binding_count = 0, imm_count = 0;
-   for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
-      const VkDescriptorSetLayoutBinding *b = &pCreateInfo->pBindings[i];
-      binding_count = MAX2(binding_count, b->binding + 1);
-      if (tvk_descriptor_has_sampler(b->descriptorType) && b->pImmutableSamplers)
-         imm_count += b->descriptorCount;
-   }
+   uint32_t binding_count, imm_count;
+   if (!tvk_count_bindings(pCreateInfo, &binding_count, &imm_count))
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    size_t bsize = sizeof(struct tvk_descriptor_set_layout) +
                   binding_count * sizeof(struct tvk_descriptor_set_binding);
