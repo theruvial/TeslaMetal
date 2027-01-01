@@ -80,7 +80,7 @@ static BOOL beginPass(TVCommand *c,TVRender *e,MTLRenderPassDescriptor *d){
         if(d.stencilAttachment.resolveTexture)e->resolving|=512;
         if(stencilInto){[(c->inlineData?:c->keep) addObject:stencilInto];name(c,stencilInto);}
         stencil.clearValue.depthStencil.stencil=d.stencilAttachment.clearStencil&255;
-        if(!both)e->passDepth=stencil;
+        e->passStencil=stencil;
         e->passKind|=2;
     }
     if(!e->target)return NO;

@@ -898,6 +898,18 @@ tvk_deref_unit(const struct tvk_slot_map *map, nir_src src, const int16_t units[
    const int k = tvk_map_idx(map, set, binding);
    int unit = k >= 0 ? units[set][k] : -1;
    r.unit = unit < 0 ? 0 : unit + elem;
+   /* The layout holds more textures, samplers or images than this stage has units: tvk_build_slots stopped at the
+    * table's end, and this one has no unit. Its number used to go on as it was, past the table, and was used as an
+    * index into it later. Now it reads unit 0, like a binding that does not exist, and says so: the picture is
+    * wrong either way, but nothing is read outside the table (review 2027-01-01). Not refused: a program that draws
+    * with one wrong texture is worth more than one that gets no pipeline. A few lines per process are enough. */
+   if (unit >= 0 && r.unit >= max) {
+      static int told;
+      if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 8)
+         tvk_report("shader uses set %u binding %u element %u, but only %u units exist: it reads unit 0",
+                    set, binding, elem, max);
+      r.unit = 0;
+   }
    if (r.dyn) {
       unsigned len = glsl_type_is_array(var->type) ? glsl_get_length(var->type) : 0;
       r.len = MAX2(1, MIN2(len ? len : max, max > r.unit ? max - r.unit : 1));
@@ -2686,6 +2698,7 @@ tvk_assign_slots(struct nv50_ir_prog_info_out *info)
 /* ---- Objeto vk_shader ---- */
 
 static unsigned tvk_code_segment(mesa_shader_stage stage);
+static bool tvk_code_pending_add(struct tvk_device *dev, uint32_t seg, uint32_t base, uint32_t size);
 
 static void tvk_const_ctx_mark_dead(struct tvk_device *dev, struct tvk_const_ctx *ctx);
 static void tvk_const_ctx_release(struct tvk_device *dev, struct tvk_const_ctx *ctx);
@@ -2708,10 +2721,10 @@ tvk_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
       struct tvk_device *dev = container_of(vk_dev, struct tvk_device, vk);
       unsigned seg = tvk_code_segment(sh->vk.stage);
       simple_mtx_lock(&dev->code_lock);
-      if (dev->code_pending_count < TVK_CODE_MAX_RANGES)
-         dev->code_pending[dev->code_pending_count++] =
-            (struct tvk_code_pending) { seg, sh->code_base, sh->code_alloc_size };
+      bool kept = tvk_code_pending_add(dev, seg, sh->code_base, sh->code_alloc_size);
       simple_mtx_unlock(&dev->code_lock);
+      if (!kept)
+         tvk_report("shader code space lost: more than %u separate ranges wait for the queue to empty", TVK_CODE_MAX_RANGES);
    }
    free(sh->code);
    free(sh->reloc);
@@ -3056,6 +3069,40 @@ tvk_code_flush_pending(struct tvk_device *dev)
                          pend->base, pend->size);
    }
    dev->code_pending_count = 0;
+}
+
+/* With code_lock: a destroyed shader's range waits here. Neighbours in the same segment become one entry, so a
+ * program that destroys many shaders at once (their ranges lie side by side) does not fill the list. Before this
+ * every range took an entry, and the 65th and later ones were lost for good without a word (review 2027-01-01).
+ * False: the list is full of ranges that do not touch, and this one is lost. */
+static bool
+tvk_code_pending_add(struct tvk_device *dev, uint32_t seg, uint32_t base, uint32_t size)
+{
+   for (uint32_t i = 0; i < dev->code_pending_count; i++) {
+      struct tvk_code_pending *pend = &dev->code_pending[i];
+      if (pend->seg != seg || (pend->base + pend->size != base && base + size != pend->base))
+         continue;
+      if (base < pend->base)
+         pend->base = base;
+      pend->size += size;
+      /* the grown entry may now touch another one: join those too */
+      for (uint32_t j = 0; j < dev->code_pending_count; j++) {
+         struct tvk_code_pending *other = &dev->code_pending[j];
+         if (j == i || other->seg != seg ||
+             (other->base + other->size != pend->base && pend->base + pend->size != other->base))
+            continue;
+         if (other->base < pend->base)
+            pend->base = other->base;
+         pend->size += other->size;
+         *other = dev->code_pending[--dev->code_pending_count];
+         break;
+      }
+      return true;
+   }
+   if (dev->code_pending_count >= TVK_CODE_MAX_RANGES)
+      return false;
+   dev->code_pending[dev->code_pending_count++] = (struct tvk_code_pending) { seg, base, size };
+   return true;
 }
 
 /* Compute shares the fragment program segment. */

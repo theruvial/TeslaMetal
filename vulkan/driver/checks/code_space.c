@@ -30,8 +30,7 @@ static void destroy_range(struct tvk_device *dev, unsigned seg,
                           uint32_t base, uint32_t size)
 {
    /* What tvk_shader_destroy does: queue the range, free nothing yet. */
-   dev->code_pending[dev->code_pending_count++] =
-      (struct tvk_code_pending) { seg, base, size };
+   if (!tvk_code_pending_add(dev, seg, base, size)) abort();
 }
 
 int main(void)
@@ -83,6 +82,32 @@ int main(void)
    CHECK(count == TVK_CODE_MAX_RANGES);
    CHECK(!tvk_code_range_add(list, &count, 0x8000, 0x40));
    CHECK(count == TVK_CODE_MAX_RANGES);
+
+   /* Many shaders destroyed at once lie side by side: their ranges wait as one entry, in any order, and none is
+    * lost. Each used to take an entry of its own, and everything past the list's size was dropped. */
+   struct tvk_device many;
+   memset(&many, 0, sizeof many);
+   const uint32_t lot = 3 * TVK_CODE_MAX_RANGES;
+   for (uint32_t i = 0; i < lot; i++)           /* upwards */
+      destroy_range(&many, 1, i * 4, 4);
+   for (uint32_t i = 2 * lot; i-- > lot + 40; ) /* downwards, 40 slots left open between the two */
+      destroy_range(&many, 1, i * 4, 4);
+   CHECK(many.code_pending_count == 2);
+   for (uint32_t i = lot; i < lot + 40; i += 2) /* every other slot of the gap, then the rest */
+      destroy_range(&many, 1, i * 4, 4);
+   CHECK(many.code_pending_count == 21);
+   for (uint32_t i = lot + 1; i < lot + 40; i += 2)
+      destroy_range(&many, 1, i * 4, 4);
+   CHECK(many.code_pending_count == 1 && many.code_pending[0].base == 0);
+   CHECK(many.code_pending[0].size == 2 * lot * 4 && many.code_pending[0].seg == 1);
+   /* Another segment's neighbour is not joined, and a full list says so instead of writing past its end. */
+   destroy_range(&many, 2, 2 * lot * 4, 4);
+   CHECK(many.code_pending_count == 2);
+   memset(&many, 0, sizeof many);
+   for (uint32_t i = 0; i < TVK_CODE_MAX_RANGES; i++)
+      CHECK(tvk_code_pending_add(&many, 0, i * 8, 4));
+   CHECK(!tvk_code_pending_add(&many, 0, 0x4000, 4) && many.code_pending_count == TVK_CODE_MAX_RANGES);
+   CHECK(tvk_code_pending_add(&many, 0, 4, 4) && many.code_pending_count == TVK_CODE_MAX_RANGES - 1);
 
    /* Too-big takes fail cleanly. */
    uint32_t n = 1;

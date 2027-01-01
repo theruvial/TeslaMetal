@@ -1291,11 +1291,11 @@ void TVKGPU::keepVideo(uint32_t *images) {
     videoImages = images;
 }
 
-// After every wake of the chip. A failure leaves video off and the desktop alone.
+// After every wake of the chip, and when a request starts it again. A failure leaves video off and the desktop alone.
 void TVKGPU::reloadVideo() {
     if (!videoImages || g->video_mc || g->s.lost) return;
-    if (startVideo(videoImages)) IOLog("TVKGPU: video did not come back after parking\n");
-    else IOLog("TVKGPU: video back after parking\n");
+    if (startVideo(videoImages)) IOLog("TVKGPU: video did not come back after the chip was off\n");
+    else IOLog("TVKGPU: video back after the chip was off\n");
 }
 
 void TVKGPU::resume() {
@@ -1313,6 +1313,15 @@ void TVKGPU::resume() {
     } else if (wakeSwitch && wakeState.saved)
         TVKRelight::tell(io, TVKRelight::inUse(io)); // it never lost its power
     if (!parked) {
+        // It slept while the chip was not up, or lost: park() left early and there is nothing to bring back. The
+        // registers of a cold chip were still put back above, so the panel and the two flags need their wake too.
+        // Without this the panel stayed dark, the display word stayed at Busy, and a cold that stayed true made the
+        // next start skip its display checks (review 2027-01-01).
+        if (cold) {
+            IOLog("TVKGPU wake: the chip was not running when it slept, lost %u\n", g->s.lost);
+            relightPanel();
+            cold = false;
+        }
         wakeFull();
         return;
     }
@@ -1923,8 +1932,12 @@ int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
         dev->importTask = owner;
     }
     if (q->op == TVK_OP_SUBMIT) dev->working();
+    const bool wasUp = g->s.up;
     int rc = g->share.mode && q->op!=TVK_OP_WAIT ? gpu_shared_request(g,id,q,n,out,m) :
              gpu_request(g, id, q, n, out, m);
+    // The chip stops when its last client leaves, and that switches the video engines off. Only a wake loaded them
+    // again, so after a logout video submits were refused until the next sleep (review 2027-01-01).
+    if (!wasUp && g->s.up) dev->reloadVideo();
     // Include quota/handle refusals before gpu_alloc. Under the device lock,
     // count the same unavailable pages as find_run, excluding the full PT.
     if (rc && dev->pressure && q->op == TVK_OP_BUFFER_CREATE) {

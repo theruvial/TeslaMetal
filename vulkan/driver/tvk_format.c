@@ -371,7 +371,9 @@ tvk_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
    }
 
    pProps->imageFormatProperties = (VkImageFormatProperties) { 0 };
-   if (!feat || pInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
+   /* A format that is not in the table has no entry to read below. With EXTENDED_USAGE the compatible formats
+    * above gave it features all the same, and f->flags was read through NULL (review 2027-01-01). */
+   if (!f || !feat || pInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    /* cada uso pedido tiene que estar cubierto */

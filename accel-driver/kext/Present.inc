@@ -26,6 +26,8 @@ static struct { unsigned shown, replaced, late, returns; } switches;
 
 static uint8_t *placeBase(int p) { return reinterpret_cast<uint8_t *>(places[p]->getVirtualAddress()); }
 
+enum { HomeTries = 6 };      // three seconds in all; a screen that is still deaf then needs the restart
+static unsigned homeTries;   // under flipLock
 static void flipWork(thread_call_param_t, thread_call_param_t) {
     static unsigned tries;
     IOLockLock(flipLock);
@@ -57,11 +59,22 @@ static void flipWork(thread_call_param_t, thread_call_param_t) {
         if (to != showing) { left = showing; clock_get_uptime(&leftAt); }
         showing = to;
         ++switches.shown;
+        homeTries = 0;
     }
     else {
         __atomic_store_n(&disabled, true, __ATOMIC_RELEASE);
         IOLog("TVKAccel switch: the screen did not take picture %d. No more switches until a restart\n", to);
         screenSwitch.state("failed");
+        // The way back to the firmware's picture is the one switch that must still happen: every later frame is
+        // painted there, and nothing else asks again. Without this a failed return left the old picture on the
+        // screen until a restart (review 2027-01-01). A few tries, half a second apart, unless something newer waits.
+        if (to == FirmwarePicture && queued == Nothing && homeTries < HomeTries) {
+            ++homeTries;
+            queued = to;
+            uint64_t when;
+            clock_interval_to_deadline(500000, kMicrosecondScale, &when);
+            thread_call_enter_delayed(flipCall, when);
+        }
     }
     IOLockUnlock(flipLock);
 }

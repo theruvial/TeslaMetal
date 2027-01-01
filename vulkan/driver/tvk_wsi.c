@@ -23,6 +23,9 @@ struct slot {
    bool quad;       /* direct: the ordinary slot; present copies for this one */
 };
 struct VkSwapchainKHR_T {
+   /* First, as for every object a program can name: debug utils and private data reach a swapchain through this.
+    * Without it a name was written over the fields below (review 2027-01-01). */
+   struct vk_object_base base;
    VkSurfaceKHR surface;
    VkExtent2D size;
    uint32_t count, cursor;
@@ -145,6 +148,7 @@ tvk_DestroySwapchainKHR(VkDevice d, VkSwapchainKHR sc, const VkAllocationCallbac
       tvk_FreeMemory(d, sc->slots[i].memory, a);
       tvk_surface_free(sc->slots[i].surface);
    }
+   vk_object_base_finish(&sc->base); /* its name, if it was given one */
    vk_free(a ? a : &tvk_device_from_handle(d)->vk.alloc, sc);
 }
 
@@ -307,6 +311,7 @@ tvk_CreateSwapchainKHR(VkDevice d, const VkSwapchainCreateInfoKHR *c,
    VkSwapchainKHR sc = vk_zalloc(a ? a : &dev->vk.alloc, sizeof(*sc), 8,
                                  VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
    if (!sc) return VK_ERROR_OUT_OF_HOST_MEMORY;
+   vk_object_base_init(&dev->vk, &sc->base, VK_OBJECT_TYPE_SWAPCHAIN_KHR);
    sc->surface = s;
    sc->size = c->imageExtent;
    sc->immediate = c->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR;

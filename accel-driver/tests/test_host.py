@@ -152,6 +152,13 @@ class Locks(unittest.TestCase):
         text = body("kext/Surface.cpp", "void didSubmitSwap(")
         self.assertLess(text.index("tvkPaintStroke("), text.index("tvkShow(capture)"))
 
+    def test_the_panel_light_is_taken_over_only_with_the_display_registers_open(self):
+        text = (ROOT/"kext/Display.cpp").read_text()
+        connect = text[text.index("void tvkPointerConnect("):text.index("static void panelTaken(")]
+        self.assertIn("const bool can = on && panelCall && screenSwitch.bar;", connect)
+        self.assertNotIn("on && panelCall ?", connect)
+        self.assertEqual(connect.count("can ? reinterpret_cast<void *>(&tvkPanel"), 2)
+
     def test_only_root_can_read_the_panel(self):
         text = body("kext/TVKAccel.cpp", "IOReturn setProperties(")
         self.assertLess(text.index("kIOClientPrivilegeAdministrator"), text.index("tvkPhoto("))
@@ -175,6 +182,27 @@ class Locks(unittest.TestCase):
     def test_the_locked_pixels_are_copied_before_the_unlock_can_take_them_away(self):
         text = body("kext/Surface.cpp", "void surface_unlock_options(")
         self.assertLess(text.index("tvkTakeFrame("), text.index("IOAccelLegacySurface::surface_unlock_options("))
+
+
+class Timers(unittest.TestCase):
+    def test_the_screen_driver_waits_for_its_timers_before_it_goes_away(self):
+        text = (ROOT/"screen/TVKScreen.cpp").read_text()
+        stop = text[text.index("void stop(IOService *provider) override {"):]
+        stop = stop[:stop.index("IOFramebuffer::stop(provider)")]
+        self.assertIn("thread_call_cancel_wait(lidTimer)", stop)
+        self.assertIn("thread_call_cancel_wait(vblTimer)", stop)
+        ask = text[text.index("class TVKScreenAsk"):]
+        self.assertIn("thread_call_cancel_wait(later)", ask[ask.index("void stop("):])
+
+
+class Switches(unittest.TestCase):
+    def test_a_failed_return_to_the_firmware_picture_is_tried_again(self):
+        text = (ROOT/"kext/Present.inc").read_text()
+        work = text[text.index("static void flipWork("):text.index("static void switchTo(")]
+        failed = work[work.index('screenSwitch.state("failed")'):]
+        self.assertIn("if (to == FirmwarePicture && queued == Nothing && homeTries < HomeTries)", failed)
+        self.assertLess(failed.index("queued = to;"), failed.index("thread_call_enter_delayed(flipCall, when)"))
+        self.assertIn("homeTries = 0;", work[:work.index("else {")].split("screenSwitch.quick(at)")[1])
 
 
 class Gates(unittest.TestCase):

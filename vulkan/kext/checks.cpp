@@ -338,6 +338,19 @@ extern "C" __declspec(dllexport) int check(){
     }
     CHECK(!c->clientClose());
     c->release();
+    {   // The last client leaving stops the chip and with it the video engines. The next client's first request starts
+        // the chip, and the engines come back with it instead of waiting for a sleep.
+        const int starts=videoStarts;
+        CHECK(!device->s.up && !device->video_mc);
+        CHECK(!s->newUserClient(task,nullptr,0,&c));
+        a={}; a.structureInput=&create; a.structureInputSize=sizeof(create);
+        a.structureOutput=&bo; a.structureOutputSize=sizeof(bo);
+        a.scalarOutputCount=1; a.scalarOutput=out;
+        CHECK(!call() && !out[0] && device->s.up && device->video_mc && videoStarts==starts+1);
+        CHECK(!call() && !out[0] && videoStarts==starts+1); // once, not on every request
+        CHECK(!c->clientClose());
+        c->release();
+    }
     s->stop(&pci);s->release();
     CHECK(!opens && !tasks && !allocated);
     CHECK(!thermalWrites);
@@ -1180,6 +1193,23 @@ extern "C" __declspec(dllexport) int check(){
         CHECK(s->setProperties(&asked)==kIOReturnIOError && s->replays==1 && device->s.up && !device->s.lost);
         regs[0x610a3c/4]=0x636f7265; regs[0x610b1c/4]=0x03200500; regs[0x100e10/4]=GPU_PHYS>>12; regs[0x100e14/4]=0x10000;
         c->clientClose(); c->release(); s->stop(&pci); s->release();
+        wakeArg=0;
+        for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
+    }
+    { // A sleep while no client has the chip up: nothing is parked, but a cold wake still ends with the panel's
+      // step done, the display word off Busy and cold cleared (it used to stay set and skip the next start's checks).
+        static uint32_t before[0x400000];
+        for (unsigned i=0;i<0x400000;++i) before[i]=regs[i];
+        recoveryArg=1; wakeArg=1; regs[0x1540/4]=0xf7030003;
+        s=new TVKGPU;
+        CHECK(s->start(&pci) && !device->s.up);
+        const unsigned word=(0x700000+(TVKRelight::Word&0xffff))/4;
+        goSleep(s);
+        CHECK(!s->parked && regs[word]==TVKRelight::Busy);
+        regs[0x100e10/4]=regs[0x100e14/4]=0; regs[0x200/4]=0x40030000; regs[0x32f4/4]=0; regs[0x2604/4]=0x0f7b96f9;
+        s->setPowerState(1,nullptr);
+        CHECK(s->woke && !s->cold && regs[word]!=TVKRelight::Busy && !device->s.lost);
+        s->stop(&pci); s->release();
         wakeArg=0;
         for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
     }

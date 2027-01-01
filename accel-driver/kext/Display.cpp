@@ -256,15 +256,18 @@ void tvkPointerConnect(bool on) {
     const OSSymbol *light = OSSymbol::withCString("TVKPanelPower");
     if (!light) return;
     if (!on) tvkPanelPower(true); // nobody could turn it on again later
-    const IOReturn p = tvkScreen->callPlatformFunction(light, false, on && panelCall ? reinterpret_cast<void *>(&tvkPanelPower) : nullptr, nullptr, nullptr, nullptr);
+    // Only with the display registers open (tvkflip=1). Without them panelWork writes nothing: the light was
+    // taken over and then never switched, and the slider moved with no effect (review 2027-01-01).
+    const bool can = on && panelCall && screenSwitch.bar;
+    const IOReturn p = tvkScreen->callPlatformFunction(light, false, can ? reinterpret_cast<void *>(&tvkPanelPower) : nullptr, nullptr, nullptr, nullptr);
     light->release();
     // And its brightness (2026-12-31). A screen driver without tvkbright=1 answers "unsupported".
     if (const OSSymbol *level = OSSymbol::withCString("TVKPanelLevel")) {
-        tvkScreen->callPlatformFunction(level, false, on && panelCall ? reinterpret_cast<void *>(&tvkPanelBrightness) : nullptr,
+        tvkScreen->callPlatformFunction(level, false, can ? reinterpret_cast<void *>(&tvkPanelBrightness) : nullptr,
                                         nullptr, nullptr, nullptr);
         level->release();
     }
-    IOLog("TVKAccel panel: light follows macOS %d (0x%x)\n", on && panelCall, p);
+    IOLog("TVKAccel panel: light follows macOS %d (0x%x)\n", can, p);
 }
 // The processor's own picture is going to the panel: there is no clean copy to repaint the pointer from.
 static void panelTaken() {

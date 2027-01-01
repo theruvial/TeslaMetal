@@ -8,6 +8,9 @@
 #include <string.h>
 #include "tvk_pixels.h"
 #include "tvk_present.h"
+/* What Mesa's debug utils take a named object's handle for, and write the name into. */
+struct vk_device;
+struct vk_object_base { struct vk_device *device; int type; char *object_name; };
 #include "slots.inc"
 #include "../../backend/tvk_platform.h"
 #ifndef MIN2
@@ -171,6 +174,10 @@ static void *tvk_surface_new(VkExtent2D size,size_t pitch,size_t bytes,void **ba
     return surface;
 }
 static void tvk_surface_free(void *surface) { if (surface) { live_surfaces--; free(surface); } }
+static unsigned live_bases;
+static void vk_object_base_init(struct vk_device *d,struct vk_object_base *b,int type)
+{ b->device=d; b->type=type; b->object_name=NULL; live_bases++; }
+static void vk_object_base_finish(struct vk_object_base *b) { free(b->object_name); live_bases--; }
 #include "alloc.inc"
 
 static void check_creation(void)
@@ -204,6 +211,11 @@ static void check_creation(void)
                 assert(sc->slots[i].image && sc->slots[i].memory); /* no image without memory */
             assert(live_images==sc->count && live_memory==sc->count);
             assert(live_surfaces==(sc->direct ? sc->count-1 : 0));
+            /* A program names the swapchain: the name goes into the object header, not over the fields. */
+            struct vk_object_base *named=(struct vk_object_base *)sc;
+            assert(named->device==&dev.vk && named->type==VK_OBJECT_TYPE_SWAPCHAIN_KHR && live_bases==1);
+            named->object_name=strdup("the window's pictures");
+            assert(sc->surface==&s && sc->count==cases[t].images && sc->size.width==window.width);
             /* Hold every surface so that acquire has to use all it has. */
             VkPresentInfoKHR p={.swapchainCount=1,.pSwapchains=&sc};
             uint32_t index;
@@ -219,7 +231,7 @@ static void check_creation(void)
                 assert(sc->slots[index].quad);
             }
             tvk_DestroySwapchainKHR((VkDevice)&dev,sc,a);
-            assert(!live_images && !live_memory && !live_surfaces && !live_chains && !s.active);
+            assert(!live_images && !live_memory && !live_surfaces && !live_chains && !s.active && !live_bases);
         }
     set_env("TVK_PRESENT",NULL);
     set_env("TVK_DIRECT_PROBED",NULL);
@@ -247,7 +259,7 @@ int main(void)
     struct tvk_device dev={0};
     struct vk_queue q={{&dev.vk}};
     struct VkSurfaceKHR_T s={src};
-    struct VkSwapchainKHR_T chain={&s,{2,2},2};
+    struct VkSwapchainKHR_T chain={.surface=&s,.size={2,2},.count=2};
     VkSwapchainKHR sc=s.active=&chain;
     struct vk_sync sem={0},fence={0};
     VkSemaphore wait=(VkSemaphore)&sem;
@@ -295,7 +307,7 @@ int main(void)
     assert(!tvk_AcquireNextImageKHR((VkDevice)&dev,sc,0,wait,0,&index));
     /* Direct: a surface in use, or one of the two shown last, is never handed out to be written. */
     {
-        struct VkSwapchainKHR_T direct={&s,{2,2},4,.direct=true};
+        struct VkSwapchainKHR_T direct={.surface=&s,.size={2,2},.count=4,.direct=true};
         VkSwapchainKHR d=&direct;
         s.active=d;
         for (unsigned i=0;i<4;i++) { direct.slots[i].surface=&held[i]; direct.slots[i].image=(VkImage)&img; }
@@ -326,7 +338,7 @@ int main(void)
      * loop above; restore it. */
     {
         unsigned saved_commits=commits;
-        struct VkSwapchainKHR_T deep={&s,{2,2},7,.direct=true,.immediate=true};
+        struct VkSwapchainKHR_T deep={.surface=&s,.size={2,2},.count=7,.direct=true,.immediate=true};
         VkSwapchainKHR dp=&deep;
         s.active=dp;
         for (unsigned i=0;i<6;i++) { deep.slots[i].surface=&held[i]; deep.slots[i].image=(VkImage)&img; }
