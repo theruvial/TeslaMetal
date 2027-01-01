@@ -28,6 +28,11 @@ assert missing_symbols([
  '(undefined) external _required',
  '(undefined) weak external _required'
 ]) == (['_required'],['_tvk_Missing'])
+# A function local to one object file does not satisfy another file's reference (2027-01-01 review).
+assert missing_symbols([
+ '(undefined) weak external _tvk_Hidden',
+ '000004 (__TEXT,__text) non-external _tvk_Hidden',
+]) == ([],['_tvk_Hidden'])
 for script in [Path('build-on-mac.sh'),*Path('.').glob('*/build.sh'),Path('raw/run.sh'),Path('install/manage.sh'),Path('install/swap-kext.sh')]:
     assert b'\r' not in script.read_bytes(),script
     bash=Path('C:/Program Files/Git/bin/bash.exe')
