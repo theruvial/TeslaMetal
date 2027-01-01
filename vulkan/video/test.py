@@ -57,4 +57,27 @@ int main(void)
                     '-I', root, harness, '-o', options], cwd=tmp, env=dict(os.environ, TMP=str(tmp), TEMP=str(tmp)), check=True)
     r = subprocess.run([options], capture_output=True, text=True, timeout=20)
     assert r.returncode == 0, r
+
+    # A picture parameter set whose stop bit is alone in the last byte, as a Windows remote desktop
+    # host sends it (2027-01-01): it was read as if more data followed, and the stream was refused.
+    harness = tmp / 'pps.c'
+    harness.write_text('''#include <assert.h>
+#include "h264.c"
+int main(void)
+{
+    static struct h264_stream s;
+    static const uint8_t sps[] = { 0x67, 0x4d, 0x40, 0x20, 0x95, 0x90, 0x05, 0x00, 0x65, 0xa6, 0xc8, 0x00, 0x00, 0x03,
+                                   0x00, 0x08, 0x00, 0x00, 0x03, 0x01, 0xe0, 0x6d, 0x04, 0x42, 0x32, 0x40 };
+    static const uint8_t pps[] = { 0x68, 0xce, 0x3e, 0x80 };
+    assert(h264_parameter_set(&s, sps, sizeof sps) == H264_OK);
+    assert(h264_parameter_set(&s, pps, sizeof pps) == H264_OK);
+    assert(s.pps[0].valid && !s.pps[0].transform_8x8 && s.pps[0].second_chroma_qp_offset == s.pps[0].chroma_qp_offset);
+    return 0;
+}
+''')
+    parameters = tmp / 'pps.exe'
+    subprocess.run([cc, '-std=c11', '-Wall', '-D_CRT_SECURE_NO_WARNINGS', '-I', root, harness, '-o', parameters], cwd=tmp,
+                   env=dict(os.environ, TMP=str(tmp), TEMP=str(tmp)), check=True)
+    r = subprocess.run([parameters], capture_output=True, text=True, timeout=20)
+    assert r.returncode == 0, r.stderr
 print('tvkvideo checks passed')
