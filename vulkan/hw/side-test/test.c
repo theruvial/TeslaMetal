@@ -236,6 +236,10 @@ static void a_queue_held_by_the_decoder_only_delays_the_desktop(void) {
     for (unsigned i = 0; i < 5; i++) {
         CHECK(!go(GPU_PLAYER) && !go(GPU_DESKTOP));
         CHECK(!wait_for(GPU_DESKTOP) && !wait_for(GPU_PLAYER) && !g.s.lost && !g.resets);
+        /* The other way round the desktop's job is in already, and its end is seen while the decoder has the queue. */
+        CHECK(!go(GPU_DESKTOP));
+        clock_ns += 100000;
+        CHECK(!go(GPU_PLAYER) && !wait_for(GPU_DESKTOP) && !taken(2) && !wait_for(GPU_PLAYER));
     }
 }
 static void memory_comes_and_goes_while_the_other_one_works(void) {
@@ -362,7 +366,7 @@ static void an_idle_desktop_hears_that_its_setup_is_gone(void) {
     page_fault(GPU_PLAYER);
     clock_ns += 2 * MS;
     CHECK(!gpu_sync(&g) && g.resets == 1 && !g.s.lost);
-    CHECK(go(GPU_DESKTOP) == TVK_E_BATCH || g.s.submitted); /* refused once, and then it runs */
+    CHECK(go(GPU_DESKTOP) == TVK_E_REBIND); /* refused once, and it sends its setup again */
     CHECK(!go(GPU_DESKTOP) && !gpu_sync(&g) && !batch_of(GPU_DESKTOP));
 }
 static void switching_video_off_is_refused_while_it_works_beside(void) {
