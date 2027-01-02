@@ -866,6 +866,7 @@ static int standin_probe(id<MTLDevice> d,id<MTLCommandQueue> q){
     td.usage=MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget;
     id<MTLTexture> gone=[d newTextureWithDescriptor:td];
     id<MTLTexture> view=[gone newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
+    id<MTLTexture> real=image2d(d,MTLPixelFormatRGBA8Unorm,4,4,MTLTextureUsageRenderTarget);
     // A swizzled view of a stand-in once destroyed the picture every other stand-in looks into.
     id<MTLTexture> swizzled=[gone newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm textureType:MTLTextureType2D
         levels:NSMakeRange(0,1) slices:NSMakeRange(0,1) swizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleBlue,
@@ -912,7 +913,6 @@ static int standin_probe(id<MTLDevice> d,id<MTLCommandQueue> q){
     uint32_t pixel=1;
     [seen getBytes:&pixel bytesPerRow:4 fromRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0];
     if(pixel)return 0;
-    id<MTLTexture> real=image2d(d,MTLPixelFormatRGBA8Unorm,4,4,MTLTextureUsageRenderTarget);
     id<MTLBuffer> out=[d newBufferWithLength:128 options:0];
     if(!nothing||!idle||err||!gone||gone.width!=40000||!view||!real||!out)return 0;
     memset(out.contents,0x55,out.length);
