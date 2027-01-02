@@ -361,6 +361,12 @@ tvk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool, uint32_t firstQu
       }
       if (!avail)
          result = VK_NOT_READY;
+      else
+         /* The kernel copies a finished batch's results into this mapping word by word, the availability word
+          * first, so the values may still be old. It does that inside one of our requests, and requests run one at
+          * a time: this one returns only when the copy is done. Its answer is not used, so a program that polls
+          * while it renders still gets its results (review 2027-01-02). */
+         (void)tvk_bo_wait(dev->fd, &pool->bo, false, true);
 
       char *dst = (char *)pData + i * stride;
       bool write = avail || (flags & VK_QUERY_RESULT_PARTIAL_BIT);
