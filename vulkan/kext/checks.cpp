@@ -584,7 +584,7 @@ extern "C" __declspec(dllexport) int check(){
                 CHECK(arenaWords[0]==0x12345679 && arenaWords[count-1]==42u+edge);
             }
             mutateTail=0;
-            CHECK(wideReads==3);
+            CHECK(wideReads==2); // without memory for the copy nothing is remapped
         }
         CHECK(!call() && !out[0] && !arenaWords[0]);
         CHECK(device->limit==GPU_BASE+count*4u);
@@ -596,7 +596,7 @@ extern "C" __declspec(dllexport) int check(){
         CHECK(arenaWords[count-1]==101);
         writeMem(aperture,device->limit,102);
         CHECK(readMem(aperture,device->limit)==~0u);
-        CHECK(wideWrites==(test.width>16) && wideReads==(test.width>16?4:0));
+        CHECK(wideWrites==(test.width>16) && wideReads==(test.width>16?3:0));
         // Only the writable arena map combines stores. Every refused start above made none.
         CHECK(combined==1 && !mixedTypes);
         CHECK(!c->clientClose());
@@ -776,6 +776,19 @@ extern "C" __declspec(dllexport) int check(){
         CHECK(send(publish)==TVK_E_PERM); // last physical page
         dmaMode=0;dmaBadOffset=0;
         CHECK(!send(publish) && send(publish)==TVK_E_INVALID);
+        { // A picture that can never be settled is an error, not "busy, ask again": the same call would never work.
+            Picture *held=nullptr;
+            for (auto &p : s->pictures) if (p.surface==50) held=&p;
+            CHECK(held);
+            const auto was=held->state;
+            held->state=Picture::Poisoned;
+            r.stride=5120;
+            CHECK(pipe()==kIOReturnError);
+            held->state=Picture::Pending;
+            CHECK(pipe()==kIOReturnBusy); // this one can still be published
+            held->state=was;
+            r.stride=8192;
+        }
         auto written=shows;
         CHECK(pipe()==kIOReturnSuccess && shows==written+1);
         // Reader consumes the current pixels before another transaction.
@@ -812,6 +825,27 @@ extern "C" __declspec(dllexport) int check(){
         uid=0;
         s->stop(&pci);s->release();
         CHECK(!opens && !tasks && !allocated && !pinned);
+    }
+    { // Shut down with an app on the chip and no desktop: the screen's pipe may have handed a picture over, and its
+      // descriptor is given back all the same.
+        shareArg=recoveryArg=1;
+        uid=501; processName="firefox"; consoleOK=1;
+        s=new TVKGPU;
+        CHECK(s->start(&pci));
+        CHECK(!s->newUserClient(task,nullptr,0,&c));
+        a={}; a.scalarOutput=out; a.scalarOutputCount=1;
+        a.structureInput=&create; a.structureInputSize=sizeof create;
+        a.structureOutput=&bo; a.structureOutputSize=sizeof bo;
+        CHECK(!c->externalMethod(0,&a,nullptr,nullptr,nullptr) && !out[0] && device->s.active);
+        OSSymbol keyShow={"TVKPresentV1"};
+        auto identity=new IOMemoryDescriptor;
+        identity->size=sizeof(displayHost);identity->base=userPhys;
+        TVKPresent r={sizeof(TVKPresent),TVK_PRESENT_SHOW,50,42,8192,2,identity};
+        CHECK(s->callPlatformFunction(&keyShow,false,&r,nullptr,nullptr,nullptr)==kIOReturnUnsupported && identity->refs==2);
+        s->stop(&pci);
+        CHECK(identity->refs==1);
+        CHECK(!c->clientClose()); c->release(); s->release(); identity->release();
+        uid=0; consoleOK=0;
     }
     shareArg=recoveryArg=0;
     showArg=desktopArg=mbArg=sysArg=importArg=0;
@@ -917,6 +951,13 @@ extern "C" __declspec(dllexport) int check(){
             taken[k]=true;
         }
     }
+    // Every block height that is let through keeps the looks inside the picture; the register's larger ones do not.
+    for (unsigned h=0;h<=5;++h) {
+        CHECK(tvkStorageFits(0x8000|h));
+        for (unsigned i=0;i<TVK_LOOKS;++i)
+            CHECK(tvkBlockAt(tvkLookX(i),tvkLookY(i),h)+4<=TVK_CONSOLE_BYTES);
+    }
+    for (unsigned h=6;h<16;++h) CHECK(!tvkStorageFits(0x8000|h));
     // Through the card's window the pixels must be the ones in stolen memory.
     pci.bar1.address=windowBar; pci.bar1.n=0x10000000;
     console.v_baseAddr=windowBar+0x10000;
@@ -1157,6 +1198,82 @@ extern "C" __declspec(dllexport) int check(){
         uid=88; CHECK(!ws->clientClose()); ws->release();
         s->stop(&pci); s->release();
     }
+    // A display wake checks the chip again, and that takes a copy of the whole arena. No memory for it is no reason to
+    // give the chip up: it stays off and the next wake or request tries again (review 2027-01-02).
+    for (int refusal=0; refusal<3; ++refusal) { // 0: memory only. 1: then a real refusal. 2: a restart meanwhile.
+        static uint32_t before[0x400000];
+        for (unsigned i=0;i<0x400000;++i) before[i]=regs[i];
+        recoveryArg=1; shareArg=1; desktopArg=consoleOK=showArg=1; sysArg=16; mbArg=64; uid=88; regs[0x1540/4]=0xf7030003;
+        s=new TVKGPU;
+        CHECK(s->start(&pci));
+        IOUserClient *ws=nullptr,*web=nullptr;
+        CHECK(!s->newUserClient(task,nullptr,0,&ws));
+        auto invoke=[&](IOUserClient *client){
+            a={}; a.scalarOutput=out; a.scalarOutputCount=1;
+            a.structureInput=&create; a.structureInputSize=sizeof create;
+            a.structureOutput=&bo; a.structureOutputSize=sizeof bo;
+            return client->externalMethod(0,&a,nullptr,nullptr,nullptr);
+        };
+        auto displayOff=[&]{ panelAction(s,nullptr,kIOMessageDeviceWillPowerOff,s,nullptr,0); };
+        auto displayOn=[&]{ panelAction(s,nullptr,kIOMessageDeviceHasPoweredOn,s,nullptr,0); };
+        auto off=[&]{ return !device->s.lost && !device->s.up && s->parked; };
+        auto on=[&]{ return !device->s.lost && device->s.up && !s->parked; };
+        CHECK(!invoke(ws) && !out[0] && device->s.up);
+        displayOff();
+        failSnapshots=1; displayOn(); // a short shortage is over before the wake is
+        CHECK(on() && !failSnapshots);
+        displayOff();
+        failSnapshot=true; displayOn();
+        CHECK(off());
+        const unsigned started=up, maps=wideReads+wideWrites;
+        if (refusal==2) {
+            sleepAction(s,nullptr,kIOMessageSystemWillRestart,s,nullptr,0);
+            CHECK(!s->online && !s->parked && device->s.lost);
+        } else {
+            CHECK(invoke(ws)==kIOReturnBusy && off()); // nothing runs on a chip that was not brought back
+            uint64_t key=1;
+            a={}; a.scalarInput=&key; a.scalarInputCount=1; a.scalarOutput=out; a.scalarOutputCount=2;
+            CHECK(ws->externalMethod(1,&a,nullptr,nullptr,nullptr)==kIOReturnBusy);
+            a.scalarOutputCount=0;
+            CHECK(ws->externalMethod(2,&a,nullptr,nullptr,nullptr)==kIOReturnBusy && off());
+            uid=501; processName="firefox";
+            CHECK(s->newUserClient(task,nullptr,0,&web)==kIOReturnBusy);
+            uid=88;
+            CHECK(up==started && wideReads+wideWrites==maps); // and nothing was remapped
+            displayOff(); displayOn();
+            CHECK(off());
+        }
+        failSnapshot=false;
+        if (refusal==1) {
+            // One that only safe() sees: the arena changes under the comparison.
+            mutateTail=1; displayOff(); displayOn(); mutateTail=0;
+            CHECK(device->s.lost && !device->s.up && !s->parked);
+            displayOff(); displayOn();
+            CHECK(device->s.lost && !device->s.up);
+        } else if (!refusal) {
+            displayOff(); displayOn(); // a later wake
+            CHECK(on() && !invoke(ws) && !out[0]);
+            displayOff(); failSnapshot=true; displayOn(); failSnapshot=false;
+            CHECK(off() && !invoke(ws) && !out[0] && on()); // or a request
+            displayOff(); failSnapshot=true; displayOn();
+            goSleep(s); // system sleep with the chip still off
+            CHECK(off());
+            failSnapshot=false;
+            sleepAction(s,nullptr,kIOMessageSystemHasPoweredOn,s,nullptr,0);
+            CHECK(on() && !invoke(ws) && !out[0]);
+            displayOff(); failSnapshot=true; displayOn();
+            CHECK(!ws->clientClose()); ws->release(); // the desktop ends meanwhile
+            CHECK(off() && device->share.owner[GPU_DESKTOP].id);
+            failSnapshot=false; displayOff(); displayOn();
+            // It is closed now, and with no client left the chip is stopped again.
+            CHECK(!device->s.lost && !s->parked && !device->share.owner[GPU_DESKTOP].id);
+        }
+        if (refusal) { CHECK(!ws->clientClose()); ws->release(); }
+        s->stop(&pci); s->release();
+        if (refusal) arenaOwner=nullptr; // a lost device keeps the arena to itself
+        uid=shareArg=desktopArg=consoleOK=showArg=sysArg=mbArg=0;
+        for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
+    }
     playerArg=0; arenaFree=0;
     uid=shareArg=desktopArg=consoleOK=showArg=sysArg=mbArg=0;
     // A real sleep leaves the chip cold (Wake.h). With tvkwake=1 it is put back and the chip side goes on.
@@ -1211,6 +1328,91 @@ extern "C" __declspec(dllexport) int check(){
         CHECK(s->woke && !s->cold && regs[word]!=TVKRelight::Busy && !device->s.lost);
         s->stop(&pci); s->release();
         wakeArg=0;
+        for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
+    }
+    { // The same sleep after a client had started the chip and left: once the panel is lit again the next start
+      // passes the full display check and brings the chip up (review 2027-01-02).
+        static uint32_t before[0x400000];
+        for (unsigned i=0;i<0x400000;++i) before[i]=regs[i];
+        recoveryArg=1; wakeArg=1; regs[0x1540/4]=0xf7030003;
+        s=new TVKGPU;
+        const unsigned word=(0x700000+(TVKRelight::Word&0xffff))/4;
+        auto start=[&]{
+            if (s->newUserClient(task,nullptr,0,&c)) return false;
+            a={}; a.structureInput=&create; a.structureInputSize=sizeof(create);
+            a.structureOutput=&bo; a.structureOutputSize=sizeof(bo);
+            a.scalarOutputCount=1; a.scalarOutput=out;
+            const bool made=!call() && !out[0] && device->s.up;
+            c->clientClose(); c->release();
+            return made && !device->s.up;
+        };
+        CHECK(s->start(&pci) && start());
+        goSleep(s);
+        CHECK(!s->parked && regs[word]==TVKRelight::Busy);
+        regs[0x100e10/4]=regs[0x100e14/4]=0; regs[0x200/4]=0x40030000; regs[0x32f4/4]=0; regs[0x2604/4]=0x0f7b96f9;
+        s->setPowerState(1,nullptr);
+        regs[0x1100/4]=0; // a real chip clears the fault bits the restore writes; the fake one keeps the word
+        // The display words are left as a lit display has them: the fake chip's relight does not write them.
+        CHECK(s->woke && !s->cold && regs[word]!=TVKRelight::Busy && !device->s.lost);
+        sleepAction(s,nullptr,kIOMessageSystemHasPoweredOn,s,nullptr,0);
+        CHECK(start() && !device->s.lost);
+        s->stop(&pci); s->release();
+        wakeArg=0;
+        for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
+    }
+    { // A sleep that did not take the chip's power: the display word is set once, not again on every later request.
+        static uint32_t before[0x400000];
+        for (unsigned i=0;i<0x400000;++i) before[i]=regs[i];
+        recoveryArg=1; wakeArg=1; regs[0x1540/4]=0xf7030003;
+        s=new TVKGPU;
+        CHECK(s->start(&pci));
+        const unsigned word=(0x700000+(TVKRelight::Word&0xffff))/4;
+        goSleep(s);
+        CHECK(regs[word]==TVKRelight::Busy);
+        s->setPowerState(1,nullptr);
+        CHECK(!s->woke && regs[word]!=TVKRelight::Busy);
+        regs[word]=0x1234;
+        s->resume(); // what every request does
+        CHECK(regs[word]==0x1234);
+        s->stop(&pci); s->release();
+        wakeArg=0;
+        for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
+    }
+    for (int refused=0;refused<2;refused++) { // Power management that was begun is ended, also without a driver entry.
+        static uint32_t before[0x400000];
+        for (unsigned i=0;i<0x400000;++i) before[i]=regs[i];
+        recoveryArg=1; powerFails=refused; regs[0x1540/4]=0xf7030003;
+        s=new TVKGPU;
+        CHECK(s->start(&pci) && s->joined && s->powered==!refused);
+        s->stop(&pci);
+        CHECK(!s->joined);
+        s->release();
+        powerFails=0;
+        for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
+    }
+    for (int moved=0;moved<2;moved++) { // A picture moved out to normal memory is not in the list of app buffers.
+        static uint32_t before[0x400000];
+        for (unsigned i=0;i<0x400000;++i) before[i]=regs[i];
+        recoveryArg=1; regs[0x1540/4]=0xf7030003;
+        s=new TVKGPU;
+        CHECK(s->start(&pci) && !s->newUserClient(task,nullptr,0,&c));
+        a={}; a.structureInput=&create; a.structureInputSize=sizeof create;
+        a.structureOutput=&bo; a.structureOutputSize=sizeof bo;
+        a.scalarOutputCount=1; a.scalarOutput=out;
+        CHECK(!c->externalMethod(0,&a,nullptr,nullptr,nullptr) && !out[0] && device->s.up);
+        auto picture=TVKGPU::wire(static_cast<Apertures *>(s),4096);
+        CHECK(picture);
+        device->move[0].pages=1; device->move[0].sys=picture;
+        goSleep(s);
+        CHECK(s->parked);
+        if (moved) picture->dma[0]^=0x1000; // macOS has it elsewhere than the chip's tables say
+        sleepAction(s,nullptr,kIOMessageSystemHasPoweredOn,s,nullptr,0);
+        CHECK(!s->sleeping && !!device->s.lost==!!moved);
+        device->move[0].pages=0; device->move[0].sys=nullptr;
+        CHECK(!unwire(picture));
+        CHECK(!c->clientClose()); c->release();
+        s->stop(&pci); s->release();
+        arenaOwner=nullptr; // a lost device keeps the arena to itself, as on the real machine; the cases below need it
         for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
     }
     { // Nothing is written back unless it was saved going down, and only a cold chip counts as cold.

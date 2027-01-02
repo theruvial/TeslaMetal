@@ -374,7 +374,11 @@ public:
         }
         if (name && name->isEqualTo("TVKColourSink")) {
             __atomic_store_n(&colourSink, reinterpret_cast<void (*)(const uint16_t *)>(a), __ATOMIC_RELEASE);
-            handColour(); // the tables came before the accelerator did
+            // The tables came before the accelerator did. Under the lock, so that a new table cannot change this one half
+            // way to the chip (review 2027-01-01).
+            if (gammaLock) IOLockLock(gammaLock);
+            handColour();
+            if (gammaLock) IOLockUnlock(gammaLock);
             return kIOReturnSuccess;
         }
         if (!name || !name->isEqualTo("TVKPointerSink")) return IOFramebuffer::callPlatformFunction(name, wait, a, b, c, d);

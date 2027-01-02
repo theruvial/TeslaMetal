@@ -264,6 +264,24 @@ static void a_resumed_video_channel_binds_on_mesas_subchannels(void) {
     CHECK(p[8] == ((1u << 18) | (6u << 13)) && p[9] == 0xbeef85b2);
 }
 
+/* Several names for one engine are allowed on a channel. Binding each one ran past the 128 bytes kept for the
+ * bindings, and the fence commands then overwrote what did not fit. */
+static void many_video_names_stay_in_the_room_ahead_of_the_fence(void) {
+    static const struct tvk_engine_object many[6] = {
+        { 0xbeef85b1, TVK_CLASS_MSVLD }, { 0xbeef85c1, TVK_CLASS_MSVLD }, { 0xbeef85c2, TVK_CLASS_MSVLD },
+        { 0xbeef85c3, TVK_CLASS_MSVLD }, { 0xbeef85b2, TVK_CLASS_MSPDEC }, { 0xbeef85b3, TVK_CLASS_MSPPP },
+    };
+    running(1);
+    CHECK(open_channel(many, 6) == 0);
+    g.first = 2;
+    CHECK(submit() == 0);
+    const uint32_t *p = &WORD(GPU_PUSH);
+    CHECK(p[1] == 0xbeef85b1); /* the first name of each engine, once */
+    CHECK(p[9] == 0xbeef85b2);
+    CHECK(p[18] == 0xbeef85b3);
+    CHECK(p[25] == 0 && p[31] == 0); /* nothing after the third engine */
+}
+
 static void video_work_needs_the_engines_on(void) {
     running(0);
     CHECK(open_channel(video_objects, 3) == 0);
@@ -338,6 +356,7 @@ int main(void) {
     stopping_a_video_channel_kicks_each_engine_out();
     the_engines_memory_survives_a_switch_between_programs();
     a_resumed_video_channel_binds_on_mesas_subchannels();
+    many_video_names_stay_in_the_room_ahead_of_the_fence();
     video_work_needs_the_engines_on();
     a_translation_flush_reaches_the_video_engines();
     a_batch_is_not_done_while_an_engine_is_busy();

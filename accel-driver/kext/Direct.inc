@@ -17,6 +17,7 @@
     TVKLoop loop = {};
     int serving = 0; // the WindowServer the good-start clock runs for
     thread_call_t goodCall = nullptr, syncCall = nullptr, undoCall = nullptr;
+    TVKFlight goodFlight, syncFlight, undoFlight; // one per timer, so that stop() can wait for it (screen/Flight.h)
 
     int bootNow() { return __atomic_load_n(&bootState, __ATOMIC_ACQUIRE); }
     static unsigned long long bootClock() {
@@ -128,7 +129,7 @@
             if (!waited) why = "WindowServer did not wait";
             self->bootFell(noLine ? "no sandbox line" : why);
         }
-        if (noLine) bootUndo(self, nullptr);
+        if (noLine) self->bootUncount(); // not bootUndo: this is no timer call (review 2027-01-02)
         self->release();
         thread_terminate(current_thread());
     }
@@ -143,9 +144,13 @@
         tvkPointerConnect(false);
     }
     // A start without the sandbox line is no crash and doesn't count as a bad one.
+    void bootUncount() {
+        if (badBefore >= 0) bootCount((unsigned char)badBefore);
+    }
     static void bootUndo(thread_call_param_t me, thread_call_param_t) {
-        const int before = static_cast<TVKAccel *>(me)->badBefore;
-        if (before >= 0) bootCount((unsigned char)before);
+        auto self = static_cast<TVKAccel *>(me);
+        TVKFlight::Run run(self->undoFlight);
+        self->bootUncount();
     }
 
     // Root says that the sandbox line is in place. Refused unless this start can still use it.
@@ -214,7 +219,7 @@
         if (lost) {
             if (connected) bootTakeBack();
             bootFell("no sandbox line");
-            if (undo) bootLater(undoCall, 0); // not here: this is WindowServer's own thread, NVRAM would refuse it
+            if (undo) bootLater(undoFlight, undoCall, 0); // not here: this is WindowServer's own thread, NVRAM would refuse it
             return;
         }
         if (bootNow() != Connecting) return;
@@ -245,15 +250,16 @@
         const bool fresh = loop.pid[0] == pid && serving != pid;
         if (fresh) serving = pid;
         IOLockUnlock(bootLock);
-        if (fresh) bootLater(goodCall, 61);
+        if (fresh) bootLater(goodFlight, goodCall, 61);
     }
-    static void bootLater(thread_call_t call, unsigned seconds) {
+    static void bootLater(TVKFlight &flight, thread_call_t call, unsigned seconds) {
         uint64_t when;
         clock_interval_to_deadline(seconds, kSecondScale, &when);
-        thread_call_enter_delayed(call, when); // a call that is still waiting gets the new time
+        flight.arm(call, when); // a call that is still waiting gets the new time
     }
     static void bootGood(thread_call_param_t me, thread_call_param_t) {
         auto self = static_cast<TVKAccel *>(me);
+        TVKFlight::Run run(self->goodFlight);
         IOLockLock(self->bootLock);
         const int pid = self->serving;
         const bool good = tvkGoodStart(&self->loop, pid, bootClock());
@@ -265,6 +271,9 @@
         self->setProperty("TVKBootGood", true);
         IOLog("TVKAccel boot: good, WindowServer pid %d has run for a minute\n", pid);
         bootCount(0);
-        bootLater(self->syncCall, 16 * 60); // the first sync of this boot was spent on raising the count
+        bootLater(self->syncFlight, self->syncCall, 16 * 60); // the first sync of this boot was spent on raising the count
     }
-    static void bootSync(thread_call_param_t, thread_call_param_t) { bootCount(0); }
+    static void bootSync(thread_call_param_t me, thread_call_param_t) {
+        TVKFlight::Run run(static_cast<TVKAccel *>(me)->syncFlight);
+        bootCount(0);
+    }

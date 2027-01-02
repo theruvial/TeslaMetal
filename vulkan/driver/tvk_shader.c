@@ -2887,6 +2887,16 @@ tvk_group_tex_reads(nir_shader *nir, unsigned limit)
    return progress;
 }
 
+/* A cached shader's counts come with the data and index these tables (review 2027-01-01). */
+static bool
+tvk_counts_fit(const struct tvk_shader *sh)
+{
+   return sh->constant_count <= TVK_MAX_UBOS && sh->const_site_count <= TVK_MAX_CONST_SITES &&
+          sh->ssbo_count <= TVK_MAX_SSBOS && sh->ubo_count <= TVK_MAX_UBOS && sh->tex_count <= TVK_MAX_TEXTURES &&
+          sh->smp_count <= TVK_MAX_TEXTURES && sh->img_count <= TVK_MAX_IMAGES &&
+          sh->gfx.in_nr <= TVK_MAX_VARYINGS && sh->gfx.out_nr <= TVK_MAX_VARYINGS;
+}
+
 static VkResult
 tvk_read_shader(struct vk_device *vk_dev, struct blob_reader *blob, unsigned fast,
                 const VkAllocationCallbacks *pAllocator, struct vk_shader **shader_out)
@@ -2910,7 +2920,9 @@ tvk_read_shader(struct vk_device *vk_dev, struct blob_reader *blob, unsigned fas
        (extra && fast && (fast >= 2 || stage != MESA_SHADER_FRAGMENT)) ||
        !!sh->constant_count != !!fast ||
        sh->constant_count + sh->ubo_count > TVK_MAX_UBOS ||
-       blob->overrun || !sh->code_size || (sh->reloc_size && tvk_reloc_size(reloc) != sh->reloc_size)) {
+       blob->overrun || !sh->code_size || !tvk_counts_fit(sh) ||
+       /* the size is read from the record's first 16 bytes */
+       (sh->reloc_size && (sh->reloc_size < 16 || tvk_reloc_size(reloc) != sh->reloc_size))) {
       vk_shader_free(&dev->vk, pAllocator, &sh->vk);
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
    }

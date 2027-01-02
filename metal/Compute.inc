@@ -205,7 +205,9 @@ SLOTS(,vertex)
     VALIDATE(ps&&l.width&&l.height&&l.depth&&l.width<=512&&l.height<=512&&l.depth<=64);
     TVComputeState *p=(TVComputeState *)ps;
     NSUInteger n=l.width*l.height*l.depth;
-    VALIDATE(n<=p->info[0]&&(!p->multiple||!(n%32)));
+    // The multiple is the program's promise about the sizes it passes: dispatchThreads checks that one, not its
+    // own smaller edge boxes (review 2027-01-02).
+    VALIDATE(n<=p->info[0]&&(box||!p->multiple||!(n%32)));
     if(!b&&(!g.width||!g.height||!g.depth))return;
     VALIDATE(g.width<=65535&&g.height<=65535&&g.depth<=65535);
     uint32_t region[]={0,0,0,(uint32_t)((l.width-1)|((l.height-1)<<10)|((l.depth-1)<<20)),
@@ -237,7 +239,7 @@ SLOTS(,vertex)
     uint32_t local[]={l.width,l.height,l.depth};
     int count=tvSplitGrid(grid,local,boxes);
     TVComputeState *p=(TVComputeState *)ps;
-    VALIDATE(count>=0&&l.width*l.height*l.depth<=p->info[0]);
+    VALIDATE(count>=0&&l.width*l.height*l.depth<=p->info[0]&&(!p->multiple||!(l.width*l.height*l.depth%32)));
     for(int i=0;i<count&&!cmd->failure;i++){
         TVBox *b=&boxes[i];
         MTLSize g=MTLSizeMake(b->groups[0],b->groups[1],b->groups[2]);

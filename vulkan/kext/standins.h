@@ -53,12 +53,14 @@ static int sysArg,importArg,pciCommand=6;
 static int boot,off,denyOpen,uid,unmaps,failMapping,opens,tasks,allocated;
 static task_t kernel_task=&boot,task=&uid;
 static unsigned pos;
-alignas(16) static char pool[120000000] /* bump-only fixture includes extra devices and larger page arrays; round 9: the move window slot table grows struct gpu by ~152 KiB per device (128 KiB of window slot records, ~24 KiB of per-object move fields) */;
+alignas(16) static char pool[160000000] /* bump-only fixture includes extra devices and larger page arrays; round 9: the move window slot table grows struct gpu by ~152 KiB per device (128 KiB of window slot records, ~24 KiB of per-object move fields) */;
 static uint64_t snapshot[184u<<17];
 static bool failSnapshot;
+static int failSnapshots; // only the next so many
 static void *IOMalloc(size_t n){
     if(n >= (32u<<20)) {
         if(failSnapshot || n>sizeof(snapshot)) return nullptr;
+        if(failSnapshots) { --failSnapshots; return nullptr; }
         ++allocated;
         return snapshot;
     }
@@ -71,7 +73,7 @@ static void IOFree(void*,size_t){--allocated;}
 void *operator new(size_t n){return IOMalloc(n);}
 void operator delete(void *p) noexcept {IOFree(p,0);}
 // "tvkdirect" and "tvkdesktop" share k[3]=='d'; k[4] separates them.
-static int videoArg, idleArg, playerArg;
+static int videoArg, idleArg, playerArg, powerFails;
 static bool PE_parse_boot_argn(const char *k,int *v,unsigned){
     if(k[3]=='i' && k[4]=='d') { *v=idleArg; return idleArg!=0; }
     if(k[3]=='p' && k[4]=='l') { *v=playerArg; return playerArg!=0; }
@@ -400,7 +402,7 @@ struct IOService:OSObject {
     int joined=0;
     void PMinit(){} void PMstop(){joined=0;}
     void joinPMtree(IOService *child){child->joined=1;}
-    IOReturn registerPowerDriver(IOService*,IOPMPowerState*,unsigned long){return 0;}
+    IOReturn registerPowerDriver(IOService*,IOPMPowerState*,unsigned long){return powerFails;}
     void changePowerStateTo(unsigned long){}
     virtual IOReturn setPowerState(unsigned long,IOService*){return 0;}
     virtual IOReturn setProperties(OSObject*){return kIOReturnUnsupported;}

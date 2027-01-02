@@ -519,7 +519,8 @@ tvk_run_indirect(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struc
          if (!cbo)
             continue;
          uint32_t v = 0;
-         if (!tvk_bo_borrow(dev, cbo)) {
+         /* the program chose the offset: a counter outside its buffer reads as 0 (review 2027-01-02) */
+         if (tvk_records_inside(cbo->size, ind->xfb_offset[b], 0, 1, 1) && !tvk_bo_borrow(dev, cbo)) {
             v = *(const uint32_t *)((const char *)cbo->map + ind->xfb_offset[b]);
             tvk_bo_return(dev, cbo);
          }
@@ -538,7 +539,12 @@ tvk_run_indirect(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struc
       return ret;
 
    if (ind->kind == TVK_IND_DECODE) {
-      tvk_decodificar(ind, (const uint8_t *)bo->map + ind->offset);
+      /* The offset and the row pitch come from the program's copy region. Blocks that do not all lie inside the
+       * buffer are not read: the texels become 0 (review 2027-01-02). */
+      if (tvk_records_inside(bo->size, ind->offset, ind->stride, ind->dec.bw * 4, ind->dec.bh) == ind->dec.bh)
+         tvk_decodificar(ind, (const uint8_t *)bo->map + ind->offset);
+      else
+         memset(ind->dec.dst, 0, (size_t)ind->dec.dpitch * ind->dec.bh * 4);
       goto out;
    }
    if (ind->kind == TVK_IND_QUERY_SUB) {
@@ -853,6 +859,22 @@ tvk_device_free_ring(struct tvk_device *dev)
       tvk_bo_free(dev->fd, &dev->ring);
    if (dev->big.handle)
       tvk_bo_free(dev->fd, &dev->big);
+}
+
+/* The locks and the reference table that tvk_device_init_engines makes. A creation that failed after it kept them
+ * (review 2027-01-01). */
+static void
+tvk_device_free_locks(struct tvk_device *dev)
+{
+   if (!dev->bo_refs)
+      return; /* not made yet */
+   simple_mtx_destroy(&dev->code_lock);
+   simple_mtx_destroy(&dev->txc_lock);
+   _mesa_hash_table_u64_destroy(dev->bo_refs);
+   simple_mtx_destroy(&dev->bo_refs_lock);
+   simple_mtx_destroy(&dev->bda_lock);
+   simple_mtx_destroy(&dev->map_lock);
+   simple_mtx_destroy(&dev->tls_lock);
 }
 
 #define OUT_MTHD(subc, mthd, n) (p[c++] = tvk_pkhdr((subc), (mthd), (n)))
@@ -1239,6 +1261,7 @@ fail_cache:
 fail_chan:
    tvk_device_free_bos(dev);
    tvk_device_free_ring(dev);
+   tvk_device_free_locks(dev);
    tvk_channel_free(&dev->chan);
 fail_fd:
    tvk_platform_close(dev->fd);
@@ -1264,15 +1287,9 @@ tvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       dev->fs_vacio->vk.ops->destroy(&dev->vk, &dev->fs_vacio->vk, &dev->vk.alloc);
    tvk_device_free_bos(dev);
    tvk_device_free_ring(dev);
-   simple_mtx_destroy(&dev->code_lock);
-   simple_mtx_destroy(&dev->txc_lock);
-   _mesa_hash_table_u64_destroy(dev->bo_refs);
-   simple_mtx_destroy(&dev->bo_refs_lock);
-   simple_mtx_destroy(&dev->bda_lock);
-   simple_mtx_destroy(&dev->map_lock);
    if (dev->tls_nuevo.handle)
       tvk_bo_free(dev->fd, &dev->tls_nuevo);
-   simple_mtx_destroy(&dev->tls_lock);
+   tvk_device_free_locks(dev);
    tvk_channel_free(&dev->chan);
    tvk_platform_close(dev->fd);
    vk_device_finish(&dev->vk);

@@ -1380,6 +1380,8 @@ bool TVKDisplayPipe::init(IOGraphicsAccelerator2 *accel, IOAccelDisplayMachine *
     if (!at) { tvkScanService = accel; tvkFirstPipe = this; }
     TVKSTEP("pipe init: calling IOAccelLegacyDisplayPipe::init");
     bool ok = IOAccelLegacyDisplayPipe::init(accel, machine, fb, at);
+    // A refused pipe goes away: nothing may reach it through this pointer (review 2027-01-01).
+    if (!ok && tvkFirstPipe == this) tvkFirstPipe = nullptr;
     if (ok && !at) {
         tvkScreen = fb;
         if (tvkPipeLevel == 2 && frames.worker) thread_call_enter(frames.worker);

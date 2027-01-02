@@ -8,7 +8,7 @@ static bool windowShowsFront(uint64_t base, uint32_t storage, TVKLook *look) {
     auto range = IODeviceMemory::withRange(base, TVK_CONSOLE_BYTES);
     auto window = mapping(range, false, TVK_CONSOLE_BYTES);
     if (range) range->release();
-    if (front && window) {
+    if (front && window && tvkStorageFits(storage)) { // otherwise no pixel is looked at, which proves nothing
         unsigned first = 0;
         for (unsigned i = 0; i < TVK_LOOKS; ++i) {
             const unsigned x = tvkLookX(i), y = tvkLookY(i);

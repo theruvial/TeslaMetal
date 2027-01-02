@@ -219,10 +219,10 @@ int IOServiceClose(io_connect_t port)
 }
 
 static unsigned expected_access = 3;
-int IOConnectMapMemory64(io_connect_t port, uint32_t type, uint32_t task, uint64_t *addr,
-                         uint64_t *size, uint32_t options)
+/* The shipped transport maps and unmaps with externalMethod selectors 1 and 2 (TVK_SHADOW_SELECTORS here). */
+static int
+map_buffer(io_connect_t port, uint32_t type, uint64_t *addr, uint64_t *size)
 {
-   assert(task == 99 && !*addr && !*size && options == kIOMapAnywhere);
    struct tvk_mapping m;
    OK(tvk_mapping_take(&core, port, type, &m));
    assert(m.access == expected_access);
@@ -240,14 +240,14 @@ int IOConnectMapMemory64(io_connect_t port, uint32_t type, uint32_t task, uint64
    return 0;
 }
 
-int IOConnectUnmapMemory64(io_connect_t port, uint32_t type, uint32_t task, uint64_t addr)
+static int
+unmap_buffer(io_connect_t port, uint32_t type)
 {
-   assert(task == 99);
    if (unmap_error)
       return unmap_error;
    for (unsigned i = 1; i <= 1030; i++) {
       struct page *p = &pages[i];
-      if (p->owner == port && p->type == type && (uintptr_t)p->bytes == addr) {
+      if (p->owner == port && p->type == type && p->mapping) {
          drop(p);
          return 0;
       }
@@ -259,6 +259,16 @@ int IOConnectCallMethod(io_connect_t port, uint32_t selector, const uint64_t *sc
                         const void *input, size_t n, uint64_t *status, uint32_t *count,
                         void *output, size_t *size)
 {
+   if (selector == 1 || selector == 2) {
+      /* Here the transport's `status` and `count` are the two scalars that come back. */
+      assert(ns == 1 && scalars && !input && !n && !output && !size);
+      if (selector == 2) {
+         assert(!status && !count);
+         return unmap_buffer(port, (uint32_t)scalars[0]);
+      }
+      assert(status && *count == 2);
+      return map_buffer(port, (uint32_t)scalars[0], &status[0], &status[1]);
+   }
    assert(!selector && !scalars && !ns && *count == 1 && (!!output == !!*size));
    calls++;
    if (call_error)

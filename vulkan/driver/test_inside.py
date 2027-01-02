@@ -55,4 +55,12 @@ loop = run.index('for (uint32_t k = 0; k < count; k++)')
 assert 'count = tvk_records_inside(bo->size, ind->offset, ind->stride,' in run[:loop]
 assert 'tvk_records_inside(cbo->size, ind->count_offset, 0, 1, 1)' in run[:loop]
 assert run.count('->map + ind->count_offset') == 1 and 'tvk_records_inside(bo->size, ind->offset, 0, 1, 1)' in run
+# The transform feedback counter and the blocks of an emulated BC6H/BC7 copy: both offsets come from the program
+# (review 2027-01-02).
+whole = device[device.index('tvk_run_indirect(struct tvk_device *dev'):device.index('/* Un command buffer entero')]
+xfb = whole[whole.index('if (ind->kind == TVK_IND_XFB) {'):whole.index('struct tvk_bo *bo = ind->bo;')]
+assert xfb.index('tvk_records_inside(cbo->size, ind->xfb_offset[b], 0, 1, 1)') < xfb.index('->map + ind->xfb_offset[b]')
+dec = whole[whole.index('if (ind->kind == TVK_IND_DECODE) {'):whole.index('if (ind->kind == TVK_IND_QUERY_SUB) {')]
+assert (dec.index('tvk_records_inside(bo->size, ind->offset, ind->stride, ind->dec.bw * 4, ind->dec.bh)')
+        < dec.index('tvk_decodificar(ind,'))
 print('Index data and indirect arguments are read only inside their buffers.')

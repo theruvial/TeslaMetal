@@ -196,6 +196,10 @@ static uint32_t prefix(struct gpu *g, uint32_t slot)
         if (e >= 0) {
             /* nv98_video.c: bind, then every memory handle is the VM object. */
             const struct gpu_video_unit *u = gpu_video_units + e;
+            /* A second name for the same engine. One binding each fits in SKIP, eight objects' worth did not
+             * (review 2027-01-01). */
+            if (seen & 1u << u->sub) continue;
+            seen |= 1u << u->sub;
             st(g, at, SET(u->sub, 0u, 1u));
             st(g, at + 4, o->handle);
             st(g, at + 8, SET(u->sub, 0x180u, u->dmas));

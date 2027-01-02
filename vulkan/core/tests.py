@@ -75,8 +75,11 @@ class Source(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
             tool("clang", "-O2", "-target", "x86_64-apple-macos12", "-mkernel", "-ffreestanding", "-fno-builtin",
                  "-Wall", "-Wextra", "-Werror", "-c", ROOT / "tvk_core.c", "-o", "mac.o", cwd=tmp)
-            if (BIN / "llvm-nm.exe").exists():
-                self.assertEqual(tool("llvm-nm", "-u", "mac.o", cwd=tmp, capture=True).strip(), "")
+            if not (BIN / "llvm-nm.exe").exists():
+                why = "SKIPPED: outside symbols not checked, no llvm-nm.exe in CLANG_BIN"
+                print(why, file=sys.stderr)
+                self.skipTest(why)
+            self.assertEqual(tool("llvm-nm", "-u", "mac.o", cwd=tmp, capture=True).strip(), "")
 
     def test_the_abi_header_also_compiles_as_cpp(self):
         tool("clang", "-fsyntax-only", "-x", "c++", "-std=c++17", "-ffreestanding", "-Wall", "-Werror",

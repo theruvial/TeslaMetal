@@ -2484,8 +2484,10 @@ SLOTS(Fragment,fragment)
     if(([a isKindOfClass:[TVTexture class]]&&a->scale)||([b isKindOfClass:[TVTexture class]]&&b->scale)){
         [cmd fail:@"texture blit on reduced IOSurface"];return;
     }
+    // One image may be both ends, but not one level and slice of it: those could overlap (review 2027-01-01).
     VALIDATE(region(a,o,n,sl,ss)&&region(b,d,n,dl,ds)&&a->pixel==b->pixel&&
-             a->image!=b->image&&trackSurface(cmd,a,NO)&&trackSurface(cmd,b,YES));
+             (a->image!=b->image||a->level+sl!=b->level+dl||a->slice+ss!=b->slice+ds)&&
+             trackSurface(cmd,a,NO)&&trackSurface(cmd,b,YES));
     [cmd->keep addObject:a];[cmd->keep addObject:b];name(cmd,(TVResource *)a);name(cmd,(TVResource *)b);barrier(cmd->cb);
     NOTE(cmd," image %lux%lu",(unsigned long)n.width,(unsigned long)n.height);
     vkCmdCopyImage(cmd->cb,a->image,VK_IMAGE_LAYOUT_GENERAL,b->image,VK_IMAGE_LAYOUT_GENERAL,1,&(VkImageCopy){
@@ -2574,6 +2576,8 @@ SLOTS(Fragment,fragment)
 // the drawable, the program's reference to the texture, and every command buffer that used it each
 // hold the borrowed object. When all three are out, the frame gets an image of its own, as before.
 - (TVTexture *)drawableImage:(MTLTextureDescriptor *)d{
+    // A program may ask from two threads: without the lock both could be lent the same image (review 2027-01-01).
+    @synchronized(self){
     const char *mode=getenv("TVK_METAL_DRAWABLES");
     BOOL pool=!mode||strcmp(mode,"fresh");
     for(int i=0;i<3;i++)if(ring[i]&&(!pool||ring[i]->w!=d.width||ring[i]->h!=d.height)){ring[i]=nil;lent[i]=nil;}
@@ -2588,6 +2592,7 @@ SLOTS(Fragment,fragment)
     TVTexture *t=lend(ring[slot]);
     lent[slot]=t;
     return t;
+    }
 }
 @end
 CALayer<TVKDrawableLayer> *TVKMetalCreateLayer(id<MTLDevice> d){
@@ -3087,9 +3092,13 @@ static TVTexture *attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAtt
         [self fail:recursive?@"recursive commit would block completion":@"command admission timeout"];
         [self settle];
         @synchronized(self){state=MTLCommandBufferStatusError;}
+        // The scheduled handlers run too, and first: a program may count on both (review 2027-01-01). The flag is set
+        // before them, so that one may call waitUntilScheduled.
+        [gate lock];scheduledDone=YES;[gate broadcast];[gate unlock];
 #ifdef TVK_PRESSURE
         inFlightWorker++;
 #endif
+        for(MTLCommandBufferHandler block in scheduled)block(self);
         for(MTLCommandBufferHandler block in handlers)block(self);
 #ifdef TVK_PRESSURE
         inFlightWorker--;

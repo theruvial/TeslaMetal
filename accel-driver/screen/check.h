@@ -26,8 +26,9 @@ static inline const char *tvkScreenRefusal(const TVKScreenFacts &f) {
     if (f.depth != 32) return "not 32 bits";
     if (f.rowBytes != TVKS_ROW) return "unexpected pitch";
     if (f.base == uint64_t(TVKS_STOLEN) + TVKS_OFFSET) return nullptr;
+    // Added, not subtracted: a window shorter than the offset made the subtraction wrap and pass (review 2027-01-01).
     for (unsigned i = 0; i < TVKS_BARS; ++i)
-        if (f.bar[i] && f.base == f.bar[i] + TVKS_OFFSET && TVKS_APERTURE <= f.barLength[i] - TVKS_OFFSET)
+        if (f.bar[i] && f.base == f.bar[i] + TVKS_OFFSET && TVKS_OFFSET + TVKS_APERTURE <= f.barLength[i])
             return nullptr;
     return "console is not at a known address";
 }

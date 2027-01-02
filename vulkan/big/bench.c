@@ -283,5 +283,8 @@ int main(int argc,char **argv)
     printf("{\"mode\":\"%s\",\"size\":\"%ux%u\",\"layers\":%u,\"frames\":%u,\"fps\":%.1f,\"chip_ms\":%.2f,\"worst_ms\":%.2f,"
         "\"mpix_s\":%.0f,\"image_mib\":%.1f,\"colours\":%u,\"centre\":\"%08x\"}\n",argv[1],w,h,n,f,f/el,1000*busy/f,1000*worst,
         (double)w*h*(layers?n:1)*f/busy/1e6,(color.bytes+depth.bytes+out.bytes)/1048576.0,colours,centre);
+    /* The numbers mean nothing if nothing was drawn. Pictures over 20 MiB are not read back (review 2027-01-01). */
+    REQUIRE(f,"no frame finished");
+    REQUIRE((unsigned long long)w*h*4>(20u<<20) || colours>1,"the picture read back has one colour");
     return 0;
 }

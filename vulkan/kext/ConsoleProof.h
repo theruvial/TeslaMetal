@@ -33,6 +33,9 @@ static inline unsigned tvkBlockAt(unsigned x, unsigned y, unsigned storage) {
     return y / rows * rows * 8192 + x / 16 * 64 * rows +
            4 * ((x & 1) | (y & 1) << 1 | (x & 2) << 1 | (y & 2) << 2 | (x & 12) << 2 | (in & ~3u) << 4);
 }
+// The largest block is 32 groups of four rows (display.h refuses more too). The height comes unchecked from a register,
+// and from 10 on tvkBlockAt would point past the mapped picture (review 2027-01-01).
+static inline bool tvkStorageFits(unsigned storage) { return (storage & 15) <= 5; }
 // 256 pixels in the middle of the screen, where the firmware and macOS draw their logo.
 enum { TVK_LOOKS = 256 };
 static inline unsigned tvkLookX(unsigned i) { return 517 + i % 16 * 17; }

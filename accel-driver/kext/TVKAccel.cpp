@@ -19,6 +19,7 @@
 #include <mach/kmod.h>
 #include <sys/proc.h>
 #include "../Gate.h"
+#include "../screen/Flight.h"
 #include "Family.h"
 #include "Objects.h"
 #include "Parents.h"
@@ -193,6 +194,9 @@ public:
             tvkPanelPower(true);
             return kIOReturnSuccess;
         }
+        // Steps 22 to 24 draw over the first present picture and switch the screen without flipLock. Not with tvkflip=1,
+        // where that picture may be the one on the screen (review 2027-01-01).
+        if (step >= 22 && step < 25 && tvkPresentMode) return kIOReturnBusy;
         if (step >= 20 && step < 25) return flip.step(step, OSDynamicCast(IOPCIDevice, card));
         if (!machine || !machine->getFramebufferCount()) return kIOReturnNotReady;
         IOLog("TVKAccel poke %u\n", step);
@@ -270,6 +274,17 @@ public:
         bootStop();
         tvkPresentOff();
         __atomic_store_n(&published, false, __ATOMIC_RELEASE);
+        // The boot timers and two other files hold this object: wait for a timer that is running, and let go of the rest
+        // (review 2027-01-01). goodCall first, as it arms syncCall. Not thread_call_cancel_wait: macOS refuses a kext that
+        // asks for it (review 2027-01-02). No timer call stops this service, so none waits for itself here.
+        const bool goodDone = goodFlight.finish(goodCall), syncDone = syncFlight.finish(syncCall),
+                   undoDone = undoFlight.finish(undoCall);
+        if (!goodDone || !syncDone || !undoDone)
+            IOLog("TVKAccel stopping with a boot timer still running: good %d, sync %d, undo %d\n", !goodDone, !syncDone,
+                  !undoDone);
+        extern IOService *tvkNode, *tvkScanService;
+        if (tvkNode == this) tvkNode = nullptr;
+        if (tvkScanService == this) tvkScanService = nullptr;
         IOGraphicsAccelerator2::stop(provider);
     }
 
@@ -369,9 +384,7 @@ public:
             ONCE("config missing or crosses a page, left alone\n");
             return;
         }
-        for (unsigned i = 0; i < 0x70; i += 16)
-            IOLog("TVKAccel config+0x%02x %016llx %016llx\n", i,
-                  *reinterpret_cast<uint64_t *>(p + i), *reinterpret_cast<uint64_t *>(p + i + 8));
+        // What the family left here is not logged: it holds kernel pointers (review 2027-01-01).
         auto word = [p](unsigned at, uint32_t v) { *reinterpret_cast<uint32_t *>(p + at) = v; };
         auto pair = [p](unsigned at, uint64_t v) { *reinterpret_cast<uint64_t *>(p + at) = v; };
         pair(0x00, reinterpret_cast<uint64_t>("TVKAccelerator"));

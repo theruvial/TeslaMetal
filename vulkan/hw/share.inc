@@ -167,6 +167,9 @@ int gpu_shared_request(struct gpu *g, uint32_t id,
     if (!in || ((uintptr_t)in&7) || n<sizeof(struct tvk_hdr)) return TVK_E_INVALID;
     if (out && m<=sizeof(struct gpu_status)) wipe(out,m);
     const struct tvk_hdr *h = in;
+    /* The reason belongs to this request only. One left from an app's request was logged for the next program's
+     * (review 2027-01-01). */
+    d->refused = 0;
     /* A driver looks the device up on a connection it then closes. That
      * must not take the turn, or cost a FIFO reset at the close. */
     if (h->op==TVK_OP_GET_INFO || h->op==TVK_OP_SYSTEM) return gpu_request(g,id,in,n,out,m);
@@ -190,7 +193,6 @@ int gpu_shared_request(struct gpu *g, uint32_t id,
                 if (o->flags & TVK_BUF_IMPORT) ++imports;
             }
         }
-        d->refused = 0;
         d->held_objects = count;
         d->held_arena = (uint32_t)(arena>>10);
         if (count >= (role==PLAYER ? PLAYER_OBJECTS : APP_OBJECTS)) { d->refused = 1; return TVK_E_QUOTA; }

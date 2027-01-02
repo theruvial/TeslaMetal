@@ -184,6 +184,7 @@ static void test_full_arena_and_object_limits_leave_desktop_room(void) {
     CHECK(CALL(d.owner[1].id,q,r)==TVK_E_QUOTA);
     CHECK(dev.share.refused==1 && dev.share.held_objects==512);
     CHECK(!CALL(d.owner[0].id,q,r));
+    CHECK(!dev.share.refused); /* the log must not lay the app's refusal on the desktop's next request */
     CHECK(!depart(&dev,&d,1) && !depart(&dev,&d,0));
 }
 static void test_import_needs_mode_two_and_the_callers_page(void) {
