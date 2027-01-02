@@ -92,6 +92,7 @@ static dispatch_queue_t submissions,completions;
 static BOOL inlineSubmit; // TVK_INLINE_SUBMIT, inline-submit: a command that is alone is submitted on the thread that commits
 static BOOL earlyFinish;  // TVK_EARLY_FINISH, early-finish: waiters wake after the handlers, not after the recording is freed
 static BOOL chipReads;    // TVK_CHIP_READS, chip-reads: the chip fetches a changed shared picture itself (chipRead)
+static int importMost=TVSlotsSafe; // registrations at once; more only with keepImports, and lowered to what the kernel allows
 static BOOL keepImports;  // TVK_KEEP_IMPORTS, keep-imports: the desktop keeps other programs' pictures registered with the chip (Imports.h)
 static BOOL urgentQueues; // TVK_QUEUE_QOS, queue-qos: both queues ask for user-interactive priority
 static BOOL switchedOn(NSString *dir,const char *variable,NSString *file){
@@ -208,6 +209,7 @@ static BOOL start(void) {
     earlyFinish=switchedOn(dir,"TVK_EARLY_FINISH",@"early-finish");
     chipReads=switchedOn(dir,"TVK_CHIP_READS",@"chip-reads");
     keepImports=desktopProgram()&&switchedOn(dir,"TVK_KEEP_IMPORTS",@"keep-imports");
+    importMost=tvSlotMost(keepImports);
     urgentQueues=switchedOn(dir,"TVK_QUEUE_QOS",@"queue-qos");
     dispatch_queue_attr_t order=DISPATCH_QUEUE_SERIAL;
     if(urgentQueues)order=dispatch_queue_attr_make_with_qos_class(order,QOS_CLASS_USER_INTERACTIVE,0);
@@ -828,7 +830,6 @@ static void reportStores(double elapsed){
 // A live buffer holds a busy slot for its entire lifetime. Only idle
 // IOSurface entries may be evicted. The kernel enforces global quotas.
 static unsigned importRefusals; // by the driver, not by the limits here
-static int importMost=TVSlots;  // lowered to what the kernel turned out to allow
 static VkBuffer importOnce(const void *owner,void *address,size_t bytes,BOOL metal,BOOL kept){
     @synchronized([TVBuffer class]){
         int n=tvSlotFind(imports,owner),act;
