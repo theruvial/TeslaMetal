@@ -1661,7 +1661,12 @@ bool TVKGPU::start(IOService *provider) {
                 ok = false;
             }
         }
-        if (ok && level == 3 && allowDesktop && !allowConsole && arg("tvkflip") == 1 && !gpu_show_enable(g)) {
+        // After a start with the lid closed the screen reads pictures in another order (0x8000), which nothing here
+        // writes. No picture switching for this start (review 2027-01-02).
+        const uint32_t layout = ok && arg("tvkflip") == 1 ? rd(g, 0x610b24) : 0x8003;
+        if (layout != 0x8003) IOLog("TVKGPU: no picture switching, the screen reads pictures as %x and not 8003\n", layout);
+        if (ok && level == 3 && allowDesktop && !allowConsole && arg("tvkflip") == 1 && layout == 0x8003 &&
+            !gpu_show_enable(g)) {
             enabled = true;
             IOLog("TVKGPU: the chip copies finished pictures for the screen, %u places\n", g->show_slots);
         }

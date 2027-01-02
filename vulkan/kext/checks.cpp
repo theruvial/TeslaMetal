@@ -724,6 +724,17 @@ extern "C" __declspec(dllexport) int check(){
     frontWords[0x80/4]=0x10002;
     frontWords[0x84/4]=0xfffffff;
     // Rounds 3 to 5 again with chip sharing on: the desktop must not notice.
+    {   // After a start with the lid closed the screen reads another layout: no picture switching (2027-01-02).
+        regs[0x610b24/4]=regs[0x610b20/4]=0x8000;
+        uid=88;
+        s=new TVKGPU;
+        CHECK(s->start(&pci) && !s->newUserClient(task,nullptr,0,&c));
+        a={};a.scalarOutputCount=1;a.scalarOutput=out;a.structureInput=&ch;a.structureInputSize=sizeof(ch);
+        a.structureOutput=&cr;a.structureOutputSize=sizeof(cr);
+        CHECK(!call() && !out[0] && !device->show_slots);
+        c->release(); s->stop(&pci); s->release();
+        regs[0x610b24/4]=regs[0x610b20/4]=0x8003;
+    }
     for(unsigned round=0;round<6;++round) {
         const unsigned death=round%3;
         shareArg=recoveryArg=round/3;
@@ -1005,6 +1016,7 @@ extern "C" __declspec(dllexport) int check(){
     CHECK(startsWithMemory(false));
     registryCase=0;
     sysArg=sysBefore;
+    regs[0x610b24/4]=regs[0x610b20/4]=0x8003; // picture switching below needs the usual layout
     // Both clients use the real externalMethod dispatch. Test admission
     // again on an open connection, and keep import tied to the caller.
     for (int mode=1;mode<=2;mode++) {
