@@ -56,6 +56,9 @@ static uint32_t rd_(void *c, uint32_t a) {
     if (a == 0x3204) return (reg[0x2604 / 4] | reg[0x2608 / 4]) >> 31 ? in : 0;
     if (a == 0x3210) return !taken(in);
     if (a == 0x3270) return 0;
+    /* On the test Mac the first video beside the desktop failed the exact comparison of this word, with no fault on
+     * record (2027-01-02). Bits 24 to 30 are neither the address nor ours, so they may say anything here. */
+    if ((a == 0x2604 || a == 0x2608) && (reg[0x2604 / 4] & reg[0x2608 / 4]) >> 31) return reg[a / 4] | 0x51000000;
     if (a == 0x100c94) return reg[(0x900000 + 4 * (reg[0x100c90 / 4] >> 24 & 7)) / 4];
     return reg[a / 4];
 }
@@ -142,7 +145,8 @@ static void st_(void *c, uint32_t a, uint32_t v) {
 }
 static void zero_(void *c, uint32_t a, uint32_t n) { for (uint32_t i = 0; i < n; i += 4) if (*word(a + i)) st_(c, a + i, 0); }
 static uint64_t now_(void *c) { (void)c; return clock_ns += 1000; }
-static void delay_(void *c, uint32_t us) { (void)c; clock_ns += us * 1000ull; }
+static uint64_t spun; /* waits under 100 us keep the processor busy, the kext sleeps through longer ones */
+static void delay_(void *c, uint32_t us) { (void)c; clock_ns += us * 1000ull; if (us < 100) spun += us * 1000ull; }
 static int safe_(void *c) { (void)c; return 0; }
 
 static struct tvk_submit_req batch[GPU_OWNERS];
@@ -495,6 +499,20 @@ static void an_app_whose_marker_never_comes_fails_alone(void) {
         CHECK(!go(GPU_DESKTOP) && !gpu_sync(&g) && !batch_of(GPU_DESKTOP));
     }
 }
+static void a_screen_copy_behind_the_decoder_lets_the_processor_rest(void) {
+    showing = 1;
+    three();
+    const uint64_t src = picture();
+    hold = 1;
+    gr_ns = 2 * MS;
+    CHECK(!go(GPU_PLAYER) && !gpu_select(&g, id_of(GPU_DESKTOP)) && !g.pending);
+    const uint64_t began = clock_ns;
+    spun = 0;
+    CHECK(!gpu_show(&g, src, 0x30, 0));
+    CHECK(clock_ns - began > 8 * MS);
+    CHECK(spun <= MS / 2);
+    showing = 0;
+}
 static void the_fourth_fault_in_a_minute_is_final(void) {
     three();
     for (unsigned i = 0; i < 4; i++) {
@@ -538,6 +556,7 @@ int main(void) {
     a_desktop_that_hangs_gets_the_chip_back();
     an_app_answers_for_its_own_hang_only();
     an_app_whose_marker_never_comes_fails_alone();
+    a_screen_copy_behind_the_decoder_lets_the_processor_rest();
     the_fourth_fault_in_a_minute_is_final();
     switching_video_off_is_refused_while_it_works_beside();
     puts("a video channel beside the desktop's: passed");

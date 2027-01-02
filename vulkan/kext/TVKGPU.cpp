@@ -27,6 +27,7 @@
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <kern/task.h>
+#include <kern/sched_prim.h>
 extern "C" {
 extern kern_return_t _start(kmod_info_t *, void *);
 extern kern_return_t _stop(kmod_info_t *, void *);
@@ -66,9 +67,16 @@ static uint64_t clockNS(void *) {
 // How often a running batch is looked at. There is no completion interrupt: at 1 ms every batch was noticed up to
 // 1 ms late, and WindowServer waits for each of the four batches of a picture in turn (2026-12-30).
 enum { TICK_US = 100 };
+// IODelay keeps the processor busy, which is heat for nothing when the chip has a video picture to finish first. Every
+// caller may sleep: the same waits go on in whole milliseconds. Few microseconds are not worth a switch (2027-01-02).
+enum { NAP_US = 100 };
 static void pauseUS(void *, uint32_t us) {
     if (us >= 1000) IOSleep(us / 1000);
-    if (us % 1000) IODelay(us % 1000);
+    us %= 1000;
+    int here;
+    if (us >= NAP_US && assert_wait_timeout(&here, THREAD_UNINT, us, NSEC_PER_USEC) == THREAD_WAITING)
+        thread_block(THREAD_CONTINUE_NULL);
+    else if (us) IODelay(us);
 }
 static IOMemoryMap *mapping(IODeviceMemory *range, bool writable, uint64_t bytes, bool combine = false) {
     if (!range || range->getLength() < bytes) return nullptr;
@@ -1025,10 +1033,11 @@ void TVKGPU::keepLost() {
         // Hardware may still DMA. Keep this instance and its reservations until reboot.
         pinned = true;
         retain();
-        IOLog("TVKGPU: device lost, reason 0x%x, retaining arena until reboot. fifo 0x%x trap 0x%x 0x%x vm 0x%x by 0x%x 0x%x active %u copy 0x%x 0x%x 0x%x 0x%x 0x%x\n",
+        IOLog("TVKGPU: device lost, reason 0x%x, retaining arena until reboot. fifo 0x%x trap 0x%x 0x%x vm 0x%x by 0x%x 0x%x active %u copy 0x%x 0x%x 0x%x 0x%x 0x%x slot 0x%x=0x%x held 0x%x more 0x%x\n",
               g->s.reason, g->s.value[6], g->s.value[20], g->s.value[21], g->s.value[2], g->vm_fault[2], g->vm_fault[1],
               g->s.active & 0xffff,
-              g->s.value[23], g->s.value[12], g->s.value[13], g->s.value[14], g->s.value[15]);
+              g->s.value[23], g->s.value[12], g->s.value[13], g->s.value[14], g->s.value[15],
+              g->s.reg[7], g->s.value[7], g->s.value[8], g->slot_more);
         IOLockWakeup(lock, g, false);
     }
 }
@@ -1036,8 +1045,10 @@ void TVKGPU::keepLost() {
 void TVKGPU::finish(bool wait) {
     if (!g->pending || g->s.lost) return;
     unsigned before = g->resets;
+    const uint32_t more = g->slot_more;
     if (wait) gpu_sync(g);
     else gpu_poll(g);
+    if (more != g->slot_more) IOLog("TVKGPU: the channel table shows bits 0x%x beside ours\n", g->slot_more);
     if (!g->pending && !gpu_app(g)) quiet=mach_absolute_time();
     if (before != g->resets)
         // nouveau nv50_fb_intr: the address is in words 3 to 5, bit 8 of word 5 says read. A write below 4 GiB leaves

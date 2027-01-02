@@ -115,6 +115,11 @@ static void IOSleep(int){
     if(mutateTail) ++arenaWords[mutateTail-1];
 }
 static void IODelay(int){}
+#define NSEC_PER_USEC 1000u
+enum { THREAD_WAITING=-1 };
+#define THREAD_CONTINUE_NULL nullptr
+static int assert_wait_timeout(void *,int,unsigned,unsigned) { return THREAD_WAITING; }
+static int thread_block(void *) { return 1; }
 struct IOLock {bool held=false;};
 static IOLock *IOLockAlloc(){return new IOLock;}
 static void IOLockFree(IOLock*l){delete l;}

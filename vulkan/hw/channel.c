@@ -209,7 +209,7 @@ int gpu_channel_create(void *ctx, uint32_t client, uint64_t ref,
         if (same ? gpu_retire_beside(g) : chid == 2 && gpu_drain_beside(g)) return -1;
     }
     const uint32_t SLOT = 0x2600 + 4 * chid, IB_GET = 0xc00088 + 0x2000 * chid;
-    if (unhealthy(g) || rd(g, SLOT) || busy(g) || unhealthy(g))
+    if (unhealthy(g) || !gpu_slot_is(g, SLOT, 0) || busy(g) || unhealthy(g))
         return gpu_fault(g, 0xc001);
 
     write_instance(g, objects, count);
@@ -220,11 +220,11 @@ int gpu_channel_create(void *ctx, uint32_t client, uint64_t ref,
 
     g->chid = chid; /* not earlier: waiting for the other channel above clears it */
     wr(g, SLOT, gpu_private(g, FC) >> 8);
-    if (gpu_wait(g, SLOT, ~0u, gpu_private(g, FC) >> 8) || unhealthy(g))
+    if (gpu_wait(g, SLOT, GPU_SLOT_OURS, gpu_private(g, FC) >> 8) || unhealthy(g))
         return gpu_fault(g, 0xc003);
     g->s.bound = 1; /* until proven stopped, including partial enable */
     wr(g, SLOT, (0x80000000u | (gpu_private(g, FC) >> 8)));
-    if (commit_list(g, 1) || rd(g, SLOT) != (0x80000000u | (gpu_private(g, FC) >> 8)) ||
+    if (commit_list(g, 1) || !gpu_slot_is(g, SLOT, 0x80000000u | (gpu_private(g, FC) >> 8)) ||
         rd(g, IB_GET) || unhealthy(g))
         return gpu_fault(g, 0xc003);
     g->s.put = 0;
@@ -247,12 +247,12 @@ int gpu_channel_stop(void *ctx, uint64_t cookie)
 
     uint32_t reason = 0xc004;
     if (gpu_drain(g) || (g->chid == 2 && gpu_drain_beside(g)) || busy(g) || rd(g, IB_GET) != g->s.put ||
-        rd(g, SLOT) != (0x80000000u | (gpu_private(g, FC) >> 8)) || (rd(g, MASK) & 0x3f) != 0x3f ||
+        !gpu_slot_is(g, SLOT, 0x80000000u | (gpu_private(g, FC) >> 8)) || (rd(g, MASK) & 0x3f) != 0x3f ||
         unhealthy(g)) goto retain;
 
     reason = 0xc005;
     wr(g, SLOT, gpu_private(g, FC) >> 8);
-    if (commit_list(g, 0) || rd(g, SLOT) != gpu_private(g, FC) >> 8 || unhealthy(g)) goto retain;
+    if (commit_list(g, 0) || !gpu_slot_is(g, SLOT, gpu_private(g, FC) >> 8) || unhealthy(g)) goto retain;
 
     reason = 0xc006;
     uint32_t mask = rd(g, MASK);
@@ -278,7 +278,7 @@ int gpu_channel_stop(void *ctx, uint64_t cookie)
 
     reason = 0xc007;
     wr(g, SLOT, 0);
-    if (rd(g, SLOT) || (rd(g, MASK) & 0x3f) != 0x3f ||
+    if (!gpu_slot_is(g, SLOT, 0) || (rd(g, MASK) & 0x3f) != 0x3f ||
         busy(g) || unhealthy(g)) goto retain;
 
     reason = 0xc008;
