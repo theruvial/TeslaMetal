@@ -1326,6 +1326,7 @@ extern "C" __declspec(dllexport) int check(){
         regs[0x100e10/4]=regs[0x100e14/4]=0; regs[0x200/4]=0x40030000; regs[0x32f4/4]=0; regs[0x2604/4]=0x0f7b96f9;
         s->setPowerState(1,nullptr);
         CHECK(s->woke && !s->cold && regs[word]!=TVKRelight::Busy && !device->s.lost);
+        CHECK(s->restoredSignals==2); // after the registers and after the panel: the accelerator sets its light again
         s->stop(&pci); s->release();
         wakeArg=0;
         for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];

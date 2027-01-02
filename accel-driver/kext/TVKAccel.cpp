@@ -272,6 +272,7 @@ public:
     void stop(IOService *provider) override {
         TRACE();
         bootStop();
+        tvkPanelForget();
         tvkPresentOff();
         __atomic_store_n(&published, false, __ATOMIC_RELEASE);
         // The boot timers and two other files hold this object: wait for a timer that is running, and let go of the rest

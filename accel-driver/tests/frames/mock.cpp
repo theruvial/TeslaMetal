@@ -59,7 +59,13 @@ struct OSDictionary {void release(){}};
 struct IOService;
 struct OSIterator {IOService *getNextObject(){return nullptr;} void release(){}};
 #define OSDynamicCast(T,x) static_cast<T*>(x)
+typedef unsigned long vm_size_t;
+typedef uint32_t UInt32;
+#define iokit_vendor_specific_msg(n) (0xe3ff8000u+(n))
+struct IONotifier {void remove(){}};
+static const int gIOGeneralInterest=0;
 struct IOService {
+    IONotifier *registerInterest(int,int (*)(void*,void*,UInt32,IOService*,void*,vm_size_t),void*,void*){return nullptr;}
     unsigned removed;
     void removeProperty(const char*){++removed;}
     void setProperty(const char*,const void*,unsigned){}

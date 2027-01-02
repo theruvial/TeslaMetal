@@ -7,6 +7,30 @@ static TVKPanelLight panelLight;
 static thread_call_t panelCall;
 static int panelWanted = 1;
 static int32_t panelSlider = -1; // a brightness not yet written
+static IONotifier *panelRestored; // the GPU driver says that it put the chip's registers back
+
+// The GPU driver restores the registers of a cold chip from what it saved with the display off. It may do that after
+// macOS already asked for light, so macOS's latest order is applied again (review 2027-01-02). The number matches
+// TVKGPU.cpp. No lock here: the sender holds its own.
+#define TVK_MESSAGE_CHIP_RESTORED iokit_vendor_specific_msg(1)
+static IOReturn chipRestored(void *, void *, UInt32 message, IOService *, void *, vm_size_t) {
+    if (message == TVK_MESSAGE_CHIP_RESTORED && panelCall) thread_call_enter(panelCall);
+    return kIOReturnSuccess;
+}
+// Once, from the panel's own thread: the GPU driver can start after this one, and it is there by the first display sleep.
+static void panelListen() {
+    if (panelRestored) return;
+    auto match = IOService::serviceMatching("TVKGPU");
+    auto services = match ? IOService::getMatchingServices(match) : nullptr;
+    if (match) match->release();
+    if (auto gpu = services ? OSDynamicCast(IOService, services->getNextObject()) : nullptr)
+        panelRestored = gpu->registerInterest(gIOGeneralInterest, chipRestored, nullptr, nullptr);
+    if (services) services->release();
+}
+void tvkPanelForget() {
+    if (panelRestored) panelRestored->remove();
+    panelRestored = nullptr;
+}
 
 static bool blackPicture() {
     if (!tvkPresentReady()) return false;
@@ -28,6 +52,7 @@ static bool blackPicture() {
 static void panelWork(thread_call_param_t, thread_call_param_t) {
     const bool on = __atomic_load_n(&panelWanted, __ATOMIC_ACQUIRE);
     if (!screenSwitch.bar) return;
+    panelListen();
     const int32_t slider = __atomic_exchange_n(&panelSlider, -1, __ATOMIC_ACQ_REL);
     const auto show = [](const char *when) {
         for (uint32_t i = 0, a = 0; i < TVKPanelLight::Outputs; ++i, a += TVKPanelLight::Step)

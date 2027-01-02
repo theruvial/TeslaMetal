@@ -6,6 +6,7 @@
 // (nvrm-accel.cpp:1491 at 9b26f256, 2026-12-18). SPDX-License-Identifier: GPL-3.0-only
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <kern/thread_call.h>
 #include <kern/clock.h>

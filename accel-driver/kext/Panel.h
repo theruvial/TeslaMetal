@@ -17,8 +17,8 @@ struct TVKPanelLight {
         const uint32_t scale = io.rd(Scale), level = io.rd(Level);
         if (scale == ~0u || level == ~0u || !(scale & Value)) return false;
         const uint32_t want = (level & ~(Value | New)) | tvkDuty(slider, scale & Value);
-        if (dark) kept[0] = want;
-        else io.wr(Level, want | New);
+        kept[0] = want; // on() writes it again if a wake of the chip puts an older level back
+        if (!dark) io.wr(Level, want | New);
         return true;
     }
     // How many outputs were changed; 0 if there is no light to turn off, or it is off already.
@@ -38,9 +38,10 @@ struct TVKPanelLight {
         unsigned n = 0;
         dark = false;
         for (uint32_t i = 0; i < Outputs; ++i) {
-            if (!kept[i]) continue;
+            // The level stays kept: the GPU driver restores the chip's registers after a wake, possibly after this has
+            // already run, and writes the dark level saved at sleep (review 2027-01-02). Called again, this puts it back.
+            if (!kept[i] || (io.rd(Level + i * Step) & Value) == (kept[i] & Value)) continue;
             io.wr(Level + i * Step, kept[i] | New);
-            kept[i] = 0;
             ++n;
         }
         return n;

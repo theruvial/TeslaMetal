@@ -1252,6 +1252,10 @@ struct TVKWakeIo {
 };
 
 // One line per register. A "FAULT" line names the access that set the bus fault bit and what the bus recorded.
+// Sent to whoever watches this service after it wrote saved registers back. The saved light is the one of the sleeping
+// display, and macOS may have asked for light again before the restore ran (review 2027-01-02). Panel.inc has the number.
+#define TVK_MESSAGE_CHIP_RESTORED iokit_vendor_specific_msg(1)
+
 static void wakeSay(const char *name, uint32_t at, uint32_t was, uint32_t found, uint32_t now) {
     IOLog("TVKGPU wake: %s %06x before %08x cold %08x now %08x\n", name, at, was, found, now);
 }
@@ -1285,6 +1289,7 @@ void TVKGPU::relightPanel() {
     else
         IOLog("TVKGPU wake: screen not restored\n");
     TVKRelight::tell(io, TVKRelight::inUse(io));
+    messageClients(TVK_MESSAGE_CHIP_RESTORED); // the panel's scripts may have set the light again
 }
 
 // Under the device lock.
@@ -1321,6 +1326,7 @@ void TVKGPU::resume() {
         if (posted) IOLog("TVKGPU wake: start-up scripts done\n");
         else IOLog("TVKGPU wake: start-up scripts incomplete\n");
         wakeState.restore(io, wakeSay);
+        messageClients(TVK_MESSAGE_CHIP_RESTORED); // the panel's light: see chipRestored in the accelerator's Panel.inc
         cold = true;
         woke = true;
     } else if (wakeSwitch && wakeState.saved) {
@@ -1514,6 +1520,7 @@ IOReturn TVKGPU::replay(uint64_t number) {
             const bool lit = r.run(io, reinterpret_cast<const uint8_t *>(biosImage), biosSize, wakeState, relight, wakeSay);
             IOLog("TVKGPU wake: replay %u: %s\n", replays, lit ? "screen taken" : "screen not restored");
             TVKRelight::tell(io, TVKRelight::inUse(io));
+            messageClients(TVK_MESSAGE_CHIP_RESTORED); // a replay writes the light saved at sleep too
             result = lit ? kIOReturnSuccess : kIOReturnIOError;
         }
     }

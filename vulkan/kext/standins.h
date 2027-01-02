@@ -376,11 +376,14 @@ static PE_Video console;
 struct IOPlatformExpert {IOReturn getConsoleInfo(PE_Video *v){*v=console;return kIOReturnSuccess;}};
 static IOPlatformExpert platform;
 enum{kIOPMPowerOn=2,kIOPMDeviceUsable=0x8000,kIOPMAckImplied=0};
+#define iokit_vendor_specific_msg(n) (0xe3ff8000u+(n))
 struct IOPMPowerState{unsigned long version,capabilityFlags,outputPowerCharacter,inputPowerRequirement,rest[8];};
 struct IOService:OSObject {
     static IOPlatformExpert *getPlatform(){return &platform;}
     virtual IOReturn callPlatformFunction(const OSSymbol*,bool,void*,void*,void*,void*){return kIOReturnUnsupported;}
     static int serviceMatching(const char*){return 1;}
+    int restoredSignals=0;
+    IOReturn messageClients(UInt32 message,void* =nullptr,vm_size_t=0){if(message==iokit_vendor_specific_msg(1))++restoredSignals;return kIOReturnSuccess;}
     IONotifier *addMatchingNotification(int,int,bool(*found)(void*,void*,IOService*,IONotifier*),void *d,void *r){
         found(d,r,this,nullptr);
         return new IONotifier;
