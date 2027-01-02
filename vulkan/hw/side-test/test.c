@@ -56,6 +56,9 @@ static uint32_t rd_(void *c, uint32_t a) {
     if (a == 0x3204) return (reg[0x2604 / 4] | reg[0x2608 / 4]) >> 31 ? in : 0;
     if (a == 0x3210) return !taken(in);
     if (a == 0x3270) return 0;
+    /* On the test Mac the first video beside the desktop failed the exact comparison of this word, with no fault on
+     * record (2027-01-02). Bits 24 to 30 are neither the address nor ours, so they may say anything here. */
+    if ((a == 0x2604 || a == 0x2608) && (reg[0x2604 / 4] & reg[0x2608 / 4]) >> 31) return reg[a / 4] | 0x51000000;
     if (a == 0x100c94) return reg[(0x900000 + 4 * (reg[0x100c90 / 4] >> 24 & 7)) / 4];
     return reg[a / 4];
 }

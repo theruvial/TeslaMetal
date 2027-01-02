@@ -144,6 +144,7 @@ struct gpu {
  uint64_t reset_time[3];
  uint32_t video_mc; /* PMC enable before the video engines came on, 0 when they are off */
     uint32_t video_idle[3]; /* what each engine's busy register (0x04c) read when it had nothing to do */
+ uint32_t slot_more;      /* bits 24 to 30 seen in the channel table, see gpu_slot_is */
  uint32_t video_seen[3][4]; /* per engine at the last start: 0x12c, 0x108, 0x008, 0x100c90 */
  uint32_t video_clock[6];  /* at the last start: 0x41a4, 0x471c, 0xe820, 0xe824, 0xe8a0, 0xe8a4 */
  struct tvk_engine_object bindings[TVK_MAX_CHANNEL_OBJECTS];
@@ -206,6 +207,15 @@ static inline void gpu_expose(struct gpu *g, uint32_t index) {
  g->exposed[index / 64] |= 1ull << (index % 64);
 }
 static inline uint32_t rd(struct gpu*g,uint32_t a){return g->io.rd(g->io.ctx,a);}
+/* Does this line of the channel table still say what we wrote? Bit 31 is "in use" and the low 24 bits are the address
+ * (nouveau's mask for G84 and later). The bits between are not ours: the first video beside the desktop failed when the
+ * whole word was compared, with no fault on record (2027-01-02). They are kept for the log. */
+#define GPU_SLOT_OURS 0x80ffffffu
+static inline int gpu_slot_is(struct gpu *g,uint32_t reg,uint32_t want) {
+    const uint32_t word=rd(g,reg);
+    if (word!=~0u) g->slot_more|=word&~GPU_SLOT_OURS;
+    return !((word^want)&GPU_SLOT_OURS);
+}
 static inline void wr(struct gpu*g,uint32_t a,uint32_t v){g->io.wr(g->io.ctx,a,v);}
 static inline uint32_t ld(struct gpu*g,uint32_t a){return g->io.load(g->io.ctx,a);}
 static inline void st(struct gpu*g,uint32_t a,uint32_t v){g->io.store(g->io.ctx,a,v);}

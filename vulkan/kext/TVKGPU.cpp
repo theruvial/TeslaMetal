@@ -1025,10 +1025,11 @@ void TVKGPU::keepLost() {
         // Hardware may still DMA. Keep this instance and its reservations until reboot.
         pinned = true;
         retain();
-        IOLog("TVKGPU: device lost, reason 0x%x, retaining arena until reboot. fifo 0x%x trap 0x%x 0x%x vm 0x%x by 0x%x 0x%x active %u copy 0x%x 0x%x 0x%x 0x%x 0x%x\n",
+        IOLog("TVKGPU: device lost, reason 0x%x, retaining arena until reboot. fifo 0x%x trap 0x%x 0x%x vm 0x%x by 0x%x 0x%x active %u copy 0x%x 0x%x 0x%x 0x%x 0x%x slot 0x%x=0x%x held 0x%x more 0x%x\n",
               g->s.reason, g->s.value[6], g->s.value[20], g->s.value[21], g->s.value[2], g->vm_fault[2], g->vm_fault[1],
               g->s.active & 0xffff,
-              g->s.value[23], g->s.value[12], g->s.value[13], g->s.value[14], g->s.value[15]);
+              g->s.value[23], g->s.value[12], g->s.value[13], g->s.value[14], g->s.value[15],
+              g->s.reg[7], g->s.value[7], g->s.value[8], g->slot_more);
         IOLockWakeup(lock, g, false);
     }
 }
@@ -1036,8 +1037,10 @@ void TVKGPU::keepLost() {
 void TVKGPU::finish(bool wait) {
     if (!g->pending || g->s.lost) return;
     unsigned before = g->resets;
+    const uint32_t more = g->slot_more;
     if (wait) gpu_sync(g);
     else gpu_poll(g);
+    if (more != g->slot_more) IOLog("TVKGPU: the channel table shows bits 0x%x beside ours\n", g->slot_more);
     if (!g->pending && !gpu_app(g)) quiet=mach_absolute_time();
     if (before != g->resets)
         // nouveau nv50_fb_intr: the address is in words 3 to 5, bit 8 of word 5 says read. A write below 4 GiB leaves

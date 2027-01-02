@@ -139,7 +139,7 @@ static int fifo_init(struct gpu *g)
     wr(g,0x3250,1);
     wr(g,0x2500,1);
     delay_us(g,10000);
-    if (rd(g,0x3210) || rd(g,0x3270) || rd(g,0x2604) || !gr_ok(g,0))
+    if (rd(g,0x3210) || rd(g,0x3270) || !gpu_slot_is(g,0x2604,0) || !gr_ok(g,0))
         return gpu_fault(g,0x114);
     return 0;
 }
@@ -209,7 +209,7 @@ int gpu_down(struct gpu *g)
 {
     if (!g->s.up || g->s.lost || g->s.bound || g->pending) return -1;
     if (gpu_video_stop(g)) return gpu_fault(g,0x133);
-    if ((rd(g,MC)&GR)!=GR || rd(g,0x2600) || rd(g,0x2604) || (g->share.side && rd(g,0x2608)) || rd(g,0x32ec) ||
+    if ((rd(g,MC)&GR)!=GR || rd(g,0x2600) || !gpu_slot_is(g,0x2604,0) || (g->share.side && !gpu_slot_is(g,0x2608,0)) || rd(g,0x32ec) ||
         (rd(g,0x40032c)&0x80000000) || (rd(g,0x400330)&0x80000000) ||
         idle(g) || !gr_ok(g,1)) return gpu_fault(g,0x130);
     wr(g,0x2500,0);
@@ -238,7 +238,7 @@ int gpu_restart(struct gpu *g, uint64_t ref)
         if (!g->s.up || !ref || ref != g->ref || rd(g,0)!=0x0af000a2 ||
             rd(g,MC)!=(0xc0912111u|GR) || rd(g,0x1540)!=UNITS ||
             rd(g,0x100e10)!=GPU_PHYS>>12 || rd(g,0x100e14)!=0x10000 ||
-            rd(g,0x2600) || rd(g,gpu_slot(g))!=(0x80000000u|((gpu_private(g,GPU_INST)+0x4200)>>8)) ||
+            rd(g,0x2600) || !gpu_slot_is(g,gpu_slot(g),0x80000000u|((gpu_private(g,GPU_INST)+0x4200)>>8)) ||
             rd(g,0x32f4)!=(GPU_LIST+(g->chid==2?0x1000u:0u))>>12 || fifo_faults(g) || (rd(g,0x1100)&8))
             return -1;
         /* The player's channel beside this one, which gpu_poll has just given up. */
@@ -251,7 +251,7 @@ int gpu_restart(struct gpu *g, uint64_t ref)
         if ((rd(g,0x2500)|rd(g,0x3250)|rd(g,0x3200))&1) return -1;
         if (beside) wr(g,0x2608,0);
         wr(g,gpu_slot(g),0);
-        if (rd(g,gpu_slot(g)) || (beside && rd(g,0x2608))) return -1;
+        if (!gpu_slot_is(g,gpu_slot(g),0) || (beside && !gpu_slot_is(g,0x2608,0))) return -1;
         trap_ack(g);
         wr(g,MC,0xc0912111u);
         delay_us(g,1000);

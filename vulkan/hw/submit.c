@@ -114,7 +114,7 @@ static int healthy(struct gpu *g)
     if (rd(g, 0x100c90) & 0x80000000u) return gpu_fault(g, 0x100c90);
     if (rd(g, 0x2100)) return gpu_fault(g, 0x2100);
     if (rd(g, 0x3228) & 0xe0000000u) return gpu_fault(g, 0x3228);
-    if (rd(g, gpu_slot(g)) != (0x80000000u | ((gpu_private(g, GPU_INST) + 0x4200) >> 8)))
+    if (!gpu_slot_is(g, gpu_slot(g), 0x80000000u | ((gpu_private(g, GPU_INST) + 0x4200) >> 8)))
         return gpu_fault(g, 0x2604);
     if (rd(g, 0x400100)) return gpu_fault(g, 0x400100);
     if (rd(g, 0x400108)) return gpu_fault(g, 0x400108);
