@@ -11,7 +11,7 @@ mutants=[
  ('copy without memory objects','hw/submit.c','more = copy, n = sizeof copy / 4','more = copy, n = 0'),
  ('no death reset',dispatch,'if (gpu_fifo_clean(g)) return TVK_E_DEVICE;', '/* missing */'),
  ('desktop exposed','hw/memory.c','!gpu_app(g) && i < g->show_slots','i < g->show_slots'),
- ('early completion','hw/submit.c','if (rd(g, IB_GET) != g->s.put) return IB_GET;', '/* missing */'),
+ ('early completion','hw/submit.c','if (rd(g, gpu_ib_get(g)) != g->s.put) return IB_GET;', '/* missing */'),
  ('bad fence loses desktop','hw/submit.c','if (!gpu_app(g)) return gpu_fault(g,GPU_SEM);','return gpu_fault(g,GPU_SEM);'),
  ('no hang recovery','hw/submit.c','int hang=app &&','int hang=0 &&'),
  ('shared ring','hw/channel.c','0x50, gpu_private(g,GPU_IB)','0x50, GPU_IB'),
@@ -28,7 +28,7 @@ mutants=[
  ('priority inversion','include/tvk_hw.h','app ? streak<8 : streak>=8','app ? streak>=8 : streak<8'),
  ('import in mode one',dispatch,'d->mode != 2) return TVK_E_PERM;', 'd->mode == 0) return TVK_E_PERM;'),
  ('wake ignores second table',dispatch,'i<d->owners*d->stride/4','i<d->stride/4'),
- ('page faults stay fatal','hw/submit.c','if (g->s.reason == 0x100c90) {','if (0) {'),
+ ('page faults stay fatal','hw/submit.c','if (g->s.reason == 0x100c90) {\n        /* The record must','if (0) {\n        /* The record must'),
  ('any channel is ours','hw/submit.c','return inst == gpu_private(g, GPU_INST) >> 12;','return inst != 1 + gpu_private(g, GPU_INST);'),
  ('any trap is memory','hw/submit.c','(trap & ~(uint32_t)MEMORY_TRAPS)','0'),
  ('page fault left unacknowledged','hw/chip.c','if (vm&0x80000000) wr(g,0x100c90,vm);','(void)vm;'),
@@ -38,7 +38,7 @@ mutants=[
  ('the third table is lent out',dispatch,'i < (d->owners*d->stride-(1u<<20))>>18','i < (2*d->stride-(1u<<20))>>18'),
  ('a player without the switch',dispatch,'role>=d->owners','role>=OWNERS'),
  ('a player hoards objects',dispatch,'PLAYER_OBJECTS=128','PLAYER_OBJECTS=512'),
- ('no reset limit','hw/submit.c','g->resets >= 3 &&','g->resets >= 3000 &&'),
+ ('no reset limit','hw/submit.c','(!hang && !recoverable(g)) ||\n            (g->resets >= 3 &&','(!hang && !recoverable(g)) ||\n            (g->resets >= 3000 &&'),
  ('watchdog doubled','hw/submit.c','WATCHDOG_NS = 1000000000','WATCHDOG_NS = 2000000000'),
 ]
 run(root)

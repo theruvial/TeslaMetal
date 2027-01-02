@@ -318,12 +318,16 @@ class TVKGPU : public IOService, public Apertures {
         if (!g->share.side) finish(true);
         else {
             // The turn goes to a channel that is on the chip: nobody has to end. Otherwise whoever must leave it ends
-            // here, where its shadow copies are merged, and not in gpu_select. That is never the player's video.
+            // here, where its shadow copies are merged, and not in gpu_select. The player's video stays, unless the next
+            // one brings a video channel of its own.
             unsigned to=GPU_DESKTOP;
             while (to<GPU_PLAYER && g->share.owner[to].id!=client) ++to;
-            if (!g->share.owner[to].live) {
-                if (to==GPU_PLAYER || g->chid!=2) finish(true);
-                if (to==GPU_PLAYER || g->chid==2) finishBeside(true);
+            const auto &next=g->share.owner[to];
+            const unsigned other=gpu_beside(g);
+            const bool video=next.ref && next.count && gpu_video_unit(next.objects[0].oclass)>=0;
+            if (!next.live) {
+                if (to==GPU_PLAYER || video || g->chid!=2) finish(true);
+                if (video || (other<GPU_OWNERS && g->share.owner[other].chid!=2)) finishBeside(true);
             }
         }
         const bool chosen = !gpu_select(g,client);
@@ -377,6 +381,13 @@ class TVKGPU : public IOService, public Apertures {
     void finish(bool);
     void finishBeside(bool); // the same for the channel that does not have the turn
     void finishAll(bool wait) { finish(wait); finishBeside(wait); }
+    // A request must not trip over the fault of a job that is still running: that would be final for everybody.
+    void look() {
+        if (!gpu_trouble(g)) return;
+        g->looked = 0; // now, not at the next millisecond
+        for (auto &o : g->share.owner) o.looked = 0;
+        finishAll(false);
+    }
     // tvkside=1 and this is a player whose video channel is beside the desktop's: it waits for no turn.
     bool apart(unsigned role) const {
         return g->share.side && role == GPU_PLAYER &&
@@ -1905,6 +1916,7 @@ int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
     if (g->share.mode) {
         if (app && (q->op==TVK_OP_FULL || q->op==TVK_OP_SHOW || q->op==TVK_OP_CYCLE ||
             (q->op==TVK_OP_IMPORT && g->share.mode!=2))) return TVK_E_PERM;
+        dev->look();
         if (app && g->share.owner[role].failed) return TVK_E_DEVICE;
         // An inactive client's prior work was drained before the switch.
         if (q->op!=TVK_OP_WAIT && q->op!=TVK_OP_GET_INFO && q->op!=TVK_OP_SYSTEM && !dev->choose(id)) return TVK_E_DEVICE;

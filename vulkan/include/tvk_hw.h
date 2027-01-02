@@ -248,6 +248,9 @@ int gpu_submit(void*,uint64_t,uint64_t,const struct tvk_resolved_buffer*,uint32_
 int gpu_show_enable(struct gpu *);
 int gpu_show(struct gpu *, uint64_t src_va, uint32_t src_tile, uint32_t slot);
 int gpu_poll(struct gpu*);
+/* tvkside=1: has a job on the chip raised a fault (register reads only), and end it if so. */
+int gpu_trouble(struct gpu*);
+int gpu_look(struct gpu*);
 int gpu_drain(struct gpu*);
 int gpu_fault(struct gpu*,uint32_t reason); /* sets lost, returns -1 */
 #ifdef __cplusplus

@@ -12,6 +12,10 @@
 enum { BANK = 0x200000, MS = 1000000, LIMIT = 0x5000000 };
 
 static struct gpu g;
+static struct gpu_system page;
+static uint64_t page_at = 0x201000000ull;
+static struct gpu_system *wire_(void *c, uint32_t n) { (void)c; (void)n; page.dma = &page_at; return &page; }
+static int unwire_(struct gpu_system *s) { (void)s; return 0; }
 static uint32_t reg[0x1000000 / 4], ram[(LIMIT - GPU_BASE) / 4];
 static uint64_t clock_ns;
 static unsigned resets, gr_flushes, video_flushes, binds, both_ran;
@@ -190,7 +194,7 @@ static void start(unsigned side) {
     reg[0x2600 / 4] = 0x800fda42;
     const struct gpu_io io = { 0, rd_, wr_, ld_, st_, zero_, now_, delay_, safe_ };
     CHECK(!gpu_init(&g, &io, 3));
-    g.core.system_limit = 1 << 20; /* enough for the sharing to start; no test here allocates any */
+    gpu_enable_system(&g, 1, wire_, unwire_);
     g.share.owners = 3;
     g.share.side = side;
     g.recover = 1;
@@ -255,6 +259,17 @@ static void memory_comes_and_goes_while_the_other_one_works(void) {
     CHECK(!buffer(GPU_PLAYER, &b) && !drop(GPU_PLAYER, b.handle));
     CHECK(gr_flushes == gr && video_flushes > video && g.share.owner[GPU_DESKTOP].pending);
     CHECK(!gpu_select(&g, id_of(GPU_DESKTOP)) && !gpu_sync(&g));
+}
+static void a_player_gives_system_memory_back_while_the_desktop_draws(void) {
+    three();
+    struct tvk_buffer_reply r;
+    struct tvk_buffer_create_req q = { .hdr = HEADER(q, BUFFER_CREATE), .size = 4096, .align = 4096,
+        .domain = TVK_DOMAIN_GART, .flags = TVK_BUF_SYSTEM };
+    gr_ns = 150 * MS; /* longer than gpu_wait has patience */
+    CHECK(!ask(GPU_PLAYER, &q, sizeof q, &r, sizeof r) && !go(GPU_DESKTOP));
+    const uint64_t began = clock_ns;
+    CHECK(!drop(GPU_PLAYER, r.handle) && !g.s.lost && clock_ns - began < 10 * MS);
+    CHECK(g.share.owner[GPU_DESKTOP].pending && !gpu_sync(&g) && !wait_for(GPU_DESKTOP));
 }
 static void an_app_that_draws_takes_the_desktops_turn_and_leaves_the_player(void) {
     three();
@@ -360,6 +375,33 @@ static void the_fault_record_says_who_it_was(void) {
     clock_ns += 2 * MS;
     CHECK(wait_for(GPU_DESKTOP) < 0 && g.s.lost && !g.resets);
 }
+static void a_fault_met_by_a_request_is_recovered_too(void) {
+    for (unsigned k = 0; k < 6; k++) {
+        const unsigned who = k & 1 ? GPU_PLAYER : GPU_DESKTOP, asks = k & 1 ? GPU_DESKTOP : GPU_PLAYER;
+        struct tvk_buffer_reply r;
+        three();
+        if (k >= 4) join(GPU_APP, 0);
+        CHECK(!go(who));
+        page_fault(who); /* and nobody has looked since */
+        if (k >= 4) CHECK(!buffer(GPU_APP, &r));
+        else if (k >= 2) CHECK(who == GPU_DESKTOP ? buffer(asks, &r) == TVK_E_DEVICE : !buffer(asks, &r));
+        else if (who == GPU_DESKTOP) CHECK(go(asks) == TVK_E_DEVICE);
+        else CHECK(go(asks) == TVK_E_REBIND && !go(asks));
+        CHECK(!g.s.lost && g.resets == 1 && batch_of(who) == TVK_E_BATCH);
+        if (who == GPU_PLAYER) CHECK(g.share.owner[who].failed && !g.share.owner[GPU_DESKTOP].failed);
+        for (unsigned i = 0; i < 2; i++) go(GPU_DESKTOP);
+        CHECK(!gpu_select(&g, id_of(GPU_DESKTOP)) && !gpu_sync(&g) && !batch_of(GPU_DESKTOP) && !g.s.lost);
+    }
+}
+static void a_player_without_a_channel_meets_a_fault(void) {
+    start(1);
+    join(GPU_DESKTOP, 0);
+    CHECK(!gpu_enroll(&g, GPU_PLAYER) && !go(GPU_DESKTOP));
+    page_fault(GPU_DESKTOP);
+    struct tvk_buffer_reply r;
+    CHECK(!buffer(GPU_PLAYER, &r) && !g.s.lost && g.resets == 1 && batch_of(GPU_DESKTOP) == TVK_E_BATCH);
+    CHECK(!gpu_select(&g, id_of(GPU_PLAYER)) && !go(GPU_DESKTOP) && !gpu_sync(&g));
+}
 static void an_idle_desktop_hears_that_its_setup_is_gone(void) {
     three();
     CHECK(!go(GPU_DESKTOP) && !gpu_sync(&g) && !go(GPU_PLAYER));
@@ -368,6 +410,22 @@ static void an_idle_desktop_hears_that_its_setup_is_gone(void) {
     CHECK(!gpu_sync(&g) && g.resets == 1 && !g.s.lost);
     CHECK(go(GPU_DESKTOP) == TVK_E_REBIND); /* refused once, and it sends its setup again */
     CHECK(!go(GPU_DESKTOP) && !gpu_sync(&g) && !batch_of(GPU_DESKTOP));
+}
+static void the_fourth_fault_in_a_minute_is_final(void) {
+    three();
+    for (unsigned i = 0; i < 4; i++) {
+        if (i) {
+            CHECK(!gpu_depart(&g, GPU_PLAYER));
+            g.video_mc = reg[0x200 / 4];
+            join(GPU_PLAYER, 1);
+        }
+        CHECK(!go(GPU_PLAYER));
+        go(GPU_DESKTOP); /* refused once after each reset */
+        if (!g.share.owner[GPU_DESKTOP].pending && !(gpu_role(&g) == GPU_DESKTOP && g.pending)) CHECK(!go(GPU_DESKTOP));
+        page_fault(GPU_PLAYER);
+        clock_ns += 2 * MS;
+        CHECK(!!wait_for(GPU_DESKTOP) == (i == 3) && g.s.lost == (i == 3));
+    }
 }
 static void switching_video_off_is_refused_while_it_works_beside(void) {
     three();
@@ -380,6 +438,7 @@ int main(void) {
     decoding_and_drawing_run_together_without_a_switch();
     a_queue_held_by_the_decoder_only_delays_the_desktop();
     memory_comes_and_goes_while_the_other_one_works();
+    a_player_gives_system_memory_back_while_the_desktop_draws();
     an_app_that_draws_takes_the_desktops_turn_and_leaves_the_player();
     an_app_that_decodes_takes_turns_with_the_player();
     a_player_that_draws_stays_in_the_turns();
@@ -388,7 +447,10 @@ int main(void) {
     a_hung_engine_costs_only_the_player();
     a_hung_queue_is_the_players_even_when_the_desktop_notices();
     the_fault_record_says_who_it_was();
+    a_fault_met_by_a_request_is_recovered_too();
+    a_player_without_a_channel_meets_a_fault();
     an_idle_desktop_hears_that_its_setup_is_gone();
+    the_fourth_fault_in_a_minute_is_final();
     switching_video_off_is_refused_while_it_works_beside();
     puts("a video channel beside the desktop's: passed");
 }

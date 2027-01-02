@@ -73,7 +73,9 @@ int gpu_import(void *ctx,uint32_t,uint64_t a,uint64_t n,uint64_t*c,uint64_t*v){
     return 0;
 }
 int gpu_channel_create(void*,uint32_t,uint64_t ref,const tvk_engine_object *o,uint32_t n,uint64_t *cookie){
-    const bool video=device->share.side && gpu_role(device)==GPU_PLAYER && n && o[0].oclass!=TVK_CLASS_3D;
+    const bool engines=n && o[0].oclass!=TVK_CLASS_3D, video=device->share.side && gpu_role(device)==GPU_PLAYER && engines;
+    const unsigned other=gpu_beside(device);
+    if (other<GPU_OWNERS && engines && device->share.owner[other].objects[0].oclass!=TVK_CLASS_3D) gpu_retire_beside(device);
     device->s.bound=1; device->chid=video?2:1;
     device->binding_count=n; for (uint32_t i=0;i<n;i++) device->bindings[i]=o[i]; // as the real one, for making it again
     *cookie=device->ref=ref; return 0;
@@ -88,7 +90,20 @@ int gpu_sync(gpu*g){
     auto seq=g->pending; g->pending=0;
     return seq ? tvk_completed(&g->core,g->ref,seq) : 0;
 }
-int gpu_poll(gpu*g){ return working>>gpu_role(g)&1 ? 0 : gpu_sync(g); }
+static bool trouble; // the player's job has raised a fault
+int gpu_trouble(gpu*g){return trouble && gpu_busy(g);}
+int gpu_look(gpu*){return 0;} // the kext looks first
+int gpu_poll(gpu*g){
+    if (trouble && !g->looked) { // both jobs are lost, and only the player's place
+        auto &player=g->share.owner[GPU_PLAYER];
+        const auto mine=g->pending, its=player.pending;
+        trouble=false; ++g->resets; player.failed=1; g->pending=player.pending=0;
+        if (mine) tvk_failed(&g->core,g->ref,mine);
+        if (its) tvk_failed(&g->core,player.ref,its);
+        return 0;
+    }
+    return working>>gpu_role(g)&1 ? 0 : gpu_sync(g);
+}
 int gpu_fault(gpu*g,uint32_t){g->s.lost=1;return -1;}
 static int videoStarts, videoStops;
 static uint32_t videoSeen[3];
@@ -1267,6 +1282,19 @@ extern "C" __declspec(dllexport) int check(){
             CHECK(!go(GPU_DESKTOP)); spins=0; sleepHook=oneLater;
             CHECK(!go(GPU_PLAYER) && !spins && device->share.owner[GPU_DESKTOP].pending);
             sleepHook=nullptr; s->grace=0;
+            // A browser that kept a video channel sends the player's off the chip. The player's job ends in the kext, where
+            // its memory is merged, and not on the way in gpu_select (review 2027-01-02).
+            working=0; s->finishAll(true);
+            uid=501; processName="firefox";
+            CHECK(!s->newUserClient(task,nullptr,0,&who[GPU_APP]) && !join(GPU_APP));
+            for (int beside=0;beside<2;beside++) { // the player has the turn, or is beside the desktop
+                working=1u<<GPU_PLAYER;
+                CHECK(!go(GPU_PLAYER) && (!beside || !go(GPU_DESKTOP)) && gpu_busy(device));
+                const auto merged=s->metricsOf(GPU_PLAYER).batches;
+                CHECK(!go(GPU_APP) && s->metricsOf(GPU_PLAYER).batches==merged+1);
+            }
+            working=0;
+            uid=501; CHECK(!who[GPU_APP]->clientClose()); who[GPU_APP]->release();
             // Sleep ends both, and both carry on afterwards.
             goSleep(s);
             CHECK(!gpu_busy(device) && !device->s.up);
@@ -1274,6 +1302,11 @@ extern "C" __declspec(dllexport) int check(){
             CHECK(device->s.up && !state(GPU_PLAYER,0) && !state(GPU_DESKTOP,0));
             working=1u<<GPU_PLAYER;
             CHECK(!go(GPU_PLAYER) && !go(GPU_DESKTOP) && device->share.owner[GPU_PLAYER].pending);
+        }
+        if (side) { // a fault in the video, and the desktop is the first to ask for something
+            trouble=true;
+            CHECK(!go(GPU_DESKTOP) && !trouble && !device->s.lost && !device->share.owner[GPU_PLAYER].pending);
+            CHECK(go(GPU_PLAYER)==TVK_E_DEVICE);
         }
         // The player quits in the middle, and the desktop carries on.
         uid=501; CHECK(!who[GPU_PLAYER]->clientClose()); who[GPU_PLAYER]->release();

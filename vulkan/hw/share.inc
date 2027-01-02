@@ -132,6 +132,7 @@ static int park(struct gpu *g, struct gpu_dispatch *d) {
         old->rebind = g->rebind;
         old->ref = ref;
         old->count = g->binding_count;
+        old->chid = 0;
         for (unsigned i = 0; i < old->count; i++) old->objects[i] = g->bindings[i];
     }
     return TVK_OK;
@@ -197,7 +198,7 @@ int gpu_select(struct gpu *g, uint32_t id) {
     struct gpu_owner *next = &d->owner[role];
     if (d->sleeping) return TVK_E_BUSY;
     if (!id || next->id != id) return TVK_E_NOENT;
-    if (g->shutdown || g->s.lost) return TVK_E_DEVICE;
+    if (g->shutdown || g->s.lost || gpu_look(g)) return TVK_E_DEVICE;
     if (g->s.active == id && (g->s.bound || !next->ref)) return TVK_OK;
     if (!g->s.up) {
         if (start(g, id)) return TVK_E_DEVICE;

@@ -209,7 +209,7 @@ int gpu_down(struct gpu *g)
 {
     if (!g->s.up || g->s.lost || g->s.bound || g->pending) return -1;
     if (gpu_video_stop(g)) return gpu_fault(g,0x133);
-    if ((rd(g,MC)&GR)!=GR || rd(g,0x2600) || rd(g,0x2604) || rd(g,0x32ec) ||
+    if ((rd(g,MC)&GR)!=GR || rd(g,0x2600) || rd(g,0x2604) || (g->share.side && rd(g,0x2608)) || rd(g,0x32ec) ||
         (rd(g,0x40032c)&0x80000000) || (rd(g,0x400330)&0x80000000) ||
         idle(g) || !gr_ok(g,1)) return gpu_fault(g,0x130);
     wr(g,0x2500,0);

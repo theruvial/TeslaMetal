@@ -371,6 +371,7 @@ static int recover_both(struct gpu *g)
     struct gpu_owner *p = &g->share.owner[player], *o = &g->share.owner[drawer];
     const uint64_t lost = p->pending, seq = g->pending;
     p->live = 0;
+    p->chid = 0;
     p->pending = 0;
     p->failed = 1;
     ++p->resets;
@@ -444,6 +445,27 @@ int gpu_poll(struct gpu *g)
         g->s.completed = seq;
         if ((gpu_app(g) && g->share.owner[gpu_role(g)].failed ? tvk_failed : tvk_completed)(&g->core, g->ref, seq)) return gpu_fault(g, IB_GET);
     }
+    return g->s.lost ? -1 : 0;
+}
+
+/* With two jobs on the chip, has either of them raised a fault? The same words as healthy(), which makes it final. */
+int gpu_trouble(struct gpu *g)
+{
+    if (!g->share.side || g->s.lost || !gpu_busy(g)) return 0;
+    return (rd(g, 0x1100) & 8) || (rd(g, 0x100c90) & 0x80000000u) || rd(g, 0x2100) || (rd(g, 0x3228) & 0xe0000000u) ||
+           rd(g, 0x400100) || rd(g, 0x400108) || rd(g, 0x400110) || (rd(g, 0x406800) & 0x7fffffffu);
+}
+/* Before a request touches the chip: a fault of a job that is still running is recovered like one that gpu_poll finds.
+ * Otherwise the request would trip over it, and that is final (review 2027-01-02). One that is raised while the request
+ * itself works, for some microseconds, still is. */
+int gpu_look(struct gpu *g)
+{
+    if (!gpu_trouble(g)) return 0;
+    const unsigned had = gpu_role(g);
+    if (!g->pending) gpu_turn(g, gpu_beside(g));
+    g->looked = 0; /* now, not at the next millisecond */
+    gpu_poll(g);
+    gpu_turn(g, had);
     return g->s.lost ? -1 : 0;
 }
 

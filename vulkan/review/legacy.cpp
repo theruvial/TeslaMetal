@@ -50,6 +50,9 @@ int gpu_sync(gpu *g) {
     return tvk_completed(&g->core, g->ref, seq);
 }
 int gpu_poll(gpu *g) { return gpu_sync(g); }
+int gpu_drain(gpu*) { return 0; }
+int gpu_look(gpu*) { return 0; } // one channel here
+int gpu_trouble(gpu*) { return 0; }
 
 #define EXPORT extern "C" __declspec(dllexport)
 static IOUserClient *client;

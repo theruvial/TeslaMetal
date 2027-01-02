@@ -20,6 +20,9 @@ mutants = [
  ('the lost job is never reported', 'hw/submit.c', '    if (lost) {\n', '    if (0 && lost) {\n'),
  ('an idle desktop is not told', 'hw/submit.c', '} else g->rebind = 1;', '} else g->rebind = 0;'),
  ("the queue's position is anybody's", 'hw/submit.c', "(rd(g, 0x3204) & 0x7f) == (g->chid == 2 ? 2u : 1u)", '1'),
+ ('no limit to resets', 'hw/submit.c', '!recoverable(g)) ||\n        (g->resets >= 3 &&', '!recoverable(g)) ||\n        (g->resets >= 3000 &&'),
+ ('system memory waits for the desktop', 'hw/memory.c', '!(g->s.bound && g->chid == 2) && i < 4', 'i < 4'),
+ ('a request trips over a fault', 'hw/share.inc', ' || gpu_look(g)) return', ') return'),
  ('engines switched off at work', 'hw/video.c', 'g->share.owner[other].chid == 2 && g->share.owner[other].pending) return -1;', '0) return -1;'),
 ]
 bad = 0

@@ -329,7 +329,8 @@ static void system_release(struct gpu *g, uint64_t cookie)
     /* Recheck GR after the invalidate has acknowledged. PFIFO instruction
      * fetch and all its private allocations remain outside the SYS range. */
     static const uint32_t idle[] = { 0x400380, 0x400384, 0x400388, 0x400700 };
-    for (unsigned i = 0; i < 4; ++i)
+    /* Not for a player's video channel: GR may be drawing the desktop, which has nothing to do with these pages. */
+    for (unsigned i = 0; !(g->s.bound && g->chid == 2) && i < 4; ++i)
         if (gpu_wait(g, idle[i], ~0u, 0)) return;
     if (unhealthy(g)) { gpu_fault(g, INV); return; }
     *slot = s->next;

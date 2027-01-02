@@ -291,6 +291,7 @@ int gpu_channel_stop(void *ctx, uint64_t cookie)
     if (g->pending) g->s.completed = g->pending;
     g->pending = g->deadline = g->ref = 0;
     g->s.bound = 0;
+    g->chid = 0;
     return 1;
 
 retain:
