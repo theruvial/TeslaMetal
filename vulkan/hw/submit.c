@@ -342,10 +342,12 @@ int gpu_poll(struct gpu *g)
         uint64_t seq = g->pending, now = now_ns(g);
         unsigned slot = g->resets % 3;
         int app=gpu_app(g);
-        int hang=app && (g->s.reason==IB_GET || g->s.reason==0x3270 ||
+        /* The desktop too: its hang used to take the chip until a restart. Its usual reason is the fence (an app's
+         * missing fence alone never comes this far). A screen copy has no batch number (review 2027-01-02). */
+        int hang=g->s.reason==IB_GET || g->s.reason==0x3270 ||
             g->s.reason==0x400380 || g->s.reason==0x400384 ||
-            g->s.reason==0x400388 || g->s.reason==0x400700);
-        if (!g->recover || g->reset_failed || !seq || !g->s.bound ||
+            g->s.reason==0x400388 || g->s.reason==0x400700 || (!app && g->s.reason==GPU_SEM);
+        if (!g->recover || g->reset_failed || (!seq && app) || !g->s.bound ||
             (!hang && !recoverable(g)) ||
             (g->resets >= 3 && now - g->reset_time[slot] < 60000000000ull))
             return -1;
@@ -363,8 +365,10 @@ int gpu_poll(struct gpu *g)
         g->reset_time[slot] = now;
         ++g->resets;
         ++g->share.owner[gpu_role(g)].resets;
-        g->s.completed = seq;
-        if (tvk_failed(&g->core, g->ref, seq)) return gpu_fault(g, IB_GET);
+        if (seq) {
+            g->s.completed = seq;
+            if (tvk_failed(&g->core, g->ref, seq)) return gpu_fault(g, IB_GET);
+        }
         return g->s.lost ? -1 : 0;
     }
     if (!rc && g->pending) {
@@ -463,12 +467,14 @@ int gpu_show(struct gpu *g, uint64_t src, uint32_t tile, uint32_t slot)
     /* Synchronous CHID 1. Hardware makes progress without the timer.
      */
     for (unsigned i = 0; i <= WATCHDOG_NS / 10000u; ++i) {
-        if (healthy(g)) return -1;
+        if (healthy(g)) break;
         uint32_t reason = waiting_for(g);
-        if (!reason) return healthy(g) ? gpu_fault(g, IB_GET) : 0;
-        if (now_ns(g) - (g->deadline - WATCHDOG_NS) >= WATCHDOG_NS)
-            return gpu_fault(g, reason);
+        if (!reason) { if (healthy(g)) { gpu_fault(g, IB_GET); break; } return 0; }
+        if (now_ns(g) - (g->deadline - WATCHDOG_NS) >= WATCHDOG_NS) { gpu_fault(g, reason); break; }
         delay_us(g, 10);
     }
-    return gpu_fault(g, IB_GET);
+    /* The copy failed. The chip is restarted if that is allowed, and the caller still hears of the copy. */
+    if (!g->s.lost) gpu_fault(g, IB_GET);
+    gpu_poll(g);
+    return -1;
 }
