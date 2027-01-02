@@ -105,6 +105,8 @@ int gpu_wait(struct gpu *d,uint32_t a,uint32_t mask,uint32_t expected){
     return (rd(d,a)&mask)!=expected;
 }
 int gpu_restart(struct gpu *d,uint64_t ref){(void)d;(void)ref;assert(0);return -1;}
+int gpu_drain_beside(struct gpu *d){(void)d;return 0;} /* one channel here */
+unsigned gpu_turn(struct gpu *d,unsigned role){(void)d;(void)role;assert(0);return 0;}
 static void test_present(unsigned place,int scatter) {
     memset(&g,0,sizeof g);
     g.io=(struct gpu_io){0,read_reg,write_reg,load,store,zeros,clock_ns,delay,0};

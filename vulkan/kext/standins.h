@@ -53,7 +53,7 @@ static int sysArg,importArg,pciCommand=6;
 static int boot,off,denyOpen,uid,unmaps,failMapping,opens,tasks,allocated;
 static task_t kernel_task=&boot,task=&uid;
 static unsigned pos;
-alignas(16) static char pool[160000000] /* bump-only fixture includes extra devices and larger page arrays; round 9: the move window slot table grows struct gpu by ~152 KiB per device (128 KiB of window slot records, ~24 KiB of per-object move fields) */;
+alignas(16) static char pool[200000000] /* bump-only fixture includes extra devices and larger page arrays; round 9: the move window slot table grows struct gpu by ~152 KiB per device (128 KiB of window slot records, ~24 KiB of per-object move fields) */;
 static uint64_t snapshot[184u<<17];
 static bool failSnapshot;
 static int failSnapshots; // only the next so many
@@ -73,10 +73,11 @@ static void IOFree(void*,size_t){--allocated;}
 void *operator new(size_t n){return IOMalloc(n);}
 void operator delete(void *p) noexcept {IOFree(p,0);}
 // "tvkdirect" and "tvkdesktop" share k[3]=='d'; k[4] separates them.
-static int videoArg, idleArg, playerArg, powerFails;
+static int videoArg, idleArg, playerArg, sideArg, powerFails;
 static bool PE_parse_boot_argn(const char *k,int *v,unsigned){
     if(k[3]=='i' && k[4]=='d') { *v=idleArg; return idleArg!=0; }
     if(k[3]=='p' && k[4]=='l') { *v=playerArg; return playerArg!=0; }
+    if(k[3]=='s' && k[4]=='i') { *v=sideArg; return sideArg!=0; }
     if(k[3]=='v') { *v=videoArg; return videoArg!=0; }
     if(k[3]=='s' && k[4]=='h') { *v=shareArg; return true; }
     if(k[3]=='w') { *v=wakeArg; return wakeArg!=0; }

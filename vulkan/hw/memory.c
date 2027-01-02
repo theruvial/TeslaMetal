@@ -106,6 +106,13 @@ int gpu_tlb(struct gpu *g)
         return -1;
     if (gpu_flush(g) || unhealthy(g))
         return gpu_fault(g, INV);
+    /* nv50_vmm_flush: only the engines that use this address space. A player's video channel has no GR, and while it is
+     * on the chip the one that draws has no video. */
+    const unsigned other = gpu_beside(g);
+    const uint32_t beside = other < GPU_OWNERS ? g->share.owner[other].chid : 0;
+    const int no_gr = g->s.bound && g->chid == 2;
+    if (no_gr) goto video;
+    if (beside == 1 && gpu_drain_beside(g)) return -1; /* a player without a channel yet: GR has to be idle below */
 
     uint32_t ctrl = rd(g, CTRL);
     if (ctrl != 0x10001u)
@@ -124,9 +131,10 @@ int gpu_tlb(struct gpu *g)
     if (rd(g, CTRL) != ctrl || unhealthy(g))
         return gpu_fault(g, CTRL);
     /* nv50_vmm_flush: MSPDEC, MSPPP and MSVLD translate for themselves. */
-    static const uint32_t video[] = { 0x01, 0x08, 0x09 };
-    for (size_t i = 0; g->video_mc && i < sizeof(video) / sizeof(*video); i++) {
-        wr(g, INV, video[i] << 16 | 1);
+video:;
+    static const uint32_t unit[] = { 0x01, 0x08, 0x09 };
+    for (size_t i = 0; g->video_mc && beside != 2 && i < sizeof(unit) / sizeof(*unit); i++) {
+        wr(g, INV, unit[i] << 16 | 1);
         if (gpu_wait(g, INV, 1, 0) || unhealthy(g))
             return gpu_fault(g, INV);
     }

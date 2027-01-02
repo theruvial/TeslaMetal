@@ -238,17 +238,20 @@ int gpu_restart(struct gpu *g, uint64_t ref)
         if (!g->s.up || !ref || ref != g->ref || rd(g,0)!=0x0af000a2 ||
             rd(g,MC)!=(0xc0912111u|GR) || rd(g,0x1540)!=UNITS ||
             rd(g,0x100e10)!=GPU_PHYS>>12 || rd(g,0x100e14)!=0x10000 ||
-            rd(g,0x2600) || rd(g,0x2604)!=(0x80000000u|((gpu_private(g,GPU_INST)+0x4200)>>8)) ||
-            rd(g,0x32f4)!=GPU_LIST>>12 || fifo_faults(g) || (rd(g,0x1100)&8))
+            rd(g,0x2600) || rd(g,gpu_slot(g))!=(0x80000000u|((gpu_private(g,GPU_INST)+0x4200)>>8)) ||
+            rd(g,0x32f4)!=(GPU_LIST+(g->chid==2?0x1000u:0u))>>12 || fifo_faults(g) || (rd(g,0x1100)&8))
             return -1;
-        for (unsigned i=2; i<128; ++i)
-            if (rd(g,0x2600+4*i)&0x80000000u) return -1;
+        /* The player's channel beside this one, which gpu_poll has just given up. */
+        const int beside=g->share.side && g->chid!=2 && rd(g,0x2608)&0x80000000u;
+        for (unsigned i=1; i<128; ++i)
+            if (0x2600+4*i!=gpu_slot(g) && !(i==2 && beside) && rd(g,0x2600+4*i)&0x80000000u) return -1;
         wr(g,0x2500,0);
         wr(g,0x3250,0);
         wr(g,0x3200,0);
         if ((rd(g,0x2500)|rd(g,0x3250)|rd(g,0x3200))&1) return -1;
-        wr(g,0x2604,0);
-        if (rd(g,0x2604)) return -1;
+        if (beside) wr(g,0x2608,0);
+        wr(g,gpu_slot(g),0);
+        if (rd(g,gpu_slot(g)) || (beside && rd(g,0x2608))) return -1;
         trap_ack(g);
         wr(g,MC,0xc0912111u);
         delay_us(g,1000);

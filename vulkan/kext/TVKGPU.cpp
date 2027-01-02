@@ -290,7 +290,9 @@ class TVKGPU : public IOService, public Apertures {
     // tvkhold=1..8 (ms), off by default. quiet: when the desktop's last batch ended.
     uint64_t grace = 0, longest = 0, quiet = 0, held = 0, forced = 0, away = 0; // away: all the time apps waited
     bool holds(uint32_t client, uint64_t asked) {
-        const bool busy = __atomic_load_n(&queued[GPU_DESKTOP],__ATOMIC_SEQ_CST) || (g->pending && !gpu_app(g));
+        const auto &desk = g->share.owner[GPU_DESKTOP]; // its job may run while a player has the turn
+        const bool busy = __atomic_load_n(&queued[GPU_DESKTOP],__ATOMIC_SEQ_CST) || (g->pending && !gpu_app(g)) ||
+                          (desk.live && desk.pending);
         // An app that has the turn only makes way for a desktop batch already waiting.
         return gpu_hold_app(mach_absolute_time(),asked,client==g->s.active ? 0 : quiet,busy,grace,longest);
     }
@@ -313,7 +315,17 @@ class TVKGPU : public IOService, public Apertures {
     }
     bool choose(uint32_t client) {
         if (!g->share.mode || client==g->s.active) return true;
-        finish(true);
+        if (!g->share.side) finish(true);
+        else {
+            // The turn goes to a channel that is on the chip: nobody has to end. Otherwise whoever must leave it ends
+            // here, where its shadow copies are merged, and not in gpu_select. That is never the player's video.
+            unsigned to=GPU_DESKTOP;
+            while (to<GPU_PLAYER && g->share.owner[to].id!=client) ++to;
+            if (!g->share.owner[to].live) {
+                if (to==GPU_PLAYER || g->chid!=2) finish(true);
+                if (to==GPU_PLAYER || g->chid==2) finishBeside(true);
+            }
+        }
         const bool chosen = !gpu_select(g,client);
         keepLost();
         return chosen;
@@ -356,12 +368,20 @@ class TVKGPU : public IOService, public Apertures {
     static IOReturn interest(void *, void *, UInt32, IOService *, void *, vm_size_t);
     void halt();
     void cleanup();
-    gpu_transfers pendingStats = {};
+    gpu_transfers pendingStats[2] = {}; // of the running job, and of a player's beside the desktop's
+    gpu_transfers &statsOf() { return pendingStats[g->share.side && gpu_role(g) == GPU_PLAYER]; }
     gpu_status_ext metrics = {}, guestMetrics[GPU_OWNERS] = {};
     gpu_status_ext &metricsOf(unsigned role) { return role == GPU_DESKTOP ? metrics : guestMetrics[role]; }
     static void prepare(void *, const tvk_resolved_buffer *, uint32_t);
     uint64_t transfer(Shadow *, bool);
     void finish(bool);
+    void finishBeside(bool); // the same for the channel that does not have the turn
+    void finishAll(bool wait) { finish(wait); finishBeside(wait); }
+    // tvkside=1 and this is a player whose video channel is beside the desktop's: it waits for no turn.
+    bool apart(unsigned role) const {
+        return g->share.side && role == GPU_PLAYER &&
+               (gpu_role(g) == GPU_PLAYER ? g->chid : g->share.owner[GPU_PLAYER].chid) == 2;
+    }
     void closeID(uint32_t);
     void keepLost();
     IOReturn addMap(uint32_t, uint32_t, task_t, uint64_t *, bool);
@@ -789,7 +809,7 @@ uint64_t TVKGPU::transfer(Shadow *s, bool upload) {
 
 void TVKGPU::prepare(void *ctx, const tvk_resolved_buffer *buffers, uint32_t count) {
     auto dev = static_cast<TVKGPU *>(static_cast<Apertures *>(ctx));
-    auto &stats = dev->pendingStats;
+    auto &stats = dev->statsOf();
     stats = {};
     uint64_t start = clockNS(nullptr);
     for (Shadow *s = dev->shadows; s; s = s->next) {
@@ -881,7 +901,7 @@ void TVKGPU::monitor(OSObject *owner, IOTimerEventSource *) {
             if (s->fullActive && s->idle) {
                 const uint64_t now = clockNS(nullptr);
                 // Read without the device lock: a stale value only moves the slowdown by a second.
-                if (s->g->pending) s->lastWork = now;
+                if (gpu_busy(s->g)) s->lastWork = now;
                 else if (now - s->lastWork >= IDLE_NS && (rd(s->g,0x20064) & 7) < s->idle) {
                     s->slowed = true;
                     if (s->idle == TVK_FULL_BACK) s->restoreFull();
@@ -898,7 +918,7 @@ void TVKGPU::monitor(OSObject *owner, IOTimerEventSource *) {
 // Called with the device lock held from the ordinary once-in-a-while tick, because a step
 // needs the engine idle between submits. A busy engine only means: next time.
 void TVKGPU::keepLifted() {
-    if (!heatAttached || !always || g->s.lost || g->shutdown || g->pending) return;
+    if (!heatAttached || !always || g->s.lost || g->shutdown || gpu_busy(g)) return;
     const uint64_t now = clockNS(nullptr);
     if (now < nextLook) return;
     nextLook = now + 1000000000ull;
@@ -922,7 +942,7 @@ int TVKGPU::stepFull(uint32_t field) {
         rd(g,0)!=g->s.boot0 || !scanout::boundsOK(g)) return TVK_E_DEVICE;
     uint32_t now = rd(g,0x20064) & 7;
     if (now > TVK_FULL_BACK || now > field + 1 || now < field) return TVK_E_INVALID;
-    if (g->pending) return TVK_E_BUSY;
+    if (gpu_busy(g)) return TVK_E_BUSY;
     if (now != field) {
         // hw/chip.c preflight signature: never touch GR status when it is unpowered.
         uint32_t mc = rd(g,0x200);
@@ -1015,6 +1035,7 @@ void TVKGPU::finish(bool wait) {
               g->s.reason, g->s.value[21], !(g->vm_fault[1] | g->vm_fault[2]) ? "none" : g->vm_fault[5] & 0x100 ? "read" : "write",
               g->vm_fault[5] & 0xff, g->vm_fault[4] & 0xffff, g->vm_fault[3] & 0xffff);
     else if (!g->pending && !g->s.lost && !(gpu_app(g) && g->share.owner[gpu_role(g)].failed)) {
+        auto &pendingStats = statsOf();
         uint64_t start = clockNS(nullptr);
         for (Shadow *s = shadows; s; s = s->next)
             if (s->merge && (!g->share.mode || s->client==g->s.active)) pendingStats.merge_bytes += transfer(s, false);
@@ -1031,6 +1052,15 @@ void TVKGPU::finish(bool wait) {
     }
     keepLost();
     if (!g->pending) IOLockWakeup(lock, g, false);
+}
+
+// In our books only: the chip is not touched, and whoever had the turn has it again afterwards.
+void TVKGPU::finishBeside(bool wait) {
+    const unsigned other = gpu_beside(g);
+    if (other == GPU_OWNERS || !g->share.owner[other].pending || g->s.lost) return;
+    const unsigned had = gpu_turn(g, other);
+    finish(wait);
+    gpu_turn(g, had);
 }
 
 IOReturn TVKGPU::addMap(uint32_t client, uint32_t type, task_t task, uint64_t *out, bool direct) {
@@ -1154,7 +1184,7 @@ void TVKGPU::closeID(uint32_t client) {
             if (!sleeping) resume();
             return;
         }
-        finish(true);
+        finishAll(true);
         if (g->share.owner[role].initialized && !choose(client)) { keepLost(); return; }
         if (role==GPU_DESKTOP) releasePictures();
         for (Shadow *s=shadows,*next; s; s=next) {
@@ -1165,6 +1195,8 @@ void TVKGPU::closeID(uint32_t client) {
         bzero(&stats,sizeof stats);
         if (gpu_depart(g,role)) g->s.lost=1;
         keepLost();
+        // A fault or a hang beside the desktop switched the engines off. With that player gone the next one may have them.
+        if (g->share.side && g->s.up) reloadVideo();
         IOLockWakeup(lock,g,false);
         return;
     }
@@ -1186,10 +1218,10 @@ void TVKGPU::closeID(uint32_t client) {
 void TVKGPU::tick(OSObject *owner, IOTimerEventSource *source) {
     auto s = static_cast<TVKGPU *>(owner);
     IOLockLock(s->lock);
-    if (s->online && s->g->pending) {
-        s->finish(false);
-        if (s->g->pending && !s->g->s.lost && source->setTimeoutUS(TICK_US))
-            s->finish(true);
+    if (s->online && gpu_busy(s->g)) {
+        s->finishAll(false);
+        if (gpu_busy(s->g) && !s->g->s.lost && source->setTimeoutUS(TICK_US))
+            s->finishAll(true);
     }
     if (s->online) s->keepLifted();
     IOLockUnlock(s->lock);
@@ -1213,7 +1245,7 @@ bool TVKGPU::checkVM(bool compare) {
 
 void TVKGPU::park() {
     if (parked || g->s.lost) return;
-    if (g->s.up) finish(true); // retire and merge under the same lock as the timer
+    if (g->s.up) finishAll(true); // retire and merge under the same lock as the timer
     suspendFull();
     if (!g->s.up || g->s.lost) return;
     if (g->share.mode) {
@@ -1509,8 +1541,8 @@ IOReturn TVKGPU::replay(uint64_t number) {
     IOLockLock(lock);
     IOReturn result = kIOReturnNotReady;
     if (online && wakeSwitch && woke && !sleeping && !going && identity()) {
-        finish(true);
-        if (!g->pending || g->s.lost) {
+        finishAll(true);
+        if (!gpu_busy(g) || g->s.lost) {
             ++replays;
             IOLog("TVKGPU wake: replay %u: inst %08x table %u route %u reset %u script %u\n",
                   replays, r.inst, r.variant, r.route, r.reset, r.script);
@@ -1611,6 +1643,10 @@ bool TVKGPU::start(IOService *provider) {
             g->share.owners=arg("tvkplayer")==1 ? 3 : 2;
             imageBytes=(arg("tvkmove")==1 ? 3u : 2u)*g->share.owners<<20;
             if (g->share.owners>GPU_PLAYER) IOLog("TVKGPU: tvkplayer=1, programs named tvk-metal-* have a place of their own\n");
+            // tvkside=1: and their video channel stays on the chip beside the desktop's, so decoding and drawing run at
+            // the same time. Off without it: one job at a time, as up to 1.3.61 (2027-01-02).
+            g->share.side=g->share.owners>GPU_PLAYER && arg("tvkside")==1;
+            if (g->share.side) IOLog("TVKGPU: tvkside=1, a player's video runs beside the desktop\n");
         }
         if (ok && g->recover) {
             vmImage = static_cast<uint32_t *>(IOMalloc(imageBytes));
@@ -1873,8 +1909,10 @@ int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
         // An inactive client's prior work was drained before the switch.
         if (q->op!=TVK_OP_WAIT && q->op!=TVK_OP_GET_INFO && q->op!=TVK_OP_SYSTEM && !dev->choose(id)) return TVK_E_DEVICE;
     }
+    if (g->share.side && q->op == TVK_OP_WAIT && g->share.owner[role].live) dev->finishBeside(false);
     if (id == g->s.active && !g->s.lost) {
         if (q->op == TVK_OP_WAIT) dev->finish(false);
+        if (q->op == TVK_OP_CHANNEL_CREATE || q->op == TVK_OP_CHANNEL_DESTROY) dev->finishBeside(true);
         if (q->op == TVK_OP_SUBMIT || q->op == TVK_OP_BUFFER_CREATE ||
             q->op == TVK_OP_BUFFER_CLOSE || q->op == TVK_OP_CHANNEL_CREATE ||
             q->op == TVK_OP_CHANNEL_DESTROY || q->op == TVK_OP_IMPORT) dev->finish(true);
@@ -2020,7 +2058,7 @@ int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
     dev->keepLost();
     if (rc != TVK_E_BUSY || q->op != TVK_OP_WAIT || n != sizeof(tvk_wait_req)) return rc;
     auto wait = reinterpret_cast<const tvk_wait_req *>(q);
-    if (id != g->s.active || !wait->timeout_ns || wait->timeout_ns > TVK_MAX_WAIT_NS || (wait->flags & TVK_WAIT_NOWAIT)) return rc;
+    if ((id != g->s.active && !g->share.owner[role].live) || !wait->timeout_ns || wait->timeout_ns > TVK_MAX_WAIT_NS || (wait->flags & TVK_WAIT_NOWAIT)) return rc;
     uint64_t delta;
     nanoseconds_to_absolutetime(wait->timeout_ns, &delta);
     uint64_t end = mach_absolute_time() + delta;
@@ -2063,6 +2101,7 @@ IOReturn TVKGPUClient::video(IOExternalMethodArguments *a) {
     IOLockLock(dev->lock);
     if (dev->available() && id && !isInactive() && !dev->isInactive()) {
         int rc;
+        dev->finishBeside(true);
         if (images) {
             rc = dev->startVideo(images);
         } else {
@@ -2104,7 +2143,7 @@ IOReturn TVKGPUClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
         uint64_t key = a->scalarInput[0];
         if (key > UINT32_MAX) return kIOReturnBadArgument;
         IOLockLock(dev->lock);
-        const bool waited=app && dev->makeWay(id);
+        const bool waited=app && !dev->apart(role) && dev->makeWay(id);
         if (dev->available() && id && !isInactive() && !dev->isInactive() && (!waited || admitted()) &&
             !(app && dev->g->share.owner[role].failed) && dev->choose(id))
             result = selector == 1 ? dev->addMap(id, key, owner, a->scalarOutput, direct)
@@ -2135,7 +2174,7 @@ IOReturn TVKGPUClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
     alignas(8) uint8_t reply[sizeof(gpu_status_clocks)] = {};
     if (!copied || (q->op == TVK_OP_SUBMIT) != bool(desc)) result = kIOReturnBadArgument;
     else {
-        bool batch=dev->g->share.mode && desc, waited=false;
+        bool batch=dev->g->share.mode && desc && !dev->apart(role), waited=false;
         if (batch) __atomic_add_fetch(&dev->queued[app],1,__ATOMIC_SEQ_CST);
         IOLockLock(dev->lock);
         if (batch && !dev->grace) {
@@ -2152,7 +2191,7 @@ IOReturn TVKGPUClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
         }
         // With tvkhold the desktop never yields; the app's wait has its own limit.
         // A look, and a WAIT, take no turn away from anyone.
-        if (app && q->op!=TVK_OP_WAIT && q->op!=TVK_OP_GET_INFO && q->op!=TVK_OP_SYSTEM)
+        if (app && !dev->apart(role) && q->op!=TVK_OP_WAIT && q->op!=TVK_OP_GET_INFO && q->op!=TVK_OP_SYSTEM)
             waited|=dev->makeWay(id);
         if (batch) {
             __atomic_sub_fetch(&dev->queued[app],1,__ATOMIC_SEQ_CST);

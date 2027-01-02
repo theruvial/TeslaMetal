@@ -34,7 +34,7 @@ enum {
     CACHE = GPU_INST + 0x4400, HT = GPU_INST + 0x6000,
     VCTX = GPU_INST + 0xf000, /* three 256-byte engine contexts */
     PUSH_DMA = 0xe000, VM_DMA = 0xe020, NOTIFY = 0xe040, ENGINE = 0xe060,
-    SLOT = 0x2604, IB_GET = 0xc02088, MASK = 0x2520, EVICT = 0x32fc
+    MASK = 0x2520, EVICT = 0x32fc
 };
 _Static_assert(GPU_IB + 1024u * 8 <= GPU_PUSH, "ring overlaps fence push");
 _Static_assert(ENGINE + TVK_MAX_CHANNEL_OBJECTS * 16 <= 0x10000, "instance full");
@@ -151,11 +151,21 @@ static void write_instance(struct gpu *g, const struct tvk_engine_object *o, uin
     }
     write_objects(g, o, n);
     st(g, GPU_LIST, 1);
+    if (g->share.side) {
+        st(g, GPU_LIST + 4, 2);
+        st(g, GPU_LIST + 0x1000, 2);
+    }
 }
 
-static int commit_list(struct gpu *g, uint32_t count)
+/* Who is on the run list: this channel or not, and the one beside it. The lists never change, only which one is shown:
+ * nobody, 1, or 1 and 2 on the first page, 2 alone on the second. So the chip cannot read a half-written one. */
+static int commit_list(struct gpu *g, uint32_t mine)
 {
-    wr(g, 0x32f4, GPU_LIST >> 12);
+    const unsigned other = gpu_beside(g);
+    const uint32_t beside = other < GPU_OWNERS ? g->share.owner[other].chid : 0;
+    const uint32_t count = mine + !!beside;
+    const int second = count == 1 && (mine ? g->chid : beside) == 2;
+    wr(g, 0x32f4, (GPU_LIST + (second ? 0x1000u : 0u)) >> 12);
     wr(g, 0x32ec, count);
     return gpu_wait(g, 0x32ec, 0x100, 0);
 }
@@ -187,6 +197,18 @@ int gpu_channel_create(void *ctx, uint32_t client, uint64_t ref,
     if (!g || !cookie || !client || !ref || g->s.level != 3 || !g->s.up ||
         g->s.active != client || g->s.bound || g->s.lost || g->pending ||
         !valid_names(objects, count)) return -1;
+    const int video = count && gpu_video_unit(objects[0].oclass) >= 0;
+    const uint32_t chid = g->share.side && video && gpu_role(g) == GPU_PLAYER ? 2 : 1;
+    const unsigned other = gpu_beside(g);
+    if (other < GPU_OWNERS) {
+        /* One channel for each number, and the video engines for one owner at a time. */
+        const struct gpu_owner *o = &g->share.owner[other];
+        const int same = o->chid == chid || (video && o->count && gpu_video_unit(o->objects[0].oclass) >= 0);
+        /* A new video channel waits for GR's job, as its checks want GR idle. One that draws does not wait for the
+         * decoder: nouveau changes the run list and GR's owner while the video engines work. */
+        if (same ? gpu_retire_beside(g) : chid == 2 && gpu_drain_beside(g)) return -1;
+    }
+    const uint32_t SLOT = 0x2600 + 4 * chid, IB_GET = 0xc00088 + 0x2000 * chid;
     if (unhealthy(g) || rd(g, SLOT) || busy(g) || unhealthy(g))
         return gpu_fault(g, 0xc001);
 
@@ -196,6 +218,7 @@ int gpu_channel_create(void *ctx, uint32_t client, uint64_t ref,
         ld(g, gpu_private(g, GPU_SEM)) || unhealthy(g))
         return gpu_fault(g, 0xc002);
 
+    g->chid = chid; /* not earlier: waiting for the other channel above clears it */
     wr(g, SLOT, gpu_private(g, FC) >> 8);
     if (gpu_wait(g, SLOT, ~0u, gpu_private(g, FC) >> 8) || unhealthy(g))
         return gpu_fault(g, 0xc003);
@@ -220,9 +243,10 @@ int gpu_channel_stop(void *ctx, uint64_t cookie)
     struct gpu *g = ctx;
     if (!g || !cookie || cookie != g->ref || !g->s.bound ||
         g->s.lost || g->s.level != 3 || !g->s.up) return 0;
+    const uint32_t SLOT = gpu_slot(g), IB_GET = gpu_ib_get(g);
 
     uint32_t reason = 0xc004;
-    if (gpu_drain(g) || busy(g) || rd(g, IB_GET) != g->s.put ||
+    if (gpu_drain(g) || (g->chid == 2 && gpu_drain_beside(g)) || busy(g) || rd(g, IB_GET) != g->s.put ||
         rd(g, SLOT) != (0x80000000u | (gpu_private(g, FC) >> 8)) || (rd(g, MASK) & 0x3f) != 0x3f ||
         unhealthy(g)) goto retain;
 
@@ -233,11 +257,13 @@ int gpu_channel_stop(void *ctx, uint64_t cookie)
     reason = 0xc006;
     uint32_t mask = rd(g, MASK);
     if ((mask & 0x3f) != 0x3f) goto retain;
-    wr(g, MASK, (mask & ~0x3fu) | 1u); /* GR only for eviction */
-    wr(g, EVICT, gpu_private(g, GPU_INST) >> 12);
-    /* As on the test Mac, bit 31 clear implies nouveau's != 0xffffffff. */
-    if (gpu_wait(g, EVICT, 0x80000000u, 0) || unhealthy(g)) goto retain;
-    wr(g, MASK, mask);
+    if (g->chid != 2) { /* number 2 never had GR, which may hold the desktop */
+        wr(g, MASK, (mask & ~0x3fu) | 1u); /* GR only for eviction */
+        wr(g, EVICT, gpu_private(g, GPU_INST) >> 12);
+        /* As on the test Mac, bit 31 clear implies nouveau's != 0xffffffff. */
+        if (gpu_wait(g, EVICT, 0x80000000u, 0) || unhealthy(g)) goto retain;
+        wr(g, MASK, mask);
+    }
 
     /* g84_ectx_bind's unbind, for each video engine on this channel. Engines that are
      * already powered off have nothing to give back. */

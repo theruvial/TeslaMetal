@@ -72,6 +72,10 @@ struct gpu_owner {
     uint32_t id, initialized, count, rebind, failed, resets;
     uint64_t ref, submitted, completed;
     struct tvk_engine_object objects[TVK_MAX_CHANNEL_OBJECTS];
+    /* tvkside=1: this owner's channel is still on the chip while another has the turn, with the job it may have running.
+     * At most one owner is like this. Everything else in this file works on the one that has the turn. */
+    uint32_t live, chid, put, fence, first;
+    uint64_t pending, deadline, looked;
 };
 /* Resets that cost this owner a batch. An app's reset leaves the desktop's
  * finished pictures as they were. */
@@ -91,6 +95,7 @@ struct gpu_dispatch {
     struct gpu_owner owner[GPU_OWNERS];
     uint32_t mode, sleeping, stride;
     uint32_t owners; /* places in use, 2 or 3. Set before gpu_share_enable; 0 means 2 */
+    uint32_t side; /* tvkside=1: a player's video channel stays on the chip beside the desktop's. Set before enable */
     uint32_t refused, held_objects, held_arena; /* why the app got nothing: 1 objects, 2 imports, 3 its share, 4 system */
 };
 
@@ -132,6 +137,7 @@ struct gpu {
  uint32_t refusals_logged; /* refusal lines emitted; hw/memory.c caps the total */
  void (*prepare_submit)(void *,const struct tvk_resolved_buffer *,uint32_t);
  uint64_t ref,pending,deadline;
+ uint32_t chid; /* the bound channel's number: 1, or 2 for a player's video beside the desktop. 0 counts as 1 */
  uint64_t looked; /* when a running batch last had its registers read, 0 before the first time */
  uint32_t fence,first,shutdown;
  uint32_t recover, resets, binding_count, rebind, reset_failed;
@@ -145,9 +151,30 @@ struct gpu {
 static inline uint32_t gpu_private(const struct gpu *g, uint32_t address) {
  return address + g->private_offset;
 }
+/* The registers of the bound channel: its slot, and its queue's read position (the write position follows it). */
+static inline uint32_t gpu_slot(const struct gpu *g) { return g->chid == 2 ? 0x2608u : 0x2604u; }
+static inline uint32_t gpu_ib_get(const struct gpu *g) { return g->chid == 2 ? 0xc04088u : 0xc02088u; }
+/* The owner whose channel is on the chip without having the turn, or GPU_OWNERS. */
+static inline unsigned gpu_beside(const struct gpu *g) {
+ unsigned i = 0;
+ while (i < GPU_OWNERS && !g->share.owner[i].live) ++i;
+ return i;
+}
+/* Is any job on the chip? g->pending alone is only the one that has the turn. */
+static inline int gpu_busy(const struct gpu *g) {
+ unsigned i = gpu_beside(g);
+ return g->pending || (i < GPU_OWNERS && g->share.owner[i].pending);
+}
 int gpu_share_enable(struct gpu *,unsigned);
 int gpu_enroll(struct gpu *,unsigned);
 int gpu_select(struct gpu *,uint32_t);
+/* Give the turn to another owner in our books only, without touching the chip. For a channel that is on the chip beside
+ * this one, and back again. Returns who had it. */
+unsigned gpu_turn(struct gpu *,unsigned role);
+/* Wait for the other channel's job. The core is not told yet, so this is safe from a callback. */
+int gpu_drain_beside(struct gpu *);
+/* Take the other channel off the chip. It is made again when its owner has the next turn. */
+int gpu_retire_beside(struct gpu *);
 int gpu_depart(struct gpu *,unsigned);
 int gpu_power(struct gpu *,uint32_t *,int);
 int gpu_shared_request(struct gpu *,uint32_t,const void *,size_t,void *,size_t);

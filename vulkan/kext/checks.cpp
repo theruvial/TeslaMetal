@@ -72,18 +72,23 @@ int gpu_import(void *ctx,uint32_t,uint64_t a,uint64_t n,uint64_t*c,uint64_t*v){
     *c=*v=g->system->va=GPU_SYS;
     return 0;
 }
-int gpu_channel_create(void*,uint32_t,uint64_t ref,const tvk_engine_object*,uint32_t,uint64_t *cookie){
-    device->s.bound=1; *cookie=device->ref=ref; return 0;
+int gpu_channel_create(void*,uint32_t,uint64_t ref,const tvk_engine_object *o,uint32_t n,uint64_t *cookie){
+    const bool video=device->share.side && gpu_role(device)==GPU_PLAYER && n && o[0].oclass!=TVK_CLASS_3D;
+    device->s.bound=1; device->chid=video?2:1;
+    device->binding_count=n; for (uint32_t i=0;i<n;i++) device->bindings[i]=o[i]; // as the real one, for making it again
+    *cookie=device->ref=ref; return 0;
 }
 int gpu_channel_stop(void*,uint64_t){device->s.bound=0;return 1;}
 int gpu_submit(void*,uint64_t,uint64_t seq,const tvk_resolved_buffer*,uint32_t,const tvk_resolved_push*,uint32_t){
     device->pending=device->s.submitted=seq; return 0;
 }
+static unsigned working; // the owners (bits) whose job is still at work when the kext looks
+int gpu_drain(gpu*){return 0;}
 int gpu_sync(gpu*g){
     auto seq=g->pending; g->pending=0;
     return seq ? tvk_completed(&g->core,g->ref,seq) : 0;
 }
-int gpu_poll(gpu*g){return gpu_sync(g);}
+int gpu_poll(gpu*g){ return working>>gpu_role(g)&1 ? 0 : gpu_sync(g); }
 int gpu_fault(gpu*g,uint32_t){g->s.lost=1;return -1;}
 static int videoStarts, videoStops;
 static uint32_t videoSeen[3];
@@ -1198,6 +1203,87 @@ extern "C" __declspec(dllexport) int check(){
         uid=88; CHECK(!ws->clientClose()); ws->release();
         s->stop(&pci); s->release();
     }
+    // tvkside=1: the player's video runs while the desktop draws. Neither waits for the other (2027-01-02).
+    for (int side=0;side<2;side++) {
+        recoveryArg=1; shareArg=1; playerArg=1; sideArg=side; arenaFree=32u<<20; desktopArg=consoleOK=showArg=1; sysArg=16; mbArg=64; uid=88;
+        s=new TVKGPU;
+        CHECK(s->start(&pci) && s->g->share.side==unsigned(side));
+        IOUserClient *who[GPU_OWNERS]={};
+        CHECK(!s->newUserClient(task,nullptr,0,&who[GPU_DESKTOP]));
+        uid=501; processName="tvk-metal-tube";
+        CHECK(!s->newUserClient(task,nullptr,0,&who[GPU_PLAYER]));
+        auto ask=[&](unsigned role,void *q,size_t n,void *r,size_t m){
+            uid=role ? 501 : 88;
+            a={}; a.scalarOutput=out; a.scalarOutputCount=1;
+            a.structureInput=q; a.structureInputSize=n; a.structureOutput=r; a.structureOutputSize=m;
+            auto got=who[role]->externalMethod(0,&a,nullptr,nullptr,nullptr);
+            return got ? 1000 : int(int64_t(out[0]));
+        };
+        static tvk_submit_req batch[GPU_OWNERS];
+        auto join=[&](unsigned role){
+            tvk_buffer_reply b={}; tvk_channel_reply line={};
+            tvk_channel_create_req q={HEADER(CHANNEL_CREATE,tvk_channel_create_req),1};
+            q.objects[0]={0xbeef5097,role ? uint32_t(TVK_CLASS_MSVLD) : uint32_t(TVK_CLASS_3D)};
+            if (ask(role,&create,sizeof create,&b,sizeof b) || ask(role,&q,sizeof q,&line,sizeof line)) return 1;
+            batch[role]={HEADER(SUBMIT,tvk_submit_req)};
+            batch[role].channel=line.channel; batch[role].buffer_count=batch[role].push_count=1;
+            batch[role].buffers[0]={b.handle,3}; batch[role].pushes[0]={0,0,0,4};
+            return 0;
+        };
+        auto go=[&](unsigned role){
+            uid=role ? 501 : 88;
+            Descriptor d={&batch[role],sizeof batch[role]};
+            tvk_submit_reply r={};
+            a={}; a.structureInputDescriptor=&d; a.scalarOutputCount=1; a.scalarOutput=out;
+            a.structureOutput=&r; a.structureOutputSize=sizeof r;
+            auto got=who[role]->externalMethod(0,&a,nullptr,nullptr,nullptr);
+            return got ? 1000 : int(int64_t(out[0]));
+        };
+        auto state=[&](unsigned role,uint64_t ns){
+            tvk_wait_req w={HEADER(WAIT,tvk_wait_req),batch[role].buffers[0].handle,0,ns};
+            return ask(role,&w,sizeof w,nullptr,0);
+        };
+        CHECK(!join(GPU_DESKTOP) && !join(GPU_PLAYER));
+        working=1u<<GPU_PLAYER;
+        CHECK(!go(GPU_PLAYER) && !go(GPU_DESKTOP));
+        if (!side) { // one after the other: the decoder's job had to end first
+            CHECK(!gpu_busy(device) || gpu_role(device)==GPU_DESKTOP);
+            CHECK(!state(GPU_PLAYER,0));
+        } else {
+            CHECK(device->pending && device->share.owner[GPU_PLAYER].pending);
+            CHECK(state(GPU_PLAYER,0)==TVK_E_BUSY && gpu_role(device)==GPU_DESKTOP); // asking takes no turn
+            CHECK(!state(GPU_DESKTOP,0) && device->share.owner[GPU_PLAYER].pending);
+            // The timer ends the player's job, and so does a player that waits for it, without the turn.
+            s->timer->fire();
+            CHECK(device->share.owner[GPU_PLAYER].pending);
+            working=0; s->timer->fire();
+            CHECK(!gpu_busy(device) && !state(GPU_PLAYER,0) && gpu_role(device)==GPU_DESKTOP);
+            working=1u<<GPU_PLAYER;
+            CHECK(!go(GPU_PLAYER) && !go(GPU_DESKTOP));
+            working=0;
+            CHECK(!state(GPU_PLAYER,1000000) && gpu_role(device)==GPU_DESKTOP);
+            // A desktop at work holds an app up, but not a player's video.
+            working=1u<<GPU_DESKTOP; s->grace=2000000; s->quiet=mach_absolute_time();
+            CHECK(!go(GPU_DESKTOP)); spins=0; sleepHook=oneLater;
+            CHECK(!go(GPU_PLAYER) && !spins && device->share.owner[GPU_DESKTOP].pending);
+            sleepHook=nullptr; s->grace=0;
+            // Sleep ends both, and both carry on afterwards.
+            goSleep(s);
+            CHECK(!gpu_busy(device) && !device->s.up);
+            sleepAction(s,nullptr,kIOMessageSystemHasPoweredOn,s,nullptr,0);
+            CHECK(device->s.up && !state(GPU_PLAYER,0) && !state(GPU_DESKTOP,0));
+            working=1u<<GPU_PLAYER;
+            CHECK(!go(GPU_PLAYER) && !go(GPU_DESKTOP) && device->share.owner[GPU_PLAYER].pending);
+        }
+        // The player quits in the middle, and the desktop carries on.
+        uid=501; CHECK(!who[GPU_PLAYER]->clientClose()); who[GPU_PLAYER]->release();
+        CHECK(!device->share.owner[GPU_PLAYER].id && !device->s.lost && gpu_beside(device)==GPU_OWNERS);
+        working=0;
+        CHECK(!go(GPU_DESKTOP) && !state(GPU_DESKTOP,0));
+        uid=88; CHECK(!who[GPU_DESKTOP]->clientClose()); who[GPU_DESKTOP]->release();
+        s->stop(&pci); s->release();
+    }
+    sideArg=0;
     // A display wake checks the chip again, and that takes a copy of the whole arena. No memory for it is no reason to
     // give the chip up: it stays off and the next wake or request tries again (review 2027-01-02).
     for (int refusal=0; refusal<3; ++refusal) { // 0: memory only. 1: then a real refusal. 2: a restart meanwhile.

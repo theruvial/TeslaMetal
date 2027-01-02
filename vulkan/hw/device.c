@@ -1,6 +1,6 @@
 /* Serialize one measured hardware channel across successive address spaces.
  * The outer lock spans calls. Device loss is sticky through client death. */
-#include "tvk_hw.h"
+#include "video.h"
 
 static void wipe(void *p, size_t n) {
     uint8_t *b = p;
