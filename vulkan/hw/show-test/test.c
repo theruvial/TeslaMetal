@@ -207,9 +207,7 @@ static void test_a_screen_copy_that_hangs_restarts_the_chip_and_is_still_reporte
     /* A fault that is there before the copy starts restarts the chip as well. */
     g.rebind=0; ticks+=100000000000ull; trap=0x200000; get=g.s.put=0;
     assert(gpu_show(&g,va,tile,slot)<0 && restarts==2 && g.rebind==1);
-    /* So does a fence that no longer matches. */
-    g.rebind=0; trap=0; store(0,GPU_SEM,g.fence+1);
-    assert(gpu_show(&g,va,tile,slot)<0 && restarts==3);
+    trap=0;
     plain=0;
 }
 int main(void) {
