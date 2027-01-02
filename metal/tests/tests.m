@@ -878,8 +878,7 @@ static int standin_probe(id<MTLDevice> d,id<MTLCommandQueue> q){
     if(![d newRenderPipelineStateWithDescriptor:rd options:MTLPipelineOptionArgumentInfo reflection:&rr error:&err]||
        ![d newRenderPipelineStateWithDescriptor:rd options:1<<20 reflection:&rr error:&err]||
        ![d newComputePipelineStateWithDescriptor:cd options:0 reflection:&cr error:&err]||
-       ![d newComputePipelineStateWithFunction:nil options:0 reflection:&cr error:&err]||
-       ![d newComputePipelineStateWithDescriptor:cd error:&err])return 0;
+       ![d newComputePipelineStateWithFunction:nil options:0 reflection:&cr error:&err])return 0;
     [d newRenderPipelineStateWithDescriptor:rd completionHandler:^(id<MTLRenderPipelineState> p,NSError *e){late+=p&&!e;}];
     [d newRenderPipelineStateWithDescriptor:rd options:0
         completionHandler:^(id<MTLRenderPipelineState> p,MTLRenderPipelineReflection *f,NSError *e){late+=p&&!e;}];

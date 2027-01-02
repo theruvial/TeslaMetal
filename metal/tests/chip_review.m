@@ -110,7 +110,7 @@ static int subresources(id<MTLDevice> d,id<MTLCommandQueue> q){
 
 // RGBA32Uint, 8192 across: 131072 bytes a row. Upload, copy a part that starts past byte 65536 to another such place,
 // read back and compare every word.
-static int wide(id<MTLDevice> d,id<MTLCommandQueue> q){
+static int wide_texture(id<MTLDevice> d,id<MTLCommandQueue> q){
     const unsigned W=8192,H=64,from=5000,to=4100,n=3000;
     id<MTLTexture> a=texture(d,MTLPixelFormatRGBA32Uint,W,H,1,1), z=texture(d,MTLPixelFormatRGBA32Uint,W,H,1,1);
     id<MTLBuffer> src=[d newBufferWithLength:W*H*16 options:0], zero=[d newBufferWithLength:W*H*16 options:0];
@@ -169,7 +169,7 @@ int main(int argc,char **argv){
         alarm(120); // a hang ends the program instead of the turn
         report("dispatch_threads",dispatch_threads(d,q));
         report("subresources",subresources(d,q));
-        report("wide",wide(d,q));
+        report("wide",wide_texture(d,q));
         if(argc==2&&!strcmp(argv[1],"sleep")) report("off_submit",off_submit(d,q));
         return failed;
     }
