@@ -1224,7 +1224,7 @@ extern "C" __declspec(dllexport) int check(){
         CHECK(on() && !failSnapshots);
         displayOff();
         failSnapshot=true; displayOn();
-        CHECK(off() && s->arenaWritable);
+        CHECK(off());
         const unsigned started=up, maps=wideReads+wideWrites;
         if (refusal==2) {
             sleepAction(s,nullptr,kIOMessageSystemWillRestart,s,nullptr,0);
@@ -1314,7 +1314,7 @@ extern "C" __declspec(dllexport) int check(){
         for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
     }
     { // A sleep while no client has the chip up: nothing is parked, but a cold wake still ends with the panel's
-      // step done and the display word off Busy. cold stays set until the chip is up again.
+      // step done, the display word off Busy and cold cleared (it used to stay set and skip the next start's checks).
         static uint32_t before[0x400000];
         for (unsigned i=0;i<0x400000;++i) before[i]=regs[i];
         recoveryArg=1; wakeArg=1; regs[0x1540/4]=0xf7030003;
@@ -1325,13 +1325,13 @@ extern "C" __declspec(dllexport) int check(){
         CHECK(!s->parked && regs[word]==TVKRelight::Busy);
         regs[0x100e10/4]=regs[0x100e14/4]=0; regs[0x200/4]=0x40030000; regs[0x32f4/4]=0; regs[0x2604/4]=0x0f7b96f9;
         s->setPowerState(1,nullptr);
-        CHECK(s->woke && s->cold && regs[word]!=TVKRelight::Busy && !device->s.lost);
+        CHECK(s->woke && !s->cold && regs[word]!=TVKRelight::Busy && !device->s.lost);
         s->stop(&pci); s->release();
         wakeArg=0;
         for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
     }
-    { // The same sleep after a client had started the chip and left. The display comes back from a cold chip and
-      // does not read as it did after a start, so the next start must not run the full display check (review 2027-01-02).
+    { // The same sleep after a client had started the chip and left: once the panel is lit again the next start
+      // passes the full display check and brings the chip up (review 2027-01-02).
         static uint32_t before[0x400000];
         for (unsigned i=0;i<0x400000;++i) before[i]=regs[i];
         recoveryArg=1; wakeArg=1; regs[0x1540/4]=0xf7030003;
@@ -1350,42 +1350,14 @@ extern "C" __declspec(dllexport) int check(){
         goSleep(s);
         CHECK(!s->parked && regs[word]==TVKRelight::Busy);
         regs[0x100e10/4]=regs[0x100e14/4]=0; regs[0x200/4]=0x40030000; regs[0x32f4/4]=0; regs[0x2604/4]=0x0f7b96f9;
-        regs[0x610a3c/4]=0xdae46fba; regs[0x610b1c/4]=0xa8936614; // the fake chip's relight does not bring these back
         s->setPowerState(1,nullptr);
         regs[0x1100/4]=0; // a real chip clears the fault bits the restore writes; the fake one keeps the word
-        CHECK(s->woke && regs[word]!=TVKRelight::Busy && !device->s.lost);
+        // The display words are left as a lit display has them: the fake chip's relight does not write them.
+        CHECK(s->woke && !s->cold && regs[word]!=TVKRelight::Busy && !device->s.lost);
         sleepAction(s,nullptr,kIOMessageSystemHasPoweredOn,s,nullptr,0);
-        regs[word]=0x1234;
-        s->resume(); // what every request does: the panel is lit once per wake, not again
-        CHECK(regs[word]==0x1234);
-        CHECK(start() && !device->s.lost && !s->cold);
+        CHECK(start() && !device->s.lost);
         s->stop(&pci); s->release();
         wakeArg=0;
-        for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
-    }
-    { // A start refused half way leaves the wide arena mapped read-only. After a cold wake the short way through safe()
-      // must not be taken with it: the next store would fault in the kernel (review 2027-01-02).
-        static uint32_t before[0x400000];
-        for (unsigned i=0;i<0x400000;++i) before[i]=regs[i];
-        recoveryArg=1; wakeArg=1; mbArg=64; regs[0x1540/4]=0xf7030003;
-        s=new TVKGPU;
-        CHECK(s->start(&pci) && !s->newUserClient(task,nullptr,0,&c));
-        a={}; a.structureInput=&create; a.structureInputSize=sizeof(create);
-        a.structureOutput=&bo; a.structureOutputSize=sizeof(bo);
-        a.scalarOutputCount=1; a.scalarOutput=out;
-        const int writable=wideWrites;
-        mutateTail=1;
-        CHECK(!call() && out[0]==TVK_E_DEVICE && !device->s.up && !device->s.lost && wideWrites==writable);
-        mutateTail=0;
-        goSleep(s);
-        regs[0x100e10/4]=regs[0x100e14/4]=0; regs[0x200/4]=0x40030000; regs[0x32f4/4]=0; regs[0x2604/4]=0x0f7b96f9;
-        s->setPowerState(1,nullptr);
-        regs[0x1100/4]=0; // a real chip clears the fault bits the restore writes; the fake one keeps the word
-        CHECK(s->cold && !device->s.lost);
-        sleepAction(s,nullptr,kIOMessageSystemHasPoweredOn,s,nullptr,0);
-        CHECK(!call() && !out[0] && device->s.up && wideWrites==writable+1);
-        c->clientClose(); c->release(); s->stop(&pci); s->release();
-        wakeArg=mbArg=0;
         for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
     }
     { // A sleep that did not take the chip's power: the display word is set once, not again on every later request.

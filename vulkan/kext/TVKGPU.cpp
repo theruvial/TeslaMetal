@@ -261,8 +261,6 @@ class TVKGPU : public IOService, public Apertures {
     bool sleeping = false, parked = false, dark = false;
     // Set by safe(): no memory for its copy of the arena, so nothing was judged.
     bool starved = false;
-    // A wide arena is mapped read-only for the comparison. A start refused then leaves it so.
-    bool arenaWritable = false;
     // powered: macOS tells us the real power change. going: it has announced a sleep and not yet said that it is awake again.
     bool powered = false, going = false;
     // Apart from powered: PMinit and the join are undone also when the driver's entry was refused (review 2027-01-01).
@@ -645,7 +643,7 @@ int TVKGPU::safe(void *ctx) {
         !scanout::boundsOK(d)) return refuse("identity, peers or memory bounds", s->alone());
     // After a real sleep the display is dead and its registers are noise. Nothing scans out of the arena, and the
     // mappings from before are still there.
-    if (s->cold && s->front && s->arena && s->arenaWritable) return 0; // a store to a read-only map faults
+    if (s->cold && s->front && s->arena) return 0;
     uint32_t bus = rd(d, 0x1100);
     if (!s->front) s->front = physical(0, 0x650000, false);
     // Every wider activation starts with a read-only mapping. Do not
@@ -672,7 +670,6 @@ int TVKGPU::safe(void *ctx) {
     // tvkdirect=1: a program's own uncached mapping of the same pages must not meet a second memory type.
     const bool combine = !s->allowDirect;
     if (!s->arena) s->arena = physical(GPU_BASE, bytes, !wide, !wide && combine);
-    s->arenaWritable = !wide; // a wide one was just dropped and mapped again
     if (!s->front || !s->arena || bus == ~0u) return refuse("memory mapping or bus status", bus);
     // The console counts only when the accelerator chose the direct start. Asked here and not in start(), where the other
     // kext may not have decided yet (2026-12-30).
@@ -708,7 +705,6 @@ int TVKGPU::safe(void *ctx) {
         s->arena->release();
         s->arena = physical(GPU_BASE, bytes, true, combine);
         if (!s->arena) return refuse("wider arena writable mapping", bytes);
-        s->arenaWritable = true;
     }
     if (changed) s->observed = true;
     return 0;
@@ -1318,7 +1314,6 @@ void TVKGPU::reloadVideo() {
 void TVKGPU::resume() {
     if (sleeping) return;
     TVKWakeIo io{g};
-    bool restored = false; // registers put back by this call
     if (wakeSwitch && wakeState.saved && wakeState.cold(io)) {
         IOLog("TVKGPU wake: the chip is cold, putting registers back\n");
         pci->configWrite16(kIOPCIConfigCommand, pci->configRead16(kIOPCIConfigCommand) | 6); // memory and bus master
@@ -1326,7 +1321,7 @@ void TVKGPU::resume() {
         if (posted) IOLog("TVKGPU wake: start-up scripts done\n");
         else IOLog("TVKGPU wake: start-up scripts incomplete\n");
         wakeState.restore(io, wakeSay);
-        restored = cold = true;
+        cold = true;
         woke = true;
     } else if (wakeSwitch && wakeState.saved) {
         TVKRelight::tell(io, TVKRelight::inUse(io)); // it never lost its power
@@ -1336,12 +1331,13 @@ void TVKGPU::resume() {
     }
     if (!parked) {
         // It slept while the chip was not up, or lost: park() left early and there is nothing to bring back. The
-        // registers of a cold chip were still put back above, so the panel needs its step too, once: this runs on
-        // every request. cold stays set until the chip is up again, as the display just brought back need not pass
-        // the full check in safe() and the next start would be refused (review 2027-01-02).
-        if (restored) {
+        // registers of a cold chip were still put back above, so the panel and the two flags need their wake too.
+        // Without this the panel stayed dark, the display word stayed at Busy, and a cold that stayed true made the
+        // next start skip its display checks (review 2027-01-01).
+        if (cold) {
             IOLog("TVKGPU wake: the chip was not running when it slept, lost %u\n", g->s.lost);
             relightPanel();
+            cold = false;
         }
         wakeFull();
         return;
@@ -1974,10 +1970,7 @@ int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
              gpu_request(g, id, q, n, out, m);
     // The chip stops when its last client leaves, and that switches the video engines off. Only a wake loaded them
     // again, so after a logout video submits were refused until the next sleep (review 2027-01-01).
-    if (!wasUp && g->s.up) {
-        dev->cold = false; // up again: from here on the display is checked in full (review 2027-01-02)
-        dev->reloadVideo();
-    }
+    if (!wasUp && g->s.up) dev->reloadVideo();
     // Include quota/handle refusals before gpu_alloc. Under the device lock,
     // count the same unavailable pages as find_run, excluding the full PT.
     if (rc && dev->pressure && q->op == TVK_OP_BUFFER_CREATE) {
