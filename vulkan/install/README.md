@@ -1,4 +1,4 @@
-# TVKGPU 1.3.60 on MacBook7,1
+# TVKGPU 1.3.61 on MacBook7,1
 
 Use a spare MacBook7,1 with macOS 12.7.6. A bug can crash the Mac.
 The driver accepts unchecked GPU commands. A program with access could
@@ -10,7 +10,7 @@ from recovery. That boot argument stops the driver from starting. The
 extension may still be loaded. After a device loss, restart with the driver
 disabled before changing anything.
 
-## Experimental sharing in 1.3.60
+## Experimental sharing in 1.3.61
 
 Leave tvkshare absent for the original single-client behavior. With tvkgpu=3,
 tvkdesktop=1 and a working tvksys allocation, tvkshare=1 reserves a second
@@ -47,7 +47,7 @@ the old bundle to a new `/Library/TVKGPU-backup-1.3.53.XXXXXXXX/` directory.
 tries to put the old bundle back.
 
 With 1.3.53 running, the script changes files on disk only. Otherwise it
-requests a load. A failed load can leave 1.3.60 installed. Check the files
+requests a load. A failed load can leave 1.3.61 installed. Check the files
 before trying again. The scripts never unload the running driver, change
 boot settings or restart the Mac.
 
@@ -77,7 +77,7 @@ sudo bash vulkan/install/swap-kext.sh --apply
 The first command previews the plan. Apply saves the old bundle and
 `AuxiliaryKernelExtensions.kc` in the printed backup directory. It replaces
 the bundle and uses `kmutil` to build a new auxiliary collection. It requests
-only `org.thea.TVKGPU` and checks for one entry with version 1.3.60.
+only `org.thea.TVKGPU` and checks for one entry with version 1.3.61.
 Other third-party extensions may be absent from the new collection.
 Do not use it if you need them to boot. It attempts to restore the old
 files on failure. Power loss can interrupt either script.
@@ -91,7 +91,7 @@ before running the [driver tests](../../README.md#running).
 kmutil showloaded | grep -F org.thea.TVKGPU
 ```
 
-Expect one match with `(1.3.60)`. If it is missing or different, stop.
+Expect one match with `(1.3.61)`. If it is missing or different, stop.
 Keep the backup. Use the disabled boot entry or recovery to inspect the
 installed files. To move a bundle aside when TVKGPU is **unloaded**, run
 
