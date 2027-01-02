@@ -27,6 +27,7 @@ mutants = [
  ('a copy that fails is final', 'hw/submit.c', '    if (!g->s.lost) gpu_fault(g, IB_GET);\n    gpu_poll(g);\n', '    if (!g->s.lost) gpu_fault(g, IB_GET);\n'),
  ('the whole line of the channel table is compared', 'include/tvk_hw.h', 'GPU_SLOT_OURS 0x80ffffffu', 'GPU_SLOT_OURS 0xffffffffu'),
  ('the wrong slot is watched', 'include/tvk_hw.h', 'return g->chid == 2 ? 0x2608u : 0x2604u;', 'return (void)g, 0x2604u;'),
+ ('a copy is watched without a rest', 'hw/submit.c', 'delay_us(g, i < 40 ? 10 : SOON_US)', 'delay_us(g, 10)'),
  ('engines switched off at work', 'hw/video.c', 'g->share.owner[other].chid == 2 && g->share.owner[other].pending) return -1;', '0) return -1;'),
 ]
 bad = 0

@@ -11,7 +11,7 @@ enum {
     IB_GET = 0xc02088, IB_PUT = 0xc0208c, /* of number 1; gpu_ib_get has the bound one's */ IB_COUNT = 1024,
     FIFO_ON = 0x100, GR_ON = 0x201000,
     SKIP = 128, SUFFIX = GPU_PUSH + SKIP,
-    WATCHDOG_NS = 1000000000, POLL_US = 1000, LOOK_NS = 1000000
+    WATCHDOG_NS = 1000000000, POLL_US = 1000, SOON_US = 100, LOOK_NS = 1000000
 };
 _Static_assert(TVK_MAX_PUSHES + 2 < IB_COUNT, "reserve one empty IB slot");
 _Static_assert(GPU_IB + 8 * IB_COUNT <= GPU_PUSH, "IB overlaps fence commands");
@@ -344,7 +344,7 @@ int gpu_drain(struct gpu *g)
     /* A screen copy waits here for the picture before it, which is usually
      * all but finished. Sleeping 1 ms at once made such pictures up to 1 ms
      * late (found by the code read, 2026-12-30), so look ten times first. */
-    enum { SOON = 10, SOON_US = 100, TURNS = WATCHDOG_NS / (1000 * POLL_US) + SOON };
+    enum { SOON = 10, TURNS = WATCHDOG_NS / (1000 * POLL_US) + SOON };
     for (unsigned i = 0; i <= TURNS; ++i) {
         int rc = sample(g);
         if (rc <= 0) return rc;
@@ -562,7 +562,9 @@ int gpu_show(struct gpu *g, uint64_t src, uint32_t tile, uint32_t slot)
         uint32_t reason = waiting_for(g);
         if (!reason) { if (healthy(g)) { gpu_fault(g, IB_GET); break; } return 0; }
         if (now_ns(g) - (g->deadline - WATCHDOG_NS) >= WATCHDOG_NS) { gpu_fault(g, reason); break; }
-        delay_us(g, 10);
+        /* Alone on the chip a copy is soon done. Behind a picture of the player's it takes milliseconds, and looking
+         * every 10 us all that time cost a third of a processor core at 60 pictures a second (2027-01-02). */
+        delay_us(g, i < 40 ? 10 : SOON_US);
     }
     /* The copy failed. The chip is restarted if that is allowed, and the caller still hears of the copy. */
     if (!g->s.lost) gpu_fault(g, IB_GET);

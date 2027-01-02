@@ -27,6 +27,7 @@
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <kern/task.h>
+#include <kern/sched_prim.h>
 extern "C" {
 extern kern_return_t _start(kmod_info_t *, void *);
 extern kern_return_t _stop(kmod_info_t *, void *);
@@ -66,9 +67,16 @@ static uint64_t clockNS(void *) {
 // How often a running batch is looked at. There is no completion interrupt: at 1 ms every batch was noticed up to
 // 1 ms late, and WindowServer waits for each of the four batches of a picture in turn (2026-12-30).
 enum { TICK_US = 100 };
+// IODelay keeps the processor busy, which is heat for nothing when the chip has a video picture to finish first. Every
+// caller may sleep: the same waits go on in whole milliseconds. Few microseconds are not worth a switch (2027-01-02).
+enum { NAP_US = 100 };
 static void pauseUS(void *, uint32_t us) {
     if (us >= 1000) IOSleep(us / 1000);
-    if (us % 1000) IODelay(us % 1000);
+    us %= 1000;
+    int here;
+    if (us >= NAP_US && assert_wait_timeout(&here, THREAD_UNINT, us, NSEC_PER_USEC) == THREAD_WAITING)
+        thread_block(THREAD_CONTINUE_NULL);
+    else if (us) IODelay(us);
 }
 static IOMemoryMap *mapping(IODeviceMemory *range, bool writable, uint64_t bytes, bool combine = false) {
     if (!range || range->getLength() < bytes) return nullptr;
