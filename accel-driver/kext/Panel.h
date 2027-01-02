@@ -15,12 +15,21 @@ struct TVKPanelLight {
     // The brightness macOS last set, or -1. Its level is worked out again at each on(): just after a power loss the chip
     // shows the firmware's scale, and a level made from that would leave the panel at a third (review 2027-01-02).
     int32_t chosen = -1;
+    // The last brightness above 0, or -1. macOS sets 0 just before it switches the display off. After a real sleep the test
+    // Mac's light stayed at that 0 behind a running desktop (2027-01-02, three of three short sleeps), so a display that is
+    // switched on gets this one instead. Someone who chose 0 by hand gets light too, until macOS or they set 0 again.
+    int32_t last = -1;
     // The person's brightness, output 0 (the panel). False if the chip does not show a light there.
     template<class Io> bool set(Io &io, uint32_t slider) {
         const uint32_t scale = io.rd(Scale), level = io.rd(Level);
-        if (scale == ~0u || level == ~0u || !(scale & Value)) return false;
-        const uint32_t want = (level & ~(Value | New)) | tvkDuty(slider, scale & Value);
+        // Kept even when the chip can't show it yet, so a brightness set while the chip has no power is not lost: on() would
+        // put back the 0 from before the sleep. Found while looking for a dark screen after a wake (2027-01-02); that this
+        // order happened there is not shown.
         chosen = int32_t(slider);
+        if (slider) last = chosen;
+        if (scale == ~0u || level == ~0u || !(scale & Value)) return false;
+        if (!slider && last < 0 && !dark && (level & Value)) last = int32_t(tvkSlider(level & Value, scale & Value));
+        const uint32_t want = (level & ~(Value | New)) | tvkDuty(slider, scale & Value);
         kept[0] = want; // on() writes it again if a wake of the chip puts an older level back
         if (!dark) io.wr(Level, want | New);
         return true;
@@ -36,7 +45,7 @@ struct TVKPanelLight {
             const uint32_t scale = io.rd(Scale + i * Step), level = io.rd(Level + i * Step);
             if (scale == ~0u || level == ~0u || !(scale & Value) || !(level & Value) || (level & Value) > (scale & Value)) continue;
             if (!again) kept[i] = level;
-            if (!again && !i) chosen = -1; // what the chip shows now is the truth
+            if (!again && !i) chosen = -1, last = int32_t(tvkSlider(level & Value, scale & Value)); // what the chip shows now is the truth
             io.wr(Level + i * Step, (level & ~Value) | New);
             ++n;
         }
@@ -47,7 +56,7 @@ struct TVKPanelLight {
         dark = false;
         const uint32_t scale = io.rd(Scale);
         if (chosen >= 0 && scale != ~0u && (scale & Value))
-            kept[0] = (kept[0] & ~(Value | New)) | tvkDuty(uint32_t(chosen), scale & Value);
+            kept[0] = (kept[0] & ~(Value | New)) | tvkDuty(chosen ? uint32_t(chosen) : last > 0 ? uint32_t(last) : uint32_t(TVKSliderMax), scale & Value);
         for (uint32_t i = 0; i < Outputs; ++i) {
             // The level stays kept: the GPU driver restores the chip's registers after a wake, possibly after this has
             // already run, and writes the dark level saved at sleep (review 2027-01-02). Called again, this puts it back.

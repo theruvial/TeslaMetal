@@ -72,8 +72,14 @@ static void panelWork(thread_call_param_t, thread_call_param_t) {
     told = true;
     // A brightness alone: no lights to switch, no black picture, no log line per key press.
     static bool done = true;
-    if (slider >= 0) panelLight.set(screenSwitch, uint32_t(slider));
+    // The first few after each switch of the display, to see what macOS sends after a wake (2027-01-02).
+    static unsigned say = 0;
+    if (slider >= 0) {
+        const bool took = panelLight.set(screenSwitch, uint32_t(slider));
+        if (say && say--) IOLog("TVKAccel panel brightness: %d%s\n", int(slider), took ? "" : ", the chip has no light yet");
+    }
     if (slider >= 0 && on == done) return;
+    if (on != done) say = 4;
     done = on;
     const unsigned n = on ? panelLight.on(screenSwitch) : panelLight.off(screenSwitch);
     const bool black = !on && blackPicture();

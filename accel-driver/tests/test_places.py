@@ -67,6 +67,39 @@ void wake_orders() {
         c.r[0x61c080] = 0xb98; c.r[0x61c084] = restored;
         assert(l.on(c) == 1 && (c.r[0x61c084] & 0xffffff) == tvkDuty(128, 0xb98));
     }
+    { // a_brightness_set_while_the_chip_is_still_cold_is_not_lost
+        Chip c; TVKPanelLight l;
+        c.r[0x61c080] = 0xb98; c.r[0x61c084] = 0x600;
+        assert(l.set(c, 0) && !l.off(c)); // macOS fades to 0 before it switches the display off
+        c.r[0x61c080] = c.r[0x61c084] = 0; // no power yet
+        l.on(c);
+        const unsigned writes = c.writes;
+        assert(!l.set(c, 246) && c.writes == writes);
+        c.r[0x61c080] = 0xb98; c.r[0x61c084] = restored;
+        assert(l.on(c) == 1 && (c.r[0x61c084] & 0xffffff) == tvkDuty(246, 0xb98));
+    }
+    { // a_display_that_wakes_is_never_left_at_the_0_macOS_set_before_the_sleep
+        Chip c; TVKPanelLight l;
+        c.r[0x61c080] = 0xb98; c.r[0x61c084] = 0x5e8;
+        assert(l.set(c, 246) && l.set(c, 0) && !l.off(c)); // the order the test Mac logged before each sleep
+        c.r[0x61c084] = restored;
+        assert(!l.off(c) && !(c.r[0x61c084] & 0xffffff)); // a dark wake in between stays dark
+        assert(l.on(c) == 1 && (c.r[0x61c084] & 0xffffff) == tvkDuty(246, 0xb98));
+        c.r[0x61c084] = restored; // the restore after that
+        assert(l.on(c) == 1 && (c.r[0x61c084] & 0xffffff) == tvkDuty(246, 0xb98));
+        assert(l.set(c, 0) && !(c.r[0x61c084] & 0xffffff)); // 0 while the display is on still means dark
+    }
+    { // without_a_brightness_from_macOS_the_level_before_the_0_comes_back
+        Chip c; TVKPanelLight l;
+        c.r[0x61c080] = 0xb98; c.r[0x61c084] = 0x5e8;
+        assert(l.set(c, 0) && !l.off(c) && l.on(c) == 1);
+        assert((c.r[0x61c084] & 0xffffff) == tvkDuty(tvkSlider(0x5e8, 0xb98), 0xb98));
+    }
+    { // with_nothing_known_the_light_is_full_rather_than_off
+        Chip c; TVKPanelLight l;
+        c.r[0x61c080] = 0xb98;
+        assert(l.set(c, 0) && !l.off(c) && l.on(c) == 1 && (c.r[0x61c084] & 0xffffff) == 0xb98);
+    }
     { // a_light_the_scripts_switch_on_in_a_dark_wake_is_not_kept_as_the_persons_level
         Chip c; TVKPanelLight l;
         c.r[0x61c080] = 0xb98; c.r[0x61c084] = 0x600;
