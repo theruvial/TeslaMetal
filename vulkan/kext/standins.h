@@ -107,7 +107,9 @@ static void absolutetime_to_nanoseconds(uint64_t v,uint64_t *p){*p=v;}
 static void nanoseconds_to_absolutetime(uint64_t v,uint64_t *p){*p=v;}
 alignas(8) static uint32_t regs[0x400000],frontWords[0x650000/4],arenaWords[184u<<18];
 static bool stillPicture; // as at the first start of WindowServer: nothing on the screen changes
+static unsigned colourPending; // sleeps until the panel has taken the new colour setting
 static void IOSleep(int){
+    if(colourPending && !--colourPending) regs[0x610a24/4]=regs[0x610a28/4];
     if(!stillPicture) frontWords[0x10000/4]++;
     if(mutateTail) ++arenaWords[mutateTail-1];
 }

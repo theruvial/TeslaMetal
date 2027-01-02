@@ -1349,9 +1349,13 @@ void TVKGPU::resume() {
         return;
     }
     parked = false;
+    // A colour change the panel has not taken yet reads as a queued flip for a frame or two. One look at that moment
+    // cost the chip for the rest of the session, so look for about 100 ms before giving up (review 2027-01-02).
+    unsigned shown = 0; // cold: nothing is scanned out
+    for (unsigned i = 0; !cold && (shown = scanout::display(g, observed)) && i < 10; ++i) IOSleep(10);
     // No access through a stale mapping after an ownership refusal.
     bool ok = !g->s.lost && identity() && alone() && rd(g,0)==g->s.boot0 &&
-              scanout::boundsOK(g) && (cold || !scanout::display(g, observed)) && // cold: nothing is scanned out
+              scanout::boundsOK(g) && !shown &&
               (!g->system || (mapperAbsent() && (pci->configRead16(kIOPCIConfigCommand)&4)));
     for (auto p = g->system; ok && p; p = p->next)
         ok = checkPages(static_cast<Wired *>(p), p->size, true);

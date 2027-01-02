@@ -303,6 +303,12 @@ extern "C" __declspec(dllexport) int check(){
     panelAction(s,nullptr,kIOMessageDeviceWillPowerOff,s,nullptr,0);
     panelAction(s,nullptr,kIOMessageDeviceHasPoweredOn,s,nullptr,0);
     CHECK(device->s.up && resumed==dark+2 && !device->s.lost);
+    {   // A colour change still queued at the wake is waited for, not taken for a strange display (2027-01-02).
+        panelAction(s,nullptr,kIOMessageDeviceWillPowerOff,s,nullptr,0);
+        regs[0x610a24/4]=regs[0x610a28/4]^1; colourPending=3;
+        panelAction(s,nullptr,kIOMessageDeviceHasPoweredOn,s,nullptr,0);
+        CHECK(device->s.up && !device->s.lost && !colourPending);
+    }
     {   // A sleep switches the video engines off, and a program had to load them again by hand (2027-01-01).
         CHECK(!device->video_mc);
         CHECK(!loadVideo(c,out,true) && !out[0] && device->video_mc);
