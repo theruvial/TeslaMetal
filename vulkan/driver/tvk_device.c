@@ -519,7 +519,8 @@ tvk_run_indirect(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struc
          if (!cbo)
             continue;
          uint32_t v = 0;
-         if (!tvk_bo_borrow(dev, cbo)) {
+         /* the program chose the offset: a counter outside its buffer reads as 0 (review 2027-01-02) */
+         if (tvk_records_inside(cbo->size, ind->xfb_offset[b], 0, 1, 1) && !tvk_bo_borrow(dev, cbo)) {
             v = *(const uint32_t *)((const char *)cbo->map + ind->xfb_offset[b]);
             tvk_bo_return(dev, cbo);
          }
@@ -538,7 +539,12 @@ tvk_run_indirect(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struc
       return ret;
 
    if (ind->kind == TVK_IND_DECODE) {
-      tvk_decodificar(ind, (const uint8_t *)bo->map + ind->offset);
+      /* The offset and the row pitch come from the program's copy region. Blocks that do not all lie inside the
+       * buffer are not read: the texels become 0 (review 2027-01-02). */
+      if (tvk_records_inside(bo->size, ind->offset, ind->stride, ind->dec.bw * 4, ind->dec.bh) == ind->dec.bh)
+         tvk_decodificar(ind, (const uint8_t *)bo->map + ind->offset);
+      else
+         memset(ind->dec.dst, 0, (size_t)ind->dec.dpitch * ind->dec.bh * 4);
       goto out;
    }
    if (ind->kind == TVK_IND_QUERY_SUB) {
