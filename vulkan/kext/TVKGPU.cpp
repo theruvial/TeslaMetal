@@ -30,7 +30,7 @@
 extern "C" {
 extern kern_return_t _start(kmod_info_t *, void *);
 extern kern_return_t _stop(kmod_info_t *, void *);
-KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.62", _start, _stop);
+KMOD_EXPLICIT_DECL(org.thea.TVKGPU, "1.3.63", _start, _stop);
 __private_extern__ kmod_start_func_t *_realmain = nullptr;
 __private_extern__ kmod_stop_func_t *_antimain = nullptr;
 __private_extern__ int _kext_apple_cc = __APPLE_CC__;
@@ -1392,9 +1392,13 @@ void TVKGPU::resume() {
         return;
     }
     parked = false;
+    // A colour change the panel has not taken yet reads as a queued flip for a frame or two. One look at that moment
+    // cost the chip for the rest of the session, so look for about 100 ms before giving up (review 2027-01-02).
+    unsigned shown = 0; // cold: nothing is scanned out
+    for (unsigned i = 0; !cold && (shown = scanout::display(g, observed)) && i < 10; ++i) IOSleep(10);
     // No access through a stale mapping after an ownership refusal.
     bool ok = !g->s.lost && identity() && alone() && rd(g,0)==g->s.boot0 &&
-              scanout::boundsOK(g) && (cold || !scanout::display(g, observed)) && // cold: nothing is scanned out
+              scanout::boundsOK(g) && !shown &&
               (!g->system || (mapperAbsent() && (pci->configRead16(kIOPCIConfigCommand)&4)));
     for (auto p = g->system; ok && p; p = p->next)
         ok = checkPages(static_cast<Wired *>(p), p->size, true);
@@ -1704,7 +1708,12 @@ bool TVKGPU::start(IOService *provider) {
                 ok = false;
             }
         }
-        if (ok && level == 3 && allowDesktop && !allowConsole && arg("tvkflip") == 1 && !gpu_show_enable(g)) {
+        // After a start with the lid closed the screen reads pictures in another order (0x8000), which nothing here
+        // writes. No picture switching for this start (review 2027-01-02).
+        const uint32_t layout = ok && arg("tvkflip") == 1 ? rd(g, 0x610b24) : 0x8003;
+        if (layout != 0x8003) IOLog("TVKGPU: no picture switching, the screen reads pictures as %x and not 8003\n", layout);
+        if (ok && level == 3 && allowDesktop && !allowConsole && arg("tvkflip") == 1 && layout == 0x8003 &&
+            !gpu_show_enable(g)) {
             enabled = true;
             IOLog("TVKGPU: the chip copies finished pictures for the screen, %u places\n", g->show_slots);
         }
@@ -1764,6 +1773,7 @@ bool TVKGPU::start(IOService *provider) {
                         if (got) setProperty("TVKVBIOS", image, got);
                         IOLog("TVKGPU wake: on, video BIOS %u bytes\n", got);
                         biosSize = got;
+                        if (got && powered) setProperty("TVKWakeReady", true); // TVKScreen allows sleep only then
                     }
                     if (powered) changePowerStateTo(1);
                 }

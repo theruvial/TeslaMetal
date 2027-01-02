@@ -108,7 +108,9 @@ static void absolutetime_to_nanoseconds(uint64_t v,uint64_t *p){*p=v;}
 static void nanoseconds_to_absolutetime(uint64_t v,uint64_t *p){*p=v;}
 alignas(8) static uint32_t regs[0x400000],frontWords[0x650000/4],arenaWords[184u<<18];
 static bool stillPicture; // as at the first start of WindowServer: nothing on the screen changes
+static unsigned colourPending; // sleeps until the panel has taken the new colour setting
 static void IOSleep(int){
+    if(colourPending && !--colourPending) regs[0x610a24/4]=regs[0x610a28/4];
     if(!stillPicture) frontWords[0x10000/4]++;
     if(mutateTail) ++arenaWords[mutateTail-1];
 }
@@ -400,7 +402,8 @@ struct IOService:OSObject {
     virtual int newUserClient(task_t,void*,UInt32,IOUserClient**){return -1;}
     void registerService(){}
     bool isInactive(){return inactive;}
-    bool setProperty(const char*,bool){return true;}
+    bool wakeReady=false; // the only yes/no mark a check reads
+    bool setProperty(const char*name,bool v){if(name[3]=='W')wakeReady=v;return true;}
     bool setProperty(const char*,void *p,int n){if(n==4)__builtin_memcpy(&busyFor,p,4);return n==9||n==4;}
     void terminate(){inactive=true;}
     int joined=0;

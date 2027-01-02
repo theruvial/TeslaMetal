@@ -19,9 +19,11 @@ The kernel extension checks requests and memory pages. It does **not** check the
 
 ## Which version this is
 
-This is kext **1.3.62** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2027-01-01).
+This is kext **1.3.63** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2027-01-01).
 
-**1.3.62 hasn't run on a Mac yet.** New in it: `tvkside=1`, off by default, lets a player's video decode while WindowServer draws. Without it everything is meant to work as in 1.3.61.
+**1.3.63 hasn't run on a Mac yet.** New in it: a hang or a failed screen copy of WindowServer restarts the chip, as another program's already did, WindowServer gets an empty stand-in for a pipeline or texture the layer can't make, and the display wake waits for a queued colour change.
+
+**1.3.62** has the next switch: `tvkside=1`, off by default, lets a player's video decode while WindowServer draws. Without it everything is meant to work as in 1.3.61.
 
 **1.3.61 has run on the test Mac for a few hours** (2027-01-01 and 02): the desktop, hardware decoding, display off and on, a 720p60 player alone (55 pictures a second) and beside an open browser (54 to 55), each of the two killed while drawing, OpenGL visibility queries, a start with `tvkaccelpipe=1`, and sleeps of 130, 10 and 5 minutes on the charger with the same desktop after each. In the last one the Mac woke by itself in between: the panel stayed dark then, and lit up at the full wake. New in it: many smaller fixes from a code review, and the Metal layer registers at most 8 video pictures with the chip again. With 40, a 720p60 player fell from 54.8 to 51.6 pictures a second. `keep-imports` has now been tried and didn't bring the speed back, so leave it off.
 
@@ -123,7 +125,7 @@ bash build-on-mac.sh live
 
 The kernel extension has no Apple developer signature. Loading it requires weaker System Integrity Protection settings. macOS may also ask for approval in Security & Privacy. **Keep a recovery boot entry with `tvkoff=1`.**
 
-Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.62 for a first install or upgrade 1.3.53. Check the loaded version after a restart.
+Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.63 for a first install or upgrade 1.3.53. Check the loaded version after a restart.
 
 The driver leaves the chip alone unless you set a level. By default only root can open it. The demos check for root too.
 

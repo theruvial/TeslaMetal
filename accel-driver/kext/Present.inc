@@ -93,6 +93,12 @@ void tvkPresentConnect(IOService *card) {
     if (!flipLock) flipLock = IOLockAlloc();
     if (!flipCall) flipCall = thread_call_allocate(flipWork, nullptr);
     bool ok = flipLock && flipCall && screenSwitch.open(pci);
+    // The places below are written for layout 0x8003. After a start with the lid closed the screen reads 0x8000.
+    const uint32_t layout = ok ? screenSwitch.rd(0x610b24) : 0x8003;
+    if (layout != 0x8003) {
+        IOLog("TVKAccel switch: off for this start, the screen reads pictures as %x\n", layout);
+        return;
+    }
     for (unsigned p = 0; ok && p < TVK_PRESENT_SLOTS; ++p) {
         if (!places[p]) places[p] = TVKFlip::stolen(TVK_PRESENT_BASE + p * TVK_PRESENT_BYTES, TVK_PRESENT_BYTES, true, kIOMapWriteCombineCache);
         ok = places[p] != nullptr;

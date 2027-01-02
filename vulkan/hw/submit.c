@@ -145,17 +145,21 @@ static int hung(uint32_t reason)
     return reason==IB_GET || reason==0x3270 || reason==0x400380 || reason==0x400384 || reason==0x400388 || reason==0x400700;
 }
 
-/* Two jobs were on the chip and one is to blame. The fault record names its channel. A stopped queue is the video
- * job's: it can hold up the desktop's, not the other way round for a second. Any other trap is GR's, which a player's
- * video channel does not have. */
+/* Two channels are on the chip and one is to blame. The fault record names its channel. For a stopped queue and a
+ * marker that never came, the snapshot says whom the queue held; a video job is then the likelier one if it held nobody.
+ * Any other trap, and a unit of GR that stays busy, is the drawing channel's: a player's video channel has no GR. */
 static int beside_is_to_blame(struct gpu *g, unsigned other)
 {
     const struct gpu_owner *o = &g->share.owner[other];
-    if (g->s.reason == 0x100c90) {
+    const uint32_t why = g->s.reason;
+    if (why == 0x100c90) {
         uint32_t inst = g->vm_fault[2] << 16 | (g->vm_fault[1] & 0xffff);
         return inst == (GPU_INST + other * g->share.stride) >> 12;
     }
-    return hung(g->s.reason) ? o->chid == 2 && o->pending : g->chid == 2;
+    if (why != IB_GET && why != 0x3270 && why != GPU_SEM) return g->chid == 2;
+    uint32_t held = g->s.value[9] != g->s.value[10] ? g->s.value[8] & 0x7f : 0; /* 0x3210, 0x3270, 0x3204 */
+    if (!held) held = why != GPU_SEM && (g->chid == 2 ? g->pending : o->pending) ? 2 : g->chid;
+    return held == o->chid && o->pending;
 }
 
 /* Child virtual addresses all fit 32 bits. Length is bytes, bit 31 is
@@ -362,7 +366,9 @@ static int recover_both(struct gpu *g)
 {
     const uint64_t now = now_ns(g);
     const unsigned slot = g->resets % 3, guilty = gpu_role(g);
-    if (!g->recover || g->reset_failed || !g->pending || (!(guilty != GPU_DESKTOP && hung(g->s.reason)) && !recoverable(g)) ||
+    /* The desktop too, as in gpu_poll below: its job may have no number, a screen copy has none. */
+    if (!g->recover || g->reset_failed || (!g->pending && guilty != GPU_DESKTOP) ||
+        (!hung(g->s.reason) && g->s.reason != GPU_SEM && !recoverable(g)) ||
         (g->resets >= 3 && now - g->reset_time[slot] < 60000000000ull))
         return -1;
     gpu_video_kill(g);
@@ -416,8 +422,10 @@ int gpu_poll(struct gpu *g)
         uint64_t seq = g->pending, now = now_ns(g);
         unsigned slot = g->resets % 3;
         int app=gpu_app(g);
-        int hang=app && hung(g->s.reason);
-        if (!g->recover || g->reset_failed || !seq || !g->s.bound ||
+        /* The desktop too: its hang used to take the chip until a restart. Its usual reason is the fence (an app's
+         * missing fence alone never comes this far). A screen copy has no batch number (review 2027-01-02). */
+        int hang=hung(g->s.reason) || (!app && g->s.reason==GPU_SEM);
+        if (!g->recover || g->reset_failed || (!seq && app) || !g->s.bound ||
             (!hang && !recoverable(g)) ||
             (g->resets >= 3 && now - g->reset_time[slot] < 60000000000ull))
             return -1;
@@ -435,8 +443,10 @@ int gpu_poll(struct gpu *g)
         g->reset_time[slot] = now;
         ++g->resets;
         ++g->share.owner[gpu_role(g)].resets;
-        g->s.completed = seq;
-        if (tvk_failed(&g->core, g->ref, seq)) return gpu_fault(g, IB_GET);
+        if (seq) {
+            g->s.completed = seq;
+            if (tvk_failed(&g->core, g->ref, seq)) return gpu_fault(g, IB_GET);
+        } else g->rebind = 1; /* no batch to fail, but what the desktop had set up is gone */
         return g->s.lost ? -1 : 0;
     }
     if (!rc && g->pending) {
@@ -544,8 +554,12 @@ int gpu_show(struct gpu *g, uint64_t src, uint32_t tile, uint32_t slot)
         if (o->handle == 0xbeef5097 && o->oclass == TVK_CLASS_3D) bound |= 2;
     }
     if (bound != 3 || g->s.put >= IB_COUNT) return -1;
-    if (healthy(g)) { gpu_poll(g); return -1; }
-    if (waiting_for(g)) return -1;
+    /* A fault that is already there, or a fence that no longer matches, goes the same way as a copy that fails.
+     * Anything else still busy is no fault: the copy is just not made (review 2027-01-02). */
+    if (healthy(g)) goto failed;
+    const uint32_t busy = waiting_for(g);
+    if (busy == GPU_SEM) { gpu_fault(g, busy); goto failed; }
+    if (busy) return -1;
     for (unsigned i = 0; i < sizeof setup / 4; ++i) st(g, SHOW_PUSH + i*4, setup[i]);
     /* Panel: tiles of 32 rows, 8192 bytes a row (0x610b24 = 0x8003 on the test Mac). */
     uint32_t end = show_copy(g, SHOW_PUSH + sizeof setup, (uint32_t)src, tile, 1280,
@@ -553,7 +567,7 @@ int gpu_show(struct gpu *g, uint64_t src, uint32_t tile, uint32_t slot)
     /* A display copy can be the first PUT after rebinding WindowServer. */
     uint32_t put=g->s.put;
     if (g->first) put = prefix(g, put);
-    if (kick(g, descriptor(g, put, SHOW_PUSH, end - SHOW_PUSH), 0)) { gpu_poll(g); return -1; }
+    if (kick(g, descriptor(g, put, SHOW_PUSH, end - SHOW_PUSH), 0)) goto failed;
 
     /* Synchronous CHID 1. Hardware makes progress without the timer.
      */
@@ -564,6 +578,7 @@ int gpu_show(struct gpu *g, uint64_t src, uint32_t tile, uint32_t slot)
         if (now_ns(g) - (g->deadline - WATCHDOG_NS) >= WATCHDOG_NS) { gpu_fault(g, reason); break; }
         delay_us(g, 10);
     }
+failed:
     /* The copy failed. The chip is restarted if that is allowed, and the caller still hears of the copy. */
     if (!g->s.lost) gpu_fault(g, IB_GET);
     gpu_poll(g);

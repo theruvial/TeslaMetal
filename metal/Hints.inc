@@ -66,7 +66,7 @@
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)f textureType:(MTLTextureType)t levels:(NSRange)l slices:(NSRange)s swizzle:(MTLTextureSwizzleChannels)want{
     TVTexture *v=(TVTexture *)[self newTextureViewWithPixelFormat:f textureType:t levels:l slices:s];
-    if(!v||(want.red==MTLTextureSwizzleRed&&want.green==MTLTextureSwizzleGreen&&
+    if(!v||v->standIn||(want.red==MTLTextureSwizzleRed&&want.green==MTLTextureSwizzleGreen&&
             want.blue==MTLTextureSwizzleBlue&&want.alpha==MTLTextureSwizzleAlpha))return v;
     if(swizzled||want.red>MTLTextureSwizzleAlpha||want.green>MTLTextureSwizzleAlpha||
        want.blue>MTLTextureSwizzleAlpha||want.alpha>MTLTextureSwizzleAlpha){

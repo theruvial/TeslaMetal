@@ -130,11 +130,15 @@ struct IOService : OSObject {
     virtual IOService *probe(IOService *, SInt32 *) { return this; }
     virtual bool start(IOService *) { return true; }
     virtual void stop(IOService *) {}
+    static IOService *matched; // what waitForMatchingService finds, the GPU driver
+    static OSDictionary *serviceMatching(const char *) { static OSDictionary d; return &d; }
+    static IOService *waitForMatchingService(OSDictionary *, uint64_t) { return matched; }
     int registered = 0, state = -1; const IOPMPowerState *states = nullptr;
     void registerPowerDriver(IOService *, IOPMPowerState *s, unsigned long) { ++registered; states = s; }
     void temporaryPowerClampOn() {}
     void changePowerStateTo(unsigned long s) { state = int(s); }
 };
+IOService *IOService::matched = nullptr;
 struct IODisplay {
     OSDictionary kept; bool set = false;
     OSObject *copyProperty(const char *) { return set ? &kept : nullptr; }

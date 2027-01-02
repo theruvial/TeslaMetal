@@ -124,7 +124,7 @@ static TVReflection *reflectKernel(TVFunction *f){
     }
     TVReflection *result=[TVReflection new];result->args=all;return result;
 }
-static id computeState(id function,MTLComputePipelineDescriptor *d,MTLPipelineOption opts,
+static id builtCompute(id function,MTLComputePipelineDescriptor *d,MTLPipelineOption opts,
                        MTLAutoreleasedComputePipelineReflection *reflection,NSError **error){
     if(reflection)*reflection=nil;
     if(error)*error=nil;
@@ -180,8 +180,22 @@ static id computeState(id function,MTLComputePipelineDescriptor *d,MTLPipelineOp
     return p;
 }
 
+static id standInCompute(id made,NSError **error){
+    if(made||!standsIn())return made;
+    TVComputeState *p=[TVComputeState new];
+    p->standIn=YES;p->info[0]=512;p->info[1]=32;
+    if(error)*error=nil;
+    NSLog(@"TVKMetal STAND-IN compute pipeline: what it computes is missing");
+    return p;
+}
+// Every compute factory goes through here, so none can hand the desktop nil.
+static id computeState(id function,MTLComputePipelineDescriptor *d,MTLPipelineOption opts,
+                       MTLAutoreleasedComputePipelineReflection *reflection,NSError **error){
+    return standInCompute(builtCompute(function,d,opts,reflection,error),error);
+}
 @interface TVComputeEncoder:TVEncoder<MTLComputeCommandEncoder>{
     uint32_t lengths[31];
+    BOOL muted; // the bound pipeline is a stand-in
 }
 @end
 @implementation TVComputeEncoder
@@ -189,6 +203,8 @@ SLOTS(,vertex)
 - (MTLDispatchType)dispatchType{return MTLDispatchTypeSerial;}
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state{
     VALIDATE([(id)state isKindOfClass:[TVComputeState class]]);
+    muted=((TVComputeState *)state)->standIn;
+    if(muted){ps=nil;return;}
     ps=(TVComputeState *)state;[cmd->keep addObject:ps];
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i{
@@ -202,6 +218,7 @@ SLOTS(,vertex)
 - (void)waitForFence:(id<MTLFence>)f{[self updateFence:f];}
 - (void)endEncoding{if(!ended&&!cmd->committed&&!cmd->failure)barrier(cmd->cb);[super endEncoding];}
 - (void)encodeGroups:(MTLSize)g local:(MTLSize)l indirect:(TVBuffer *)b offset:(NSUInteger)offset box:(const TVBox *)box{
+    if(muted||usesStandIn(&vertex))return;
     VALIDATE(ps&&l.width&&l.height&&l.depth&&l.width<=512&&l.height<=512&&l.depth<=64);
     TVComputeState *p=(TVComputeState *)ps;
     NSUInteger n=l.width*l.height*l.depth;
@@ -233,6 +250,7 @@ SLOTS(,vertex)
     [self encodeGroups:g local:l indirect:nil offset:0 box:NULL];
 }
 - (void)dispatchThreads:(MTLSize)t threadsPerThreadgroup:(MTLSize)l{
+    if(muted)return;
     VALIDATE(ps&&l.width<=512&&l.height<=512&&l.depth<=64);
     TVBox boxes[8];
     uint64_t grid[]={t.width,t.height,t.depth};

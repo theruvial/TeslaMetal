@@ -76,7 +76,7 @@ assert swap_stubs in swap
 head, first, rest = re.split(r"(restore\(\) \{\n[^\n]*\n)", swap)
 swap = head + first + "    if [[ -f interrupt_undo ]]; then kill -TERM $$; fi\n" + rest
 
-def simulate(action="upgrade", loaded="1.3.53", installed="1.3.53", candidate="1.3.62",
+def simulate(action="upgrade", loaded="1.3.53", installed="1.3.53", candidate="1.3.63",
              bundle="org.thea.TVKGPU", fault=None, apply=True, success=False):
     with tempfile.TemporaryDirectory(dir=here) as d:
         base = Path(d)
@@ -88,7 +88,7 @@ def simulate(action="upgrade", loaded="1.3.53", installed="1.3.53", candidate="1
             kc.parent.mkdir(parents=True)
             kc.write_bytes(b"old")
             (base/"csr").write_text("unexpected" if fault=="sip" else "%03%0a%00%00")
-            row = "org.thea.TVKGPU 1.3.62"
+            row = "org.thea.TVKGPU 1.3.63"
             if fault=="undo":
                 (base/"interrupt_undo").touch()
             if fault in ("inspect","undo"):
@@ -175,9 +175,9 @@ simulate(action="install",loaded=None,installed=None,candidate="1.3.13")
 simulate(action="install",loaded=None,installed=None,candidate="1.3.1")
 simulate(action="install",loaded=None)
 simulate(installed=None)
-simulate(installed="1.3.62")
+simulate(installed="1.3.63")
 simulate(candidate="1.3.13")
-simulate(loaded="1.3.62")
+simulate(loaded="1.3.63")
 simulate(loaded="1.0.0",installed="1.0.0")
 simulate(loaded="1.0.0")
 simulate(bundle="org.example.TVKGPU")
@@ -198,7 +198,8 @@ simulate("swap",installed="1.3.53",success=True)
 simulate("swap",installed="1.3.59",success=True)
 simulate("swap",installed="1.3.60",success=True)
 simulate("swap",installed="1.3.61",success=True)
-simulate("swap",installed="1.3.62")
+simulate("swap",installed="1.3.62",success=True)
+simulate("swap",installed="1.3.63")
 for problem in ["sip","signature","rename","inspect","duplicate","dropped","sync","interrupt","undo"]:
     simulate("swap",fault=problem)
 print("Passed swap preview, version and SIP checks, collection inspection and rollback")

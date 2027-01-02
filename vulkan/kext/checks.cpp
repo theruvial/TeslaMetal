@@ -323,6 +323,12 @@ extern "C" __declspec(dllexport) int check(){
     panelAction(s,nullptr,kIOMessageDeviceWillPowerOff,s,nullptr,0);
     panelAction(s,nullptr,kIOMessageDeviceHasPoweredOn,s,nullptr,0);
     CHECK(device->s.up && resumed==dark+2 && !device->s.lost);
+    {   // A colour change still queued at the wake is waited for, not taken for a strange display (2027-01-02).
+        panelAction(s,nullptr,kIOMessageDeviceWillPowerOff,s,nullptr,0);
+        regs[0x610a24/4]=regs[0x610a28/4]^1; colourPending=3;
+        panelAction(s,nullptr,kIOMessageDeviceHasPoweredOn,s,nullptr,0);
+        CHECK(device->s.up && !device->s.lost && !colourPending);
+    }
     {   // A sleep switches the video engines off, and a program had to load them again by hand (2027-01-01).
         CHECK(!device->video_mc);
         CHECK(!loadVideo(c,out,true) && !out[0] && device->video_mc);
@@ -738,6 +744,17 @@ extern "C" __declspec(dllexport) int check(){
     frontWords[0x80/4]=0x10002;
     frontWords[0x84/4]=0xfffffff;
     // Rounds 3 to 5 again with chip sharing on: the desktop must not notice.
+    {   // After a start with the lid closed the screen reads another layout: no picture switching (2027-01-02).
+        regs[0x610b24/4]=regs[0x610b20/4]=0x8000;
+        uid=88;
+        s=new TVKGPU;
+        CHECK(s->start(&pci) && !s->newUserClient(task,nullptr,0,&c));
+        a={};a.scalarOutputCount=1;a.scalarOutput=out;a.structureInput=&ch;a.structureInputSize=sizeof(ch);
+        a.structureOutput=&cr;a.structureOutputSize=sizeof(cr);
+        CHECK(!call() && !out[0] && !device->show_slots);
+        c->release(); s->stop(&pci); s->release();
+        regs[0x610b24/4]=regs[0x610b20/4]=0x8003;
+    }
     for(unsigned round=0;round<6;++round) {
         const unsigned death=round%3;
         shareArg=recoveryArg=round/3;
@@ -1019,6 +1036,7 @@ extern "C" __declspec(dllexport) int check(){
     CHECK(startsWithMemory(false));
     registryCase=0;
     sysArg=sysBefore;
+    regs[0x610b24/4]=regs[0x610b20/4]=0x8003; // picture switching below needs the usual layout
     // Both clients use the real externalMethod dispatch. Test admission
     // again on an open connection, and keep import tied to the caller.
     for (int mode=1;mode<=2;mode++) {
@@ -1435,6 +1453,20 @@ extern "C" __declspec(dllexport) int check(){
         CHECK(s->setProperties(&asked)==kIOReturnIOError && s->replays==1 && device->s.up && !device->s.lost);
         regs[0x610a3c/4]=0x636f7265; regs[0x610b1c/4]=0x03200500; regs[0x100e10/4]=GPU_PHYS>>12; regs[0x100e14/4]=0x10000;
         c->clientClose(); c->release(); s->stop(&pci); s->release();
+        wakeArg=0;
+        for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
+    }
+    { // TVKScreen lets the Mac sleep only when this driver can restore the screen: wake on and the video BIOS read.
+        static uint32_t before[0x400000];
+        for (unsigned i=0;i<0x400000;++i) before[i]=regs[i];
+        recoveryArg=1; wakeArg=1; regs[0x1540/4]=0xf7030003;
+        const uint32_t places[]={0u,9u};
+        for (const uint32_t where : places) {
+            regs[0x619f04/4]=where; regs[0x700000/4]=where ? 0xaa55 : 0;
+            s=new TVKGPU;
+            CHECK(s->start(&pci) && s->wakeReady==(where!=0));
+            s->stop(&pci); s->release();
+        }
         wakeArg=0;
         for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
     }

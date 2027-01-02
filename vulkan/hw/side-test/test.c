@@ -24,13 +24,13 @@ struct job { int on, video, hold, hang; uint64_t taken, done; };
 static struct job job[3]; /* by channel number */
 static uint32_t at[3];    /* queue position after the last job taken */
 static uint64_t gr_ns = 5 * MS, video_ns = 10 * MS;
-static int hold, hang_video, hang_gr, showing;
+static int hold, hang_video, hang_gr, showing, no_marker, stuck; /* no_marker: the desktop's fence never comes */
 
 static uint32_t *word(uint32_t a) { MODEL(a >= GPU_BASE && a < LIMIT && !(a & 3)); return ram + (a - GPU_BASE) / 4; }
 static uint32_t bank_of(unsigned id) { /* from the slot: where the channel's control memory is */
     return ((reg[(0x2600 + 4 * id) / 4] & 0x7fffffff) << 8) - 0x4200 - GPU_INST;
 }
-static int taken(unsigned id) { return !job[id].on || (!(job[id].hang && job[id].hold) && clock_ns >= job[id].taken); }
+static int taken(unsigned id) { return !job[id].on || (!(id == 1 && stuck) && !(job[id].hang && job[id].hold) && clock_ns >= job[id].taken); }
 static int working(int video) {
     for (unsigned id = 1; id < 3; id++)
         if (job[id].on && job[id].video == video && (job[id].hang || clock_ns < job[id].done)) return 1;
@@ -40,7 +40,7 @@ static void settle(void) {
     for (unsigned id = 1; id < 3; id++) {
         struct job *j = &job[id];
         if (!j->on || !taken(id)) continue;
-        *word(GPU_SEM + bank_of(id)) = *word(GPU_PUSH + 128 + 20 + bank_of(id));
+        if (id == 2 || !no_marker) *word(GPU_SEM + bank_of(id)) = *word(GPU_PUSH + 128 + 20 + bank_of(id));
         at[id] = reg[(0xc0008c + 0x2000 * id) / 4];
         if (!j->hang && clock_ns >= j->done) j->on = 0;
     }
@@ -188,7 +188,7 @@ static void start(unsigned side) {
     memset(reg, 0, sizeof reg); memset(ram, 0, sizeof ram); memset(&g, 0, sizeof g);
     memset(job, 0, sizeof job); memset(at, 0, sizeof at);
     clock_ns = MS; resets = gr_flushes = video_flushes = binds = both_ran = 0;
-    hold = hang_video = hang_gr = 0;
+    hold = hang_video = hang_gr = no_marker = stuck = 0;
     gr_ns = 5 * MS; video_ns = 10 * MS;
     reg[0] = 0x0af000a2; reg[0x200 / 4] = 0xc0912111; reg[0x100e10 / 4] = 0xaf000; reg[0x100e14 / 4] = 0x10000;
     reg[0x1540 / 4] = 0xf7030003; reg[0x2500 / 4] = 2; reg[0x2520 / 4] = 0x7f007f; reg[0x400500 / 4] = 0x10000000;
@@ -441,6 +441,44 @@ static void a_screen_copy_survives_the_players_fault(void) {
     }
     showing = 0;
 }
+/* The desktop's own failures, in a batch or a screen copy, with the player idle or decoding beside it. */
+static void a_desktop_that_hangs_gets_the_chip_back(void) {
+    showing = 1;
+    for (unsigned k = 0; k < 12; k++) {
+        const int copy = k & 1, busy = k & 2, how = k >> 2; /* GR never ends, the queue is stuck, the marker is missing */
+        three();
+        const uint64_t at_va = picture();
+        video_ns = 5000ull * MS;
+        if (busy) CHECK(!go(GPU_PLAYER));
+        CHECK(!gpu_select(&g, id_of(GPU_DESKTOP)));
+        if (how == 2) no_marker = 1; else hang_gr = 1;
+        if (how == 1) stuck = 1;
+        if (copy) CHECK(gpu_show(&g, at_va, 0x30, 0) < 0);
+        else CHECK(!go(GPU_DESKTOP) && !wait_for(GPU_DESKTOP) && batch_of(GPU_DESKTOP) == TVK_E_BATCH);
+        CHECK(!g.s.lost && g.resets == 1 && !gpu_busy(&g) && gpu_role(&g) == GPU_DESKTOP);
+        CHECK(!g.share.owner[GPU_DESKTOP].failed && g.share.owner[GPU_PLAYER].failed);
+        if (busy) CHECK(batch_of(GPU_PLAYER) == TVK_E_BATCH);
+        hang_gr = no_marker = stuck = 0;
+        if (copy) CHECK(go(GPU_DESKTOP) == TVK_E_REBIND); /* no batch said so */
+        CHECK(!go(GPU_DESKTOP) && !gpu_sync(&g) && !batch_of(GPU_DESKTOP) && !gpu_show(&g, at_va, 0x30, 1));
+    }
+    showing = 0;
+}
+/* An app that draws keeps its place when the queue stops at the video, and loses it when its own drawing hangs. */
+static void an_app_answers_for_its_own_hang_only(void) {
+    for (unsigned own = 0; own < 3; own++) { /* 2: its job stops in the queue */
+        three();
+        join(GPU_APP, 0);
+        if (!own) hang_video = hold = 1;
+        video_ns = 5000ull * MS;
+        CHECK(!go(GPU_PLAYER));
+        if (!own) job[2].done = job[2].taken = ~0ull;
+        hang_gr = own == 1;
+        stuck = own == 2;
+        CHECK(!go(GPU_APP) && !wait_for(GPU_APP) && !g.s.lost && g.resets == 1 && !gpu_busy(&g));
+        CHECK(g.share.owner[GPU_APP].failed == !!own && g.share.owner[GPU_PLAYER].failed);
+    }
+}
 static void the_fourth_fault_in_a_minute_is_final(void) {
     three();
     for (unsigned i = 0; i < 4; i++) {
@@ -481,6 +519,8 @@ int main(void) {
     a_player_without_a_channel_meets_a_fault();
     an_idle_desktop_hears_that_its_setup_is_gone();
     a_screen_copy_survives_the_players_fault();
+    a_desktop_that_hangs_gets_the_chip_back();
+    an_app_answers_for_its_own_hang_only();
     the_fourth_fault_in_a_minute_is_final();
     switching_video_off_is_refused_while_it_works_beside();
     puts("a video channel beside the desktop's: passed");

@@ -369,6 +369,19 @@ static void test_a_desktop_page_fault_fails_its_batch_and_leaves_the_app(void) {
     hw.inject=NONE; draw(1);
     CHECK(!gpu_sync(&dev) && hw.draws==1);
 }
+static void test_a_desktop_hang_restarts_the_chip(void) {
+    for(int fence=0;fence<2;fence++){
+        setup(1); dev.recover=1;
+        prepare(0); prepare(1);
+        if(!fence) hw.inject=STALL; /* the queue never takes the batch */
+        draw(0);
+        if(fence){ hw.regs[GET/4]=dev.s.put; hw.scheduled=0; } /* it took it, and the fence never came */
+        CHECK(!gpu_sync(&dev) && !dev.s.lost && dev.resets==1);
+        CHECK(d.owner[0].resets==1 && !d.owner[0].failed && !d.owner[1].failed);
+        hw.inject=NONE; draw(1);
+        CHECK(!gpu_sync(&dev) && hw.draws==1);
+    }
+}
 static void fault_and_recover(unsigned role) {
     page_fault_by(role);
     draw(role);
@@ -629,6 +642,7 @@ int main(void) {
     test_a_page_fault_from_another_channel_stays_fatal();
     test_a_trap_outside_memory_stays_fatal();
     test_a_desktop_page_fault_fails_its_batch_and_leaves_the_app();
+    test_a_desktop_hang_restarts_the_chip();
     test_a_fourth_page_fault_within_a_minute_is_fatal();
     test_the_reset_limit_is_a_sliding_minute();
     test_sleep_and_wake_after_a_reset();

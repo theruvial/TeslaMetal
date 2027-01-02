@@ -679,6 +679,7 @@ static uint32_t texelBytes(MTLPixelFormat f){
     TVTexture *base;
     BOOL isView; // made by newTextureView; `ownsView` without it: a second texture for one IOSurface
     BOOL neutral; // the colour table of ColorTable.inc
+    BOOL standIn; // StandIn.inc: no picture of its own, nothing is ever written to it
     BOOL ownsView; MTLTextureType kind; uint32_t level,levels,slice,slices;
     id backing; // Strong bridge keeps the IOSurface alive through completion.
     uint32_t originalW,originalH,scale; // nonzero only for reduced planes
@@ -710,7 +711,7 @@ static void name(TVCommand *c,TVResource *r){
 }
 // Only public commands register surfaces. Internal staging commands have no queue owner.
 static BOOL trackSurface(TVCommand *c,TVTexture *t,BOOL write){
-    if(!c->owner||!t->backing)return YES;
+    if(!c->owner||!t->backing||t->standIn)return YES;
     while(t->base)t=t->base;
     if(!c->surfaces)c->surfaces=[NSMutableArray array];
     for(TVTexture *other in c->surfaces){
@@ -730,6 +731,7 @@ static BOOL trackSurface(TVCommand *c,TVTexture *t,BOOL write){
     return YES;
 }
 static BOOL transferAt(TVCommand *c,TVTexture *t,MTLOrigin o,MTLSize s,TVBuffer *b,NSUInteger offset,NSUInteger row,NSUInteger image,BOOL upload,NSUInteger l,NSUInteger a) {
+    if([t isKindOfClass:[TVTexture class]]&&t->standIn)return YES;
     if(c->owner&&[t isKindOfClass:[TVTexture class]]&&t->scale){
         [c fail:@"buffer blit on reduced IOSurface"];return NO;
     }
@@ -1219,6 +1221,7 @@ static BOOL uploadSurfaces(NSArray *list){
     return YES;
 }
 static BOOL pixels(TVTexture *t,void *ptr,NSUInteger row,MTLRegion r,NSUInteger level,NSUInteger slice,BOOL upload){
+    if(t->standIn)return YES; // what the program reads back stays as it was
     if(t->neutral&&!r.size.width)return YES; // the empty table's owner has nothing to write
     if(!t->backing)return stagePixels(t,ptr,row,r,level,slice,upload);
     // CPU callers see the original plane, including regions beyond the GPU copy.
@@ -1304,6 +1307,7 @@ static TVTexture *lend(TVTexture *b){
     t->samples=b->samples;t->scale=b->scale;t->originalW=b->originalW;t->originalH=b->originalH;t->plane=b->plane;
     t->kind=b->kind;t->level=b->level;t->levels=b->levels;t->slice=b->slice;t->slices=b->slices;
     t->pixel=b->pixel;t->aspect=b->aspect;t->storage=b->storage;t->usage=b->usage;t->map=b->map;t->swizzled=b->swizzled;
+    t->standIn=b->standIn;
     return t;
 }
 // `timed` marks a drawable's image and counts the parts of making it.
@@ -1367,9 +1371,11 @@ static TVTexture *surfaceImage(MTLTextureDescriptor *d){
     if(t&&t->aspect==VK_IMAGE_ASPECT_COLOR_BIT){t->reusable=YES;memcpy(t->shape,&k,sizeof k);}
     return t;
 }
+#include "StandIn.inc"
 static TVTexture *texture(MTLTextureDescriptor *d){
     TVTexture *table=neutralTable(d);
-    return table?:makeTexture(d,NO);
+    TVTexture *made=table?:makeTexture(d,NO);
+    return made?:standInTexture(d,NULL);
 }
 
 #include "HeapAllocation.inc"
@@ -1542,7 +1548,8 @@ static TVSampler *samplerState(MTLSamplerDescriptor *d){
 }
 
 @interface TVPipeline:TVObject{
-@public TVKPipe *pipe; const TVKOutput *out;
+@public BOOL standIn; // StandIn.inc: a pipeline that draws and computes nothing
+    TVKPipe *pipe; const TVKOutput *out;
     VkPipelineLayout layout; VkPipeline pipeline; VkDescriptorSetLayout sets[2]; uint32_t count;
     BOOL fullImage[2];
     TVBuffer *constants[2]; // vertex, fragment
@@ -2194,6 +2201,7 @@ static BOOL bindResources(TVEncoder *e,VkImage *targets,TVTexture *depthTarget){
     if(!compute&&directBindings)directBindings(c->cb,direct);
     return YES;
 }
+#include "StandInPass.inc"
 #include "Compute.inc"
 enum{ TVPoolQueries=64 };
 // A pool of visibility queries, kept by the command until the chip is done with it.
@@ -2209,6 +2217,7 @@ enum{ TVPoolQueries=64 };
     unsigned resolving; // attachments that have a resolve texture, bits as in `unresolved`
     MTLScissorRect cut; BOOL cutSet; // the covered part of the target a snapshot must copy
     TVBuffer *results; NSMutableArray *pools; NSMutableData *offsets; BOOL counting; // Visibility.inc
+    BOOL muted; // the bound pipeline is a stand-in
 }
 @end
 @implementation TVRender
@@ -2237,6 +2246,8 @@ SLOTS(Fragment,fragment)
     [super endEncoding];
 }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)p{
+    muted=[(id)p isKindOfClass:[TVRenderState class]]&&((TVRenderState *)p)->standIn;
+    if(muted){ps=nil;return;}
 #ifdef TVK_WATCH
     if(![(id)p isKindOfClass:[TVRenderState class]])++cmd->failedBinds;
 #endif
@@ -2349,6 +2360,7 @@ SLOTS(Fragment,fragment)
 - (void)draw:(MTLPrimitiveType)type start:(NSUInteger)first count:(NSUInteger)n instances:(NSUInteger)instances
      indices:(TVBuffer *)ib offset:(NSUInteger)off indexType:(MTLIndexType)it base:(NSInteger)base initial:(NSUInteger)initial
      indirect:(TVBuffer *)args at:(NSUInteger)atArgs{
+    if(muted)return;
     SPAN(cmd,2);
     VALIDATE(ps&&type>=MTLPrimitiveTypeTriangle&&type<=MTLPrimitiveTypeTriangleStrip&&first<=UINT32_MAX&&
         n<=UINT32_MAX&&instances<=UINT32_MAX&&initial<=UINT32_MAX&&base>=INT32_MIN&&base<=INT32_MAX);
@@ -2448,7 +2460,7 @@ SLOTS(Fragment,fragment)
 - (void)generateMipmapsForTexture:(id<MTLTexture>)t{
     TVTexture *a=(TVTexture *)t;
     VALIDATE([a isKindOfClass:[TVTexture class]]);
-    if(a->levels==1)return;
+    if(a->levels==1||a->standIn)return;
     VALIDATE(a->aspect==VK_IMAGE_ASPECT_COLOR_BIT&&!a->backing&&blockSide(a->pixel)==1);
     [cmd->keep addObject:a];name(cmd,(TVResource *)a);
     for(unsigned l=1;l<a->levels;l++){
@@ -2481,6 +2493,7 @@ SLOTS(Fragment,fragment)
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)o
      sourceSize:(MTLSize)n toTexture:(id<MTLTexture>)dst destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)d{
     TVTexture *a=(TVTexture *)src,*b=(TVTexture *)dst;
+    if(([a isKindOfClass:[TVTexture class]]&&a->standIn)||([b isKindOfClass:[TVTexture class]]&&b->standIn))return;
     if(([a isKindOfClass:[TVTexture class]]&&a->scale)||([b isKindOfClass:[TVTexture class]]&&b->scale)){
         [cmd fail:@"texture blit on reduced IOSurface"];return;
     }
@@ -2744,6 +2757,7 @@ static TVTexture *attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAtt
     BOOL solid=[t isKindOfClass:[TVTexture class]]&&t->kind==MTLTextureType3D;
     if(![t isKindOfClass:[TVTexture class]]||(a.depthPlane&&!solid)||(solid&&(a.slice||to))||a.resolveDepthPlane||a.loadAction>MTLLoadActionClear||
         !tvEnd((unsigned)a.storeAction,to!=nil,t->samples,&store,&resolve))return nil;
+    if(resolve&&[to isKindOfClass:[TVTexture class]]&&to->standIn)resolve=false;
     if(resolve){
         if(![to isKindOfClass:[TVTexture class]]||to->samples>1||to->scale||to->pixel!=t->pixel)return nil;
         to=subview(to,to->pixel,MTLTextureType2D,NSMakeRange(a.resolveLevel,1),NSMakeRange(a.resolveSlice,1),YES);
@@ -2849,6 +2863,7 @@ static TVTexture *attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAtt
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d{
     SPAN(self,1);
     if(![self beginEncoder])return nil;
+    if(standInPass(d)){TVMutedRender *none=[TVMutedRender new];none->cmd=self;return (id)none;}
     TVRender *e=[TVRender new];e->cmd=self;
     if(!beginPass(self,e,d)){[self fail:@"invalid attachments or unsupported multisample/store action"];return nil;}
     if(d.visibilityResultBuffer){
@@ -3363,9 +3378,13 @@ static BOOL stencilUsed(MTLStencilDescriptor *s){
         :IOSurfaceGetBytesPerElement(s)!=texel||IOSurfaceGetElementWidth(s)!=1||IOSurfaceGetElementHeight(s)!=1||
            d.width>IOSurfaceGetWidth(s)||d.height>IOSurfaceGetHeight(s)||
            !tvPackedLayout(d.width,d.height,texel,IOSurfaceGetBytesPerRow(s),IOSurfaceGetAllocSize(s))))
-        return refuse(NULL,[NSString stringWithFormat:@"IOSurface %zux%zu planes %zu element %zu code %x for format %lu %lux%lu plane %lu",
+    {
+        refuse(NULL,[NSString stringWithFormat:@"IOSurface %zux%zu planes %zu element %zu code %x for format %lu %lux%lu plane %lu",
             s?IOSurfaceGetWidth(s):0,s?IOSurfaceGetHeight(s):0,s?IOSurfaceGetPlaneCount(s):0,s?IOSurfaceGetBytesPerElement(s):0,
             s?IOSurfaceGetPixelFormat(s):0,(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)plane]);
+        TVTexture *none=standInTexture(d,s);if(none)none->plane=(uint32_t)plane;
+        return none;
+    }
     unsigned scale=1;
     NSUInteger width=d.width,height=d.height;
     if(d.arrayLength==1&&d.sampleCount==1&&d.depth==1&&d.storageMode!=MTLStorageModeMemoryless&&
@@ -3382,7 +3401,10 @@ static BOOL stencilUsed(MTLStencilDescriptor *s){
             b->w==d.width&&b->h==d.height&&b->texel==texel){
             TVTexture *t=lend(b);
             t->pixel=d.pixelFormat;t->usage=d.usage;t->storage=d.storageMode;t->view=VK_NULL_HANDLE;t->ownsView=YES;
-            return createView(t,NO)?t:refuse(NULL,@"view of a shared IOSurface image");
+            if(createView(t,NO))return t;
+            refuse(NULL,@"view of a shared IOSurface image");
+            TVTexture *none=standInTexture(d,s);if(none)none->plane=(uint32_t)plane;
+            return none;
         }
     }
     // Raising the default trades arena space for exact addressing on medium planes.
@@ -3401,6 +3423,11 @@ static BOOL stencilUsed(MTLStencilDescriptor *s){
         small.storageMode=d.storageMode;small.usage=d.usage;d=small;
     }
     TVTexture *t=surfaceImage(d);
+    if(!t){
+        TVTexture *none=standInTexture(d,s); // at the size asked for, not the reduced one
+        if(none){none->w=(uint32_t)width;none->h=(uint32_t)height;none->plane=(uint32_t)plane;}
+        return none;
+    }
     if(t&&scale>1){t->scale=scale;t->originalW=width;t->originalH=height;}
     if(t){t->backing=(__bridge id)s;t->plane=(uint32_t)plane;}
     if(t&&scale==1)@synchronized([TVTexture class]){
@@ -3445,7 +3472,7 @@ static BOOL stencilUsed(MTLStencilDescriptor *s){
     return refuse(error,@"No Metal source compiler is installed. Supply AIR or metallib bytes.");
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error{
-    return renderState(d,error);
+    return standInRender(renderState(d,error),d,error);
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d
         options:(MTLPipelineOption)opts reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error{
@@ -3454,14 +3481,14 @@ static BOOL stencilUsed(MTLStencilDescriptor *s){
     // 0x40000 is not in the public header; Apple's OpenGL sends it with the two info bits (0x40003 on the test Mac).
     if(opts&~(MTLPipelineOptionArgumentInfo|MTLPipelineOptionBufferTypeInfo|0x40000)){
         NSLog(@"TVKMetal render pipeline options 0x%lx refused",(unsigned long)opts);
-        return refuse(error,@"extra render pipeline options unavailable");
+        return standInRender(refuse(error,@"extra render pipeline options unavailable"),d,error);
     }
-    id state=renderState(d,error);
-    if(state&&reflection&&opts){
+    id state=standInRender(renderState(d,error),d,error);
+    if(state&&reflection&&opts&&!((TVPipeline *)state)->standIn){
         TVFunction *gv=tvglFunction(d.vertexFunction),*gf=tvglFunction(d.fragmentFunction); // cached
         TVReflection *v=reflectKernel(gv);
         TVReflection *f=gf?reflectKernel(gf):nil;
-        if(!v||(d.fragmentFunction&&!f))return refuse(error,@"unsupported render reflection");
+        if(!v||(d.fragmentFunction&&!f))return standInRender(refuse(error,@"unsupported render reflection"),d,error);
         TVReflection *both=[TVReflection new];both->args=v->args;both->fragment=f?f->args:@[];
         both->vertexData=objc_getAssociatedObject(gv,&tvglReturnKey);
         both->fragmentData=gf?objc_getAssociatedObject(gf,&tvglReturnKey):nil;
@@ -3499,7 +3526,7 @@ static BOOL stencilUsed(MTLStencilDescriptor *s){
     NSError *err=nil;id l=stitchedLibrary(d,&err);if(done)done(l,err);
 }
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d completionHandler:(MTLNewRenderPipelineStateCompletionHandler)done{
-    NSError *err=nil;id p=renderState(d,&err);if(done)done(p,err);
+    NSError *err=nil;id p=[self newRenderPipelineStateWithDescriptor:d error:&err];if(done)done(p,err);
 }
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)f completionHandler:(MTLNewComputePipelineStateCompletionHandler)done{
     NSError *err=nil;id p=[self newComputePipelineStateWithFunction:f error:&err];if(done)done(p,err);
@@ -3531,6 +3558,6 @@ id<MTLDevice> TVKMetalCreateDevice(void){
     watchPatches();
 #endif
     static dispatch_once_t once;
-    dispatch_once(&once,^{if(tvk_m2v_abi()==1&&start())device=[TVDevice new];});
+    dispatch_once(&once,^{if(tvk_m2v_abi()==1&&start()){device=[TVDevice new];makeBlank();}});
     return device;
 }
