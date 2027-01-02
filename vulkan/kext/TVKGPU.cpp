@@ -259,6 +259,8 @@ class TVKGPU : public IOService, public Apertures {
     int controlFull(unsigned, tvk_full_reply *);
     IONotifier *power = nullptr, *displayMatch = nullptr, *displayPower = nullptr;
     bool sleeping = false, parked = false, dark = false;
+    // Set by safe(): no memory for its copy of the arena, so nothing was judged.
+    bool starved = false;
     // A wide arena is mapped read-only for the comparison. A start refused then leaves it so.
     bool arenaWritable = false;
     // powered: macOS tells us the real power change. going: it has announced a sleep and not yet said that it is awake again.
@@ -638,6 +640,7 @@ static void showDisplay(gpu *d) {
 int TVKGPU::safe(void *ctx) {
     TVKGPU *s = static_cast<TVKGPU *>(static_cast<Apertures *>(ctx));
     gpu *d = s->g;
+    s->starved = false;
     if (s->level < 2 || !s->identity() || !s->alone() || rd(d,0) != 0x0af000a2 ||
         !scanout::boundsOK(d)) return refuse("identity, peers or memory bounds", s->alone());
     // After a real sleep the display is dead and its registers are noise. Nothing scans out of the arena, and the
@@ -649,6 +652,17 @@ int TVKGPU::safe(void *ctx) {
     // clear a single page until both full-range samples agree.
     const bool wide = d->limit > GPU_END;
     const uint32_t bytes = d->limit - GPU_BASE;
+    // A copy of the whole arena, to compare two samples with. A display wake asks for it again, and no memory then is no
+    // reason to lose the chip (review 2027-01-02). Asked for before anything is remapped: the arena stays as it was.
+    struct Copy { uint64_t *at; uint32_t bytes; ~Copy() { if (at) IOFree(at, bytes); } } copy{nullptr, bytes};
+    for (unsigned attempt = 0; wide && !copy.at && attempt < 5; ++attempt) {
+        if (attempt) IOSleep(100);
+        copy.at = static_cast<uint64_t *>(IOMalloc(bytes));
+    }
+    if (wide && !copy.at) {
+        s->starved = true;
+        return refuse("arena comparison allocation", bytes);
+    }
     if (wide && s->arena) {
         s->arena->release();
         s->arena = nullptr;
@@ -668,10 +682,8 @@ int TVKGPU::safe(void *ctx) {
         showDisplay(d);
         return refuse("display state", cause);
     }
-    auto copy = wide ? static_cast<uint64_t *>(IOMalloc(bytes)) : nullptr;
-    if (wide && !copy) return refuse("arena comparison allocation", bytes);
     auto src = reinterpret_cast<const volatile uint64_t *>(s->arena->getVirtualAddress());
-    uint64_t initial = wide ? scanout::wideSample(src, bytes, copy, nullptr) : scanout::sample(d);
+    uint64_t initial = wide ? scanout::wideSample(src, bytes, copy.at, nullptr) : scanout::sample(d);
     uint64_t frame = picture(d);
     IOSleep(200);
     bool changed = frame != picture(d);
@@ -680,8 +692,7 @@ int TVKGPU::safe(void *ctx) {
         changed = frame != picture(d);
     }
     uint32_t difference = 0;
-    uint64_t finalHash = wide ? scanout::wideSample(src, bytes, copy, &difference) : scanout::sample(d);
-    if (copy) IOFree(copy, bytes);
+    uint64_t finalHash = wide ? scanout::wideSample(src, bytes, copy.at, &difference) : scanout::sample(d);
     if (wide) {
         IOLog("TVKGPU: arena [0x%x,0x%x) samples 0x%llx 0x%llx %s first_diff=0x%x\n",
               GPU_BASE, d->limit, initial, finalHash, difference ? "refused" : "stable", difference);
@@ -1347,12 +1358,19 @@ void TVKGPU::resume() {
     for (unsigned i = 0; ok && i < GPU_MOVE_SLOTS; ++i)
         if (auto p = g->move[i].sys) ok = checkPages(static_cast<Wired *>(p), p->size, true);
     if (g->share.mode) {
+        starved = false;
         const bool up = ok && !gpu_power(g,vmImage,1);
         if (cold) {
             IOLog("TVKGPU wake: checks %d, chip %s, reason 0x%x\n", ok, up ? "up" : "not up", g->s.reason);
             relightPanel();
         }
         cold = false;
+        if (!up && ok && starved && !g->s.lost) {
+            // gpu_power stopped before it touched the chip. It stays parked, and the next wake or request tries again.
+            parked = true;
+            IOLog("TVKGPU: no memory to check the chip, left off for now\n");
+            return;
+        }
         if (!up) { g->s.lost=1; keepLost(); return; }
         wakeFull();
         reloadVideo();
@@ -1399,7 +1417,7 @@ bool TVKGPU::available() {
         }
     }
     resume();
-    return true;
+    return !parked; // still parked: the chip was not brought back, so nothing may run on it (review 2027-01-02)
 }
 
 bool TVKGPU::foundDisplay(void *target, void *, IOService *service, IONotifier *) {
@@ -2008,7 +2026,7 @@ int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
     uint64_t end = mach_absolute_time() + delta;
     while (rc == TVK_E_BUSY && mach_absolute_time() < end) {
         int result = IOLockSleepDeadline(dev->lock, g, end, THREAD_ABORTSAFE);
-        if (!dev->available() || !id) return TVK_E_DEVICE;
+        if (!dev->available() || !id) return dev->parked && id ? TVK_E_BUSY : TVK_E_DEVICE;
         if (result != THREAD_AWAKENED) return TVK_E_BUSY;
         rc = gpu_request(g, id, q, n, out, m);
     }
@@ -2065,7 +2083,7 @@ IOReturn TVKGPUClient::video(IOExternalMethodArguments *a) {
         }
         a->scalarOutput[0] = static_cast<uint64_t>(static_cast<int64_t>(rc));
         result = kIOReturnSuccess;
-    }
+    } else if (dev->parked) result = kIOReturnBusy;
     IOLockUnlock(dev->lock);
     if (images) IOFree(images, total);
     return result;
@@ -2091,6 +2109,7 @@ IOReturn TVKGPUClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
             !(app && dev->g->share.owner[role].failed) && dev->choose(id))
             result = selector == 1 ? dev->addMap(id, key, owner, a->scalarOutput, direct)
                                    : dev->dropMap(id, key, true);
+        else if (dev->parked) result = kIOReturnBusy;
         IOLockUnlock(dev->lock);
         return result;
     }
@@ -2147,7 +2166,7 @@ IOReturn TVKGPUClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
                 a->scalarOutput[0] = request(q, n, m ? reply : nullptr, m);
                 result = kIOReturnSuccess;
             }
-        }
+        } else if (dev->parked) result = kIOReturnBusy;
         IOLockUnlock(dev->lock);
         if (!result && m) bcopy(reply, a->structureOutput, m);
     }

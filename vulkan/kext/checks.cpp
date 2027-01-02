@@ -584,7 +584,7 @@ extern "C" __declspec(dllexport) int check(){
                 CHECK(arenaWords[0]==0x12345679 && arenaWords[count-1]==42u+edge);
             }
             mutateTail=0;
-            CHECK(wideReads==3);
+            CHECK(wideReads==2); // without memory for the copy nothing is remapped
         }
         CHECK(!call() && !out[0] && !arenaWords[0]);
         CHECK(device->limit==GPU_BASE+count*4u);
@@ -596,7 +596,7 @@ extern "C" __declspec(dllexport) int check(){
         CHECK(arenaWords[count-1]==101);
         writeMem(aperture,device->limit,102);
         CHECK(readMem(aperture,device->limit)==~0u);
-        CHECK(wideWrites==(test.width>16) && wideReads==(test.width>16?4:0));
+        CHECK(wideWrites==(test.width>16) && wideReads==(test.width>16?3:0));
         // Only the writable arena map combines stores. Every refused start above made none.
         CHECK(combined==1 && !mixedTypes);
         CHECK(!c->clientClose());
@@ -1197,6 +1197,82 @@ extern "C" __declspec(dllexport) int check(){
         } else { CHECK(!web->clientClose()); web->release(); }
         uid=88; CHECK(!ws->clientClose()); ws->release();
         s->stop(&pci); s->release();
+    }
+    // A display wake checks the chip again, and that takes a copy of the whole arena. No memory for it is no reason to
+    // give the chip up: it stays off and the next wake or request tries again (review 2027-01-02).
+    for (int refusal=0; refusal<3; ++refusal) { // 0: memory only. 1: then a real refusal. 2: a restart meanwhile.
+        static uint32_t before[0x400000];
+        for (unsigned i=0;i<0x400000;++i) before[i]=regs[i];
+        recoveryArg=1; shareArg=1; desktopArg=consoleOK=showArg=1; sysArg=16; mbArg=64; uid=88; regs[0x1540/4]=0xf7030003;
+        s=new TVKGPU;
+        CHECK(s->start(&pci));
+        IOUserClient *ws=nullptr,*web=nullptr;
+        CHECK(!s->newUserClient(task,nullptr,0,&ws));
+        auto invoke=[&](IOUserClient *client){
+            a={}; a.scalarOutput=out; a.scalarOutputCount=1;
+            a.structureInput=&create; a.structureInputSize=sizeof create;
+            a.structureOutput=&bo; a.structureOutputSize=sizeof bo;
+            return client->externalMethod(0,&a,nullptr,nullptr,nullptr);
+        };
+        auto displayOff=[&]{ panelAction(s,nullptr,kIOMessageDeviceWillPowerOff,s,nullptr,0); };
+        auto displayOn=[&]{ panelAction(s,nullptr,kIOMessageDeviceHasPoweredOn,s,nullptr,0); };
+        auto off=[&]{ return !device->s.lost && !device->s.up && s->parked; };
+        auto on=[&]{ return !device->s.lost && device->s.up && !s->parked; };
+        CHECK(!invoke(ws) && !out[0] && device->s.up);
+        displayOff();
+        failSnapshots=1; displayOn(); // a short shortage is over before the wake is
+        CHECK(on() && !failSnapshots);
+        displayOff();
+        failSnapshot=true; displayOn();
+        CHECK(off() && s->arenaWritable);
+        const unsigned started=up, maps=wideReads+wideWrites;
+        if (refusal==2) {
+            sleepAction(s,nullptr,kIOMessageSystemWillRestart,s,nullptr,0);
+            CHECK(!s->online && !s->parked && device->s.lost);
+        } else {
+            CHECK(invoke(ws)==kIOReturnBusy && off()); // nothing runs on a chip that was not brought back
+            uint64_t key=1;
+            a={}; a.scalarInput=&key; a.scalarInputCount=1; a.scalarOutput=out; a.scalarOutputCount=2;
+            CHECK(ws->externalMethod(1,&a,nullptr,nullptr,nullptr)==kIOReturnBusy);
+            a.scalarOutputCount=0;
+            CHECK(ws->externalMethod(2,&a,nullptr,nullptr,nullptr)==kIOReturnBusy && off());
+            uid=501; processName="firefox";
+            CHECK(s->newUserClient(task,nullptr,0,&web)==kIOReturnBusy);
+            uid=88;
+            CHECK(up==started && wideReads+wideWrites==maps); // and nothing was remapped
+            displayOff(); displayOn();
+            CHECK(off());
+        }
+        failSnapshot=false;
+        if (refusal==1) {
+            // One that only safe() sees: the arena changes under the comparison.
+            mutateTail=1; displayOff(); displayOn(); mutateTail=0;
+            CHECK(device->s.lost && !device->s.up && !s->parked);
+            displayOff(); displayOn();
+            CHECK(device->s.lost && !device->s.up);
+        } else if (!refusal) {
+            displayOff(); displayOn(); // a later wake
+            CHECK(on() && !invoke(ws) && !out[0]);
+            displayOff(); failSnapshot=true; displayOn(); failSnapshot=false;
+            CHECK(off() && !invoke(ws) && !out[0] && on()); // or a request
+            displayOff(); failSnapshot=true; displayOn();
+            goSleep(s); // system sleep with the chip still off
+            CHECK(off());
+            failSnapshot=false;
+            sleepAction(s,nullptr,kIOMessageSystemHasPoweredOn,s,nullptr,0);
+            CHECK(on() && !invoke(ws) && !out[0]);
+            displayOff(); failSnapshot=true; displayOn();
+            CHECK(!ws->clientClose()); ws->release(); // the desktop ends meanwhile
+            CHECK(off() && device->share.owner[GPU_DESKTOP].id);
+            failSnapshot=false; displayOff(); displayOn();
+            // It is closed now, and with no client left the chip is stopped again.
+            CHECK(!device->s.lost && !s->parked && !device->share.owner[GPU_DESKTOP].id);
+        }
+        if (refusal) { CHECK(!ws->clientClose()); ws->release(); }
+        s->stop(&pci); s->release();
+        if (refusal) arenaOwner=nullptr; // a lost device keeps the arena to itself
+        uid=shareArg=desktopArg=consoleOK=showArg=sysArg=mbArg=0;
+        for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
     }
     playerArg=0; arenaFree=0;
     uid=shareArg=desktopArg=consoleOK=showArg=sysArg=mbArg=0;

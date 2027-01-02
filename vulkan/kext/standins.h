@@ -56,9 +56,11 @@ static unsigned pos;
 alignas(16) static char pool[160000000] /* bump-only fixture includes extra devices and larger page arrays; round 9: the move window slot table grows struct gpu by ~152 KiB per device (128 KiB of window slot records, ~24 KiB of per-object move fields) */;
 static uint64_t snapshot[184u<<17];
 static bool failSnapshot;
+static int failSnapshots; // only the next so many
 static void *IOMalloc(size_t n){
     if(n >= (32u<<20)) {
         if(failSnapshot || n>sizeof(snapshot)) return nullptr;
+        if(failSnapshots) { --failSnapshots; return nullptr; }
         ++allocated;
         return snapshot;
     }
