@@ -1717,6 +1717,7 @@ bool TVKGPU::start(IOService *provider) {
                         if (got) setProperty("TVKVBIOS", image, got);
                         IOLog("TVKGPU wake: on, video BIOS %u bytes\n", got);
                         biosSize = got;
+                        if (got && powered) setProperty("TVKWakeReady", true); // TVKScreen allows sleep only then
                     }
                     if (powered) changePowerStateTo(1);
                 }

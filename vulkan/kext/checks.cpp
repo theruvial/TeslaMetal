@@ -1313,6 +1313,20 @@ extern "C" __declspec(dllexport) int check(){
         wakeArg=0;
         for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
     }
+    { // TVKScreen lets the Mac sleep only when this driver can restore the screen: wake on and the video BIOS read.
+        static uint32_t before[0x400000];
+        for (unsigned i=0;i<0x400000;++i) before[i]=regs[i];
+        recoveryArg=1; wakeArg=1; regs[0x1540/4]=0xf7030003;
+        const uint32_t places[]={0u,9u};
+        for (const uint32_t where : places) {
+            regs[0x619f04/4]=where; regs[0x700000/4]=where ? 0xaa55 : 0;
+            s=new TVKGPU;
+            CHECK(s->start(&pci) && s->wakeReady==(where!=0));
+            s->stop(&pci); s->release();
+        }
+        wakeArg=0;
+        for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
+    }
     { // A sleep while no client has the chip up: nothing is parked, but a cold wake still ends with the panel's
       // step done, the display word off Busy and cold cleared (it used to stay set and skip the next start's checks).
         static uint32_t before[0x400000];

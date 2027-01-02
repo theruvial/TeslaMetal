@@ -172,6 +172,18 @@ public:
     IOMemoryMap *window = nullptr;
     IOPMPowerState states[3] = {};
     bool canSleep() const { return window != nullptr; }
+    // tvkscreensleep=1 alone let the Mac sleep when nothing could bring the picture back: the GPU driver says
+    // TVKWakeReady only with tvkwake, tvkrecover and tvkgpu=3, and after it has read the video BIOS (review 2027-01-02).
+    static bool gpuCanWake() {
+        OSDictionary *match = serviceMatching("TVKGPU");
+        if (!match) return false;
+        IOService *gpu = waitForMatchingService(match, 5000000000ull);
+        match->release();
+        if (!gpu) return false;
+        const bool ready = gpu->getProperty("TVKWakeReady") != nullptr;
+        gpu->release();
+        return ready;
+    }
     void sleepRecord(bool waking) {
         if (!canSleep()) return;
         const volatile uint32_t *r = reinterpret_cast<volatile uint32_t *>(window->getVirtualAddress());
@@ -304,6 +316,11 @@ public:
 
     IOReturn enableController() override {
         if (!powered) {
+            if (canSleep() && !gpuCanWake()) {
+                SAY("no sleep: the GPU driver is not ready to restore the screen after a wake");
+                window->release();
+                window = nullptr;
+            }
             // As the boot framebuffer: three states, all blocking system sleep. Nothing restores a display yet, so
             // sleep is only let through for the measurement in Sleep.h.
             const unsigned long hold = canSleep() ? 0 : kIOPMPreventSystemSleep;

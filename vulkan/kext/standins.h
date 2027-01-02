@@ -399,7 +399,8 @@ struct IOService:OSObject {
     virtual int newUserClient(task_t,void*,UInt32,IOUserClient**){return -1;}
     void registerService(){}
     bool isInactive(){return inactive;}
-    bool setProperty(const char*,bool){return true;}
+    bool wakeReady=false; // the only yes/no mark a check reads
+    bool setProperty(const char*name,bool v){if(name[3]=='W')wakeReady=v;return true;}
     bool setProperty(const char*,void *p,int n){if(n==4)__builtin_memcpy(&busyFor,p,4);return n==9||n==4;}
     void terminate(){inactive=true;}
     int joined=0;
