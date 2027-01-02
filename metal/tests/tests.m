@@ -866,6 +866,7 @@ static int standin_probe(id<MTLDevice> d,id<MTLCommandQueue> q){
     td.usage=MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget;
     id<MTLTexture> gone=[d newTextureWithDescriptor:td];
     id<MTLTexture> view=[gone newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
+    id<MTLTexture> real=image2d(d,MTLPixelFormatRGBA8Unorm,4,4,MTLTextureUsageRenderTarget);
     // A swizzled view of a stand-in once destroyed the picture every other stand-in looks into.
     id<MTLTexture> swizzled=[gone newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm textureType:MTLTextureType2D
         levels:NSMakeRange(0,1) slices:NSMakeRange(0,1) swizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleBlue,
@@ -888,7 +889,30 @@ static int standin_probe(id<MTLDevice> d,id<MTLCommandQueue> q){
     [d newComputePipelineStateWithDescriptor:cd options:0
         completionHandler:^(id<MTLComputePipelineState> p,MTLComputePipelineReflection *f,NSError *e){late+=p&&!e;}];
     if(late!=5||!swizzled)return 0;
-    id<MTLTexture> real=image2d(d,MTLPixelFormatRGBA8Unorm,4,4,MTLTextureUsageRenderTarget);
+    // A view that is refused of a picture that exists, and a heap texture of the wrong storage mode.
+    MTLHeapDescriptor *hd=[MTLHeapDescriptor new];hd.size=1<<20;hd.storageMode=MTLStorageModePrivate;
+    id<MTLHeap> heap=[d newHeapWithDescriptor:hd];
+    MTLTextureDescriptor *wrong=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+        width:4 height:4 mipmapped:NO];
+    wrong.storageMode=MTLStorageModeShared;
+    if(!heap||![heap newTextureWithDescriptor:wrong]||![real newTextureViewWithPixelFormat:MTLPixelFormatR8Unorm])return 0;
+    // Read through a stand-in afterwards: the one picture they all share must still be there, and black.
+    id<MTLRenderPipelineState> sample=pipeline(d,MTLPixelFormatRGBA8Unorm,0,1,0);
+    id<MTLSamplerState> sampler=[d newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
+    struct point points[]={{{-1,-1,0,1},{0,0,0,1}},{{3,-1,0,1},{0,0,0,1}},{{-1,3,0,1},{0,0,0,1}}};
+    id<MTLBuffer> vertices=[d newBufferWithBytes:points length:sizeof points options:0];
+    id<MTLTexture> seen=image2d(d,MTLPixelFormatRGBA8Unorm,2,2,MTLTextureUsageRenderTarget);
+    if(!sample||!sampler||!vertices||!seen)return 0;
+    id<MTLCommandBuffer> look=[q commandBuffer];
+    id<MTLRenderCommandEncoder> l=[look renderCommandEncoderWithDescriptor:pass(seen,nil)];
+    [l setRenderPipelineState:sample];[l setVertexBuffer:vertices offset:0 atIndex:0];
+    [l setViewport:(MTLViewport){0,0,2,2,0,1}];
+    [l setFragmentTexture:gone atIndex:0];[l setFragmentSamplerState:sampler atIndex:0];
+    [l drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[l endEncoding];
+    if(!submit(look))return 0;
+    uint32_t pixel=1;
+    [seen getBytes:&pixel bytesPerRow:4 fromRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0];
+    if(pixel)return 0;
     id<MTLBuffer> out=[d newBufferWithLength:128 options:0];
     if(!nothing||!idle||err||!gone||gone.width!=40000||!view||!real||!out)return 0;
     memset(out.contents,0x55,out.length);

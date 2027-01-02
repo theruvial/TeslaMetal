@@ -7,6 +7,7 @@ enum { MTLVisibilityResultModeDisabled=0, MTLVisibilityResultModeBoolean=1, MTLV
 typedef uint8_t MTLTextureSwizzle;
 enum { MTLTextureSwizzleRed=2, MTLTextureSwizzleGreen=3, MTLTextureSwizzleBlue=4, MTLTextureSwizzleAlpha=5 };
 typedef struct { MTLTextureSwizzle red, green, blue, alpha; } MTLTextureSwizzleChannels;
+static inline MTLTextureSwizzleChannels MTLTextureSwizzleChannelsMake(MTLTextureSwizzle r,MTLTextureSwizzle g,MTLTextureSwizzle b,MTLTextureSwizzle a){return (MTLTextureSwizzleChannels){r,g,b,a};}
 @protocol MTLLogContainer; @class MTLBlitPassDescriptor;
 enum { MTLBarrierScopeBuffers=1, MTLBarrierScopeTextures=2, MTLBarrierScopeRenderTargets=4 };
 enum {MTLPurgeableStateKeepCurrent=1,MTLPurgeableStateNonVolatile,MTLPurgeableStateVolatile,MTLPurgeableStateEmpty};
@@ -35,7 +36,7 @@ MTLPixelFormatBC3_RGBA=134, MTLPixelFormatBC3_RGBA_sRGB=135, MTLPixelFormatBC4_R
 MTLPixelFormatBC5_RGUnorm=142, MTLPixelFormatBC5_RGSnorm=143, MTLPixelFormatBC6H_RGBFloat=150, MTLPixelFormatBC6H_RGBUfloat=151,
 MTLPixelFormatBC7_RGBAUnorm=152, MTLPixelFormatBC7_RGBAUnorm_sRGB=153 };
 typedef NSUInteger MTLTextureType;
-enum { MTLTextureType1D, MTLTextureType1DArray, MTLTextureType2D, MTLTextureType2DArray, MTLTextureType2DMultisample, MTLTextureType3D, MTLTextureTypeCube };
+enum { MTLTextureType1D, MTLTextureType1DArray, MTLTextureType2D, MTLTextureType2DArray, MTLTextureType2DMultisample, MTLTextureType3D, MTLTextureTypeCube, MTLTextureTypeCubeArray };
 typedef NSUInteger MTLTextureUsage;
 enum { MTLTextureUsageUnknown=0, MTLTextureUsageShaderRead=1, MTLTextureUsageShaderWrite=2, MTLTextureUsageRenderTarget=4, MTLTextureUsagePixelFormatView=16 };
 typedef NSUInteger MTLCPUCacheMode;
@@ -364,6 +365,19 @@ enum { MTLAttributeFormatInvalid = 0 };
 
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d
     options:(MTLPipelineOption)o reflection:(MTLAutoreleasedRenderPipelineReflection *)r error:(NSError **)e;
+- (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d error:(NSError **)e;
+- (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)f options:(MTLPipelineOption)o
+    reflection:(MTLAutoreleasedComputePipelineReflection *)r error:(NSError **)e;
+- (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)o
+    reflection:(MTLAutoreleasedComputePipelineReflection *)r error:(NSError **)e;
+- (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d completionHandler:(MTLNewRenderPipelineStateCompletionHandler)done;
+- (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)o
+    completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)done;
+- (void)newComputePipelineStateWithFunction:(id<MTLFunction>)f completionHandler:(MTLNewComputePipelineStateCompletionHandler)done;
+- (void)newComputePipelineStateWithFunction:(id<MTLFunction>)f options:(MTLPipelineOption)o
+    completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)done;
+- (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)o
+    completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)done;
 - (id<MTLFence>)newFence;
 - (id<MTLSharedEvent>)newSharedEvent;
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)d;
@@ -407,6 +421,8 @@ NSArray<id<MTLDevice>> *MTLCopyAllDevices(void);
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)f;
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)f textureType:(MTLTextureType)t
     levels:(NSRange)l slices:(NSRange)s;
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)f textureType:(MTLTextureType)t
+    levels:(NSRange)l slices:(NSRange)s swizzle:(MTLTextureSwizzleChannels)w;
 @end
 @protocol MTLLibrary <NSObject>
 - (id<MTLFunction>)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d error:(NSError **)err;
