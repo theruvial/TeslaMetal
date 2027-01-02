@@ -373,6 +373,13 @@ tvk_txc_alloc(struct tvk_device *dev, bool tsc, const uint32_t words[8])
       memcpy(dst, words, 32);
       __atomic_store_n(&dev->txc_dirty, 1, __ATOMIC_SEQ_CST);   /* after the words, never before */
    }
+   if (!id) {
+      /* More samplers are advertised than the table holds, and some callers go on with another entry: say so.
+       * A few lines per process are enough (review 2027-01-02). */
+      static unsigned told;
+      if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 4)
+         tvk_report("tvk: the %s table is full (%u entries)", tsc ? "sampler" : "texture", TVK_TIC_COUNT - 1);
+   }
    return id;
 }
 
@@ -681,6 +688,7 @@ tvk_sampler_tsc_borde(struct tvk_device *dev, uint16_t tsc, uint16_t clave)
    if (!clave || !tsc)
       return tsc;
    uint16_t id = tsc;
+   bool ninth = false;
    simple_mtx_lock(&dev->txc_lock);
    struct tvk_sampler *smp = dev->tsc_smp[tsc];
    if (smp && smp->borde) {
@@ -712,9 +720,17 @@ tvk_sampler_tsc_borde(struct tvk_device *dev, uint16_t tsc, uint16_t clave)
             tvk_txc_free(dev, true, n);
             return tsc;
          }
+      } else {
+         ninth = true;
       }
    }
    simple_mtx_unlock(&dev->txc_lock);
+   if (ninth) {
+      /* the view gets the sampler's own entry, with its border unswizzled: wrong, so say so (review 2027-01-02) */
+      static unsigned told;
+      if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 4)
+         tvk_report("tvk: a sampler needs a ninth border colour variant, 8 are kept: the border colour is wrong");
+   }
    return id;
 }
 
