@@ -8,7 +8,6 @@
 /* One thread and no device here. test_device_locks.py checks the locking itself. */
 #define simple_mtx_lock(m) ((void)(m))
 #define simple_mtx_unlock(m) ((void)(m))
-void tvk_report(const char *format,...){abort();}
 #define tvk_cmd_upload(...) (abort(),0)
 #define tvk_cmd_m2mf_copy(...) abort()
 VkResult __vk_errorf(const void *o,VkResult e,const char *f,int n,const char *fmt,...){abort();return e;}
