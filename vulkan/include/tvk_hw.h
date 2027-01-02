@@ -209,7 +209,8 @@ static inline void gpu_expose(struct gpu *g, uint32_t index) {
 static inline uint32_t rd(struct gpu*g,uint32_t a){return g->io.rd(g->io.ctx,a);}
 /* Does this line of the channel table still say what we wrote? Bit 31 is "in use" and the low 24 bits are the address
  * (nouveau's mask for G84 and later). The bits between are not ours: the first video beside the desktop failed when the
- * whole word was compared, with no fault on record (2027-01-02). They are kept for the log. */
+ * whole word was compared, with no fault on record (2027-01-02). The 320M showed 0x40000000 there with two channels
+ * at work. They are kept for the log. */
 #define GPU_SLOT_OURS 0x80ffffffu
 static inline int gpu_slot_is(struct gpu *g,uint32_t reg,uint32_t want) {
     const uint32_t word=rd(g,reg);
