@@ -1,5 +1,6 @@
 """Run disposable copies under Git Bash. Production has no test paths or test switch."""
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -55,6 +56,18 @@ class Installer(unittest.TestCase):
         for path in ROOT.glob("*.sh"):
             self.assertNotIn(b"\r", path.read_bytes())
             subprocess.run([BASH, "-n", path.name], cwd=ROOT, check=True)
+
+    def test_every_bare_check_stops_its_script_on_the_bash_that_macos_ships(self):
+        # bash 3.2 goes on after a failed [[ ]] or (( )), even with set -e (gap review, item 6).
+        bare = re.compile(r"^\s*(\[\[ .*\]\]|\(\( .*\)\))\s*(#.*)?$")
+        found = []
+        for path in ROOT.parent.rglob("*.sh"):
+            before = ""
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if bare.match(line) and not before.rstrip().endswith(("&&", "||", "\\", "|")):
+                    found.append(f"{path.name}:{number}")
+                before = line
+        self.assertEqual(found, [])
 
     def exercise(self, action="install", old=False, fault="", apply=True, screen=False):
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:

@@ -4,13 +4,13 @@ set -euo pipefail
 [[ $# == 1 ]] || { echo "usage: bash screen/build.sh VULKAN_DIR" >&2; exit 2; }
 vulkan=$(cd "$1" && pwd)
 cd -P "$(dirname "$0")/.."
-[[ -f $vulkan/kext/display.h ]]
+[[ -f $vulkan/kext/display.h ]] || exit 1
 sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX12.3.sdk
 headers="$sdk/System/Library/Frameworks/Kernel.framework/Headers"
 resource=$(xcrun clang -print-resource-dir)
 runtime="$resource/lib/darwin/libclang_rt.cc_kext.a"
 if [[ ! -f "$runtime" ]]; then runtime="$sdk/usr/lib/libcc_kext.a"; fi
-[[ -d $headers && -f $runtime ]]
+[[ -d $headers && -f $runtime ]] || exit 1
 mkdir -p build-screen
 [[ ! -e build-screen/TVKScreen.kext ]] || { echo "build-screen/TVKScreen.kext exists; move it away first" >&2; exit 1; }
 k=build-screen/TVKScreen.kext

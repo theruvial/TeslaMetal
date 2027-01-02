@@ -9,12 +9,12 @@ if [[ $# == 0 ]]; then
 fi
 [[ $# == 1 && ( $1 == --apply || $1 == --remove ) && $EUID == 0 ]] || { echo "usage: sudo bash $0 --apply|--remove" >&2; exit 2; }
 cd "$(dirname "$0")/.."
-[[ $(uname -s) == Darwin && $(sysctl -n hw.model) == MacBook7,1 && $(sw_vers -productVersion) == 12.7.6 ]]
+[[ $(uname -s) == Darwin && $(sysctl -n hw.model) == MacBook7,1 && $(sw_vers -productVersion) == 12.7.6 ]] || exit 1
 [[ $(nvram csr-active-config | cut -f2) == '%03%0a%00%00' ]] || { echo 'Unexpected SIP configuration. Stopping.' >&2; exit 1; }
 dst=/Library/Extensions/TVKScreen.kext
 kc=/Library/KernelCollections/AuxiliaryKernelExtensions.kc
 system=/System/Library/KernelCollections
-[[ ! -L /Library/Extensions && ! -L /Library/KernelCollections && -f $kc && ! -L $kc && ! -L $dst ]]
+[[ ! -L /Library/Extensions && ! -L /Library/KernelCollections && -f $kc && ! -L $kc && ! -L $dst ]] || exit 1
 src=$PWD/build-screen/TVKScreen.kext
 [[ $1 == --apply ]] && { codesign --verify --strict "$src"; }
 [[ $1 == --remove && ! -d $dst ]] && { echo 'TVKScreen is not installed.' >&2; exit 1; }
@@ -60,7 +60,7 @@ kmutil create -n aux -a x86_64 -V release -B "$system/BootKernelExtensions.kc" \
     -S "$system/SystemKernelExtensions.kc" -A "$backup/new.kc" -r /Library/Extensions "${ids[@]}"
 want=$keep
 [[ $1 == --apply ]] && want=$(printf '%s\norg.thea.TVKScreen\n' "$keep" | sort -u)
-[[ $(ours "$backup/new.kc") == "$want" ]]
+[[ $(ours "$backup/new.kc") == "$want" ]] || exit 1
 chown root:wheel "$backup/new.kc"
 chmod 744 "$backup/new.kc"
 mv -f "$backup/new.kc" "$kc"
