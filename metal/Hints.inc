@@ -70,11 +70,11 @@
             want.blue==MTLTextureSwizzleBlue&&want.alpha==MTLTextureSwizzleAlpha))return v;
     if(swizzled||want.red>MTLTextureSwizzleAlpha||want.green>MTLTextureSwizzleAlpha||
        want.blue>MTLTextureSwizzleAlpha||want.alpha>MTLTextureSwizzleAlpha){
-        problem(@"unsupported swizzled texture view");return nil;
+        problem(@"unsupported swizzled texture view");return standInView(self,f,t);
     }
     vkDestroyImageView(gpu,v->view,NULL);v->view=VK_NULL_HANDLE;
     v->map=want;v->swizzled=YES;
-    return createView(v,NO)?v:nil;
+    return createView(v,NO)?v:standInView(self,f,t);
 }
 @end
 @interface TVQueue(Hints)@end

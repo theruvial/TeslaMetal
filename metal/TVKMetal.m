@@ -1251,11 +1251,11 @@ static void volume(TVTexture *t,void *ptr,NSUInteger row,NSUInteger image,MTLReg
 - (NSUInteger)parentRelativeLevel{return isView?level-base->level:0;}
 - (NSUInteger)parentRelativeSlice{return isView?slice-base->slice:0;}
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)f{
-    return subview(self,f,kind,NSMakeRange(0,levels),NSMakeRange(0,slices),NO);
+    return subview(self,f,kind,NSMakeRange(0,levels),NSMakeRange(0,slices),NO)?:standInView(self,f,kind);
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)f textureType:(MTLTextureType)type
         levels:(NSRange)m slices:(NSRange)a{
-    return subview(self,f,type,m,a,NO);
+    return subview(self,f,type,m,a,NO)?:standInView(self,f,type);
 }
 // Layer probes distinguish real imports from identical staged pixels.
 - (BOOL)hasSurfaceImport{

@@ -85,6 +85,7 @@ The four-minute direct run at 1280x800 handed 21,347 frames to macOS with no err
 - Sleep has only been tried a few times, and other machines are untested. The memory addresses come from this one machine.
 - Treat the new memory and display code as experimental. AI reviews of 1.3.3 and of the fixes after it (not run on the Mac) found problems with direct presentation, memory release and the swap script. Most of those were changed in 1.3.4. The last round of changes hasn't been reviewed again, and the kext's part of it has no test of its own.
 - Still open: a failed close or unmap isn't retried.
+- When something can't be made, the desktop gets a stand-in that draws nothing. A pass with a stand-in as a depth, stencil or colour picture is left out whole, so its real pictures keep their old contents.
 
 ## How it fits together
 
