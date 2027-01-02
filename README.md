@@ -19,7 +19,9 @@ The kernel extension checks requests and memory pages. It does **not** check the
 
 ## Which version this is
 
-This is kext **1.3.61** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2027-01-01).
+This is kext **1.3.62** with its Vulkan driver, Metal layer, translator, accelerator add-on and screen driver, both in `accel-driver/` (2027-01-01).
+
+**1.3.62 hasn't run on a Mac yet.** New in it: `tvkside=1`, off by default, lets a player's video decode while WindowServer draws. Without it everything is meant to work as in 1.3.61.
 
 **1.3.61 has run on the test Mac for a few hours** (2027-01-01 and 02): the desktop, hardware decoding, display off and on, a 720p60 player alone (55 pictures a second) and beside an open browser (54 to 55), each of the two killed while drawing, OpenGL visibility queries, a start with `tvkaccelpipe=1`, and sleeps of 130, 10 and 5 minutes on the charger with the same desktop after each. In the last one the Mac woke by itself in between: the panel stayed dark then, and lit up at the full wake. New in it: many smaller fixes from a code review, and the Metal layer registers at most 8 video pictures with the chip again. With 40, a 720p60 player fell from 54.8 to 51.6 pictures a second. `keep-imports` has now been tried and didn't bring the speed back, so leave it off.
 
@@ -121,7 +123,7 @@ bash build-on-mac.sh live
 
 The kernel extension has no Apple developer signature. Loading it requires weaker System Integrity Protection settings. macOS may also ask for approval in Security & Privacy. **Keep a recovery boot entry with `tvkoff=1`.**
 
-Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.61 for a first install or upgrade 1.3.53. Check the loaded version after a restart.
+Read the [installation notes](vulkan/install/README.md) first. `manage.sh` can stage 1.3.62 for a first install or upgrade 1.3.53. Check the loaded version after a restart.
 
 The driver leaves the chip alone unless you set a level. By default only root can open it. The demos check for root too.
 
@@ -147,6 +149,7 @@ The driver leaves the chip alone unless you set a level. By default only root ca
 | `tvklater=1` | With `tvkflip=1`: tell macOS a picture is done before the chip copies it for the screen. macOS can then start the next one about 1.8 ms sooner |
 | `tvkshare=1` | Experimental, off by default. Let one named program (`firefox`, or a test program) use the chip beside WindowServer. Needs level 3, `tvkdesktop=1` and a working `tvksys`. A program can take an allowed name, so only use it on a Mac where you trust every program. A serious memory fault still stops the chip for both. `tvkshare=2` also lets that program import its own memory |
 | `tvkplayer=1` | With `tvkshare=1`: a third place, for programs named `tvk-metal-*` such as a video player, so one of them can use the chip while a browser has the other place. Nobody new is let in. It takes 2 or 3 MiB more graphics memory and as much for sleep |
+| `tvkside=1` | Experimental. With `tvkplayer=1`: a player's video channel stays on the chip beside WindowServer's, so decoding and drawing run at the same time instead of in turns. Programs that draw still take turns. A memory fault or a hang while both run stops the player |
 | `tvkhold=2` | With `tvkshare=1`: the other program waits while the desktop draws and for this many milliseconds after (1 to 8), but never longer than 20 ms |
 | `tvkvideo=1` | Experimental. Let root load firmware into the video engines and decode with `tvk-metal-video`, see [Video decoder](#video-decoder) |
 | `tvkwake=1` | Experimental. Save the chip's state for system sleep, run the video BIOS's own start-up scripts at wake as nouveau does, and set the screen up again |

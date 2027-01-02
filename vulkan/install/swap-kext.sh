@@ -5,7 +5,7 @@
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 if [[ $# == 0 ]]; then
-    echo 'Dry run only. Replace TVKGPU with 1.3.61 and rebuild the auxiliary collection.'
+    echo 'Dry run only. Replace TVKGPU with 1.3.62 and rebuild the auxiliary collection.'
     echo 'Requires a dedicated test Mac with kext approval disabled. Read install/README.md.'
     exit 0
 fi
@@ -37,11 +37,11 @@ version() { /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$1/Contents/Inf
 check_bundle "$dst"
 old=$(version "$dst")
 case "$old" in
-    1.2.0|1.3.0|1.3.1|1.3.2|1.3.3|1.3.4|1.3.5|1.3.6|1.3.7|1.3.8|1.3.9|1.3.13|1.3.21|1.3.27|1.3.28|1.3.32|1.3.35|1.3.38|1.3.40|1.3.51|1.3.52|1.3.53|1.3.54|1.3.55|1.3.56|1.3.57|1.3.58|1.3.59|1.3.60) ;;
+    1.2.0|1.3.0|1.3.1|1.3.2|1.3.3|1.3.4|1.3.5|1.3.6|1.3.7|1.3.8|1.3.9|1.3.13|1.3.21|1.3.27|1.3.28|1.3.32|1.3.35|1.3.38|1.3.40|1.3.51|1.3.52|1.3.53|1.3.54|1.3.55|1.3.56|1.3.57|1.3.58|1.3.59|1.3.60|1.3.61) ;;
     *) echo 'Unexpected installed version.' >&2; exit 1 ;;
 esac
 check_bundle "$src"
-[[ $(version "$src") == 1.3.61 ]]
+[[ $(version "$src") == 1.3.62 ]]
 codesign --verify --strict "$src"
 
 backup=$(mktemp -d "/Library/TVKGPU-backup-$old.XXXXXXXX")
@@ -52,7 +52,7 @@ mkdir "$backup/stage"
 new="$backup/stage/TVKGPU.kext"
 ditto "$src" "$new"
 check_bundle "$new"
-[[ $(version "$new") == 1.3.61 ]]
+[[ $(version "$new") == 1.3.62 ]]
 chown -R root:wheel "$new"
 chmod -R go-w "$new"
 codesign --verify --strict "$new"
@@ -93,10 +93,10 @@ kmutil create -n aux -a x86_64 -V release -B "$system/BootKernelExtensions.kc" \
     -S "$system/SystemKernelExtensions.kc" -A "$backup/new.kc" -r /Library/Extensions -b org.thea.TVKGPU
 kmutil inspect -A "$backup/new.kc" | awk '
     { for (i=1; i<=NF; i++) if ($i=="org.thea.TVKGPU") { count++; version=$(i+1) } }
-    END { exit !(count==1 && version=="1.3.61") }'
+    END { exit !(count==1 && version=="1.3.62") }'
 chown root:wheel "$backup/new.kc"
 chmod 744 "$backup/new.kc"
 mv "$backup/new.kc" "$kc"
 sync
 trap - EXIT HUP INT TERM
-echo "1.3.61 installed on disk. Backup at $backup. Restart manually and verify the loaded version."
+echo "1.3.62 installed on disk. Backup at $backup. Restart manually and verify the loaded version."
