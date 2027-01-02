@@ -482,6 +482,9 @@ int gpu_look(struct gpu *g)
 int gpu_sync(struct gpu *g)
 {
     gpu_drain(g);
+    /* An app whose marker never came is given up in there. Look again in full, or gpu_poll says "still busy" and the
+     * fault below takes the chip from everybody (review 2027-01-02). */
+    g->looked = 0;
     if (gpu_poll(g)) return -1;
     return g->pending ? gpu_fault(g, IB_GET) : 0;
 }

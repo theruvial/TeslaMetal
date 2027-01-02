@@ -479,6 +479,22 @@ static void an_app_answers_for_its_own_hang_only(void) {
         CHECK(g.share.owner[GPU_APP].failed == !!own && g.share.owner[GPU_PLAYER].failed);
     }
 }
+/* The wait gives up on the app, and the look right after it must not answer "looked a moment ago" (review 2027-01-02).
+ * Tried from several moments, because the answer hung on when the last look was. */
+static void an_app_whose_marker_never_comes_fails_alone(void) {
+    for (unsigned k = 0; k < 20; k++) {
+        start(k & 1);
+        join(GPU_DESKTOP, 0);
+        join(GPU_APP, 0);
+        no_marker = 1;
+        CHECK(!go(GPU_APP));
+        clock_ns += k * 70000;
+        CHECK(!gpu_sync(&g) && !g.s.lost && !g.resets && !g.pending);
+        CHECK(g.share.owner[GPU_APP].failed && batch_of(GPU_APP) == TVK_E_BATCH);
+        no_marker = 0;
+        CHECK(!go(GPU_DESKTOP) && !gpu_sync(&g) && !batch_of(GPU_DESKTOP));
+    }
+}
 static void the_fourth_fault_in_a_minute_is_final(void) {
     three();
     for (unsigned i = 0; i < 4; i++) {
@@ -521,6 +537,7 @@ int main(void) {
     a_screen_copy_survives_the_players_fault();
     a_desktop_that_hangs_gets_the_chip_back();
     an_app_answers_for_its_own_hang_only();
+    an_app_whose_marker_never_comes_fails_alone();
     the_fourth_fault_in_a_minute_is_final();
     switching_video_off_is_refused_while_it_works_beside();
     puts("a video channel beside the desktop's: passed");

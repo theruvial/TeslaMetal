@@ -29,6 +29,7 @@ mutants = [
  ('a request trips over a fault', 'hw/share.inc', ' || gpu_look(g)) return', ') return'),
  ('a copy meets the fault', 'hw/submit.c', 'if (healthy(g)) goto failed;', 'if (healthy(g)) return -1;'),
  ('a copy that fails is final', 'hw/submit.c', '    if (!g->s.lost) gpu_fault(g, IB_GET);\n    gpu_poll(g);\n', '    if (!g->s.lost) gpu_fault(g, IB_GET);\n'),
+ ('a look just before counts', 'hw/submit.c', '    g->looked = 0;\n    if (gpu_poll(g)) return -1;', '    if (gpu_poll(g)) return -1;'),
  ('engines switched off at work', 'hw/video.c', 'g->share.owner[other].chid == 2 && g->share.owner[other].pending) return -1;', '0) return -1;'),
 ]
 bad = 0
