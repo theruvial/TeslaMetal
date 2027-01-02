@@ -74,7 +74,7 @@ static BOOL heapOptions(MTLResourceOptions o){
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d{
     if(!d||d.storageMode!=mode||d.cpuCacheMode!=MTLCPUCacheModeDefaultCache)return nil;
     NSUInteger bytes=heapRequirements(0,d).size;
-    if(![self reserve:bytes])return nil;
+    if(![self reserve:bytes])return standInTexture(d,NULL);
     return [self account:texture(d) size:bytes];
 }
 @end

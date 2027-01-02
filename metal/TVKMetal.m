@@ -2757,6 +2757,7 @@ static TVTexture *attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAtt
     BOOL solid=[t isKindOfClass:[TVTexture class]]&&t->kind==MTLTextureType3D;
     if(![t isKindOfClass:[TVTexture class]]||(a.depthPlane&&!solid)||(solid&&(a.slice||to))||a.resolveDepthPlane||a.loadAction>MTLLoadActionClear||
         !tvEnd((unsigned)a.storeAction,to!=nil,t->samples,&store,&resolve))return nil;
+    if(resolve&&[to isKindOfClass:[TVTexture class]]&&to->standIn)resolve=false;
     if(resolve){
         if(![to isKindOfClass:[TVTexture class]]||to->samples>1||to->scale||to->pixel!=t->pixel)return nil;
         to=subview(to,to->pixel,MTLTextureType2D,NSMakeRange(a.resolveLevel,1),NSMakeRange(a.resolveSlice,1),YES);
@@ -3377,9 +3378,13 @@ static BOOL stencilUsed(MTLStencilDescriptor *s){
         :IOSurfaceGetBytesPerElement(s)!=texel||IOSurfaceGetElementWidth(s)!=1||IOSurfaceGetElementHeight(s)!=1||
            d.width>IOSurfaceGetWidth(s)||d.height>IOSurfaceGetHeight(s)||
            !tvPackedLayout(d.width,d.height,texel,IOSurfaceGetBytesPerRow(s),IOSurfaceGetAllocSize(s))))
-        return refuse(NULL,[NSString stringWithFormat:@"IOSurface %zux%zu planes %zu element %zu code %x for format %lu %lux%lu plane %lu",
+    {
+        refuse(NULL,[NSString stringWithFormat:@"IOSurface %zux%zu planes %zu element %zu code %x for format %lu %lux%lu plane %lu",
             s?IOSurfaceGetWidth(s):0,s?IOSurfaceGetHeight(s):0,s?IOSurfaceGetPlaneCount(s):0,s?IOSurfaceGetBytesPerElement(s):0,
             s?IOSurfaceGetPixelFormat(s):0,(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)plane]);
+        TVTexture *none=standInTexture(d,s);if(none)none->plane=(uint32_t)plane;
+        return none;
+    }
     unsigned scale=1;
     NSUInteger width=d.width,height=d.height;
     if(d.arrayLength==1&&d.sampleCount==1&&d.depth==1&&d.storageMode!=MTLStorageModeMemoryless&&
@@ -3396,7 +3401,10 @@ static BOOL stencilUsed(MTLStencilDescriptor *s){
             b->w==d.width&&b->h==d.height&&b->texel==texel){
             TVTexture *t=lend(b);
             t->pixel=d.pixelFormat;t->usage=d.usage;t->storage=d.storageMode;t->view=VK_NULL_HANDLE;t->ownsView=YES;
-            return createView(t,NO)?t:refuse(NULL,@"view of a shared IOSurface image");
+            if(createView(t,NO))return t;
+            refuse(NULL,@"view of a shared IOSurface image");
+            TVTexture *none=standInTexture(d,s);if(none)none->plane=(uint32_t)plane;
+            return none;
         }
     }
     // Raising the default trades arena space for exact addressing on medium planes.
@@ -3473,14 +3481,14 @@ static BOOL stencilUsed(MTLStencilDescriptor *s){
     // 0x40000 is not in the public header; Apple's OpenGL sends it with the two info bits (0x40003 on the test Mac).
     if(opts&~(MTLPipelineOptionArgumentInfo|MTLPipelineOptionBufferTypeInfo|0x40000)){
         NSLog(@"TVKMetal render pipeline options 0x%lx refused",(unsigned long)opts);
-        return refuse(error,@"extra render pipeline options unavailable");
+        return standInRender(refuse(error,@"extra render pipeline options unavailable"),d,error);
     }
     id state=standInRender(renderState(d,error),d,error);
     if(state&&reflection&&opts&&!((TVPipeline *)state)->standIn){
         TVFunction *gv=tvglFunction(d.vertexFunction),*gf=tvglFunction(d.fragmentFunction); // cached
         TVReflection *v=reflectKernel(gv);
         TVReflection *f=gf?reflectKernel(gf):nil;
-        if(!v||(d.fragmentFunction&&!f))return refuse(error,@"unsupported render reflection");
+        if(!v||(d.fragmentFunction&&!f))return standInRender(refuse(error,@"unsupported render reflection"),d,error);
         TVReflection *both=[TVReflection new];both->args=v->args;both->fragment=f?f->args:@[];
         both->vertexData=objc_getAssociatedObject(gv,&tvglReturnKey);
         both->fragmentData=gf?objc_getAssociatedObject(gf,&tvglReturnKey):nil;
@@ -3489,14 +3497,14 @@ static BOOL stencilUsed(MTLStencilDescriptor *s){
     return state;
 }
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d error:(NSError **)err{
-    return standInCompute(computeState(d.computeFunction,d,0,NULL,err),err);
+    return computeState(d.computeFunction,d,0,NULL,err);
 }
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d completionHandler:(MTLNewComputePipelineStateCompletionHandler)done{
     NSError *err=nil;id p=[self newComputePipelineStateWithDescriptor:d error:&err];if(done)done(p,err);
 }
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)f options:(MTLPipelineOption)o
         reflection:(MTLAutoreleasedComputePipelineReflection *)r error:(NSError **)err{
-    return standInCompute(computeState(f,nil,o,r,err),err);
+    return computeState(f,nil,o,r,err);
 }
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)o
         reflection:(MTLAutoreleasedComputePipelineReflection *)r error:(NSError **)err{
@@ -3518,7 +3526,7 @@ static BOOL stencilUsed(MTLStencilDescriptor *s){
     NSError *err=nil;id l=stitchedLibrary(d,&err);if(done)done(l,err);
 }
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d completionHandler:(MTLNewRenderPipelineStateCompletionHandler)done{
-    NSError *err=nil;id p=renderState(d,&err);if(done)done(p,err);
+    NSError *err=nil;id p=[self newRenderPipelineStateWithDescriptor:d error:&err];if(done)done(p,err);
 }
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)f completionHandler:(MTLNewComputePipelineStateCompletionHandler)done{
     NSError *err=nil;id p=[self newComputePipelineStateWithFunction:f error:&err];if(done)done(p,err);

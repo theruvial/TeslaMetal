@@ -866,6 +866,28 @@ static int standin_probe(id<MTLDevice> d,id<MTLCommandQueue> q){
     td.usage=MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget;
     id<MTLTexture> gone=[d newTextureWithDescriptor:td];
     id<MTLTexture> view=[gone newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
+    // A swizzled view of a stand-in once destroyed the picture every other stand-in looks into.
+    id<MTLTexture> swizzled=[gone newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm textureType:MTLTextureType2D
+        levels:NSMakeRange(0,1) slices:NSMakeRange(0,1) swizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleBlue,
+        MTLTextureSwizzleGreen,MTLTextureSwizzleRed,MTLTextureSwizzleAlpha)];
+    // Every way to make a pipeline.
+    MTLComputePipelineDescriptor *cd=[MTLComputePipelineDescriptor new];
+    MTLRenderPipelineReflection *rr=nil;MTLComputePipelineReflection *cr=nil;
+    __block int late=0;
+    if(![d newRenderPipelineStateWithDescriptor:rd options:MTLPipelineOptionArgumentInfo reflection:&rr error:&err]||
+       ![d newRenderPipelineStateWithDescriptor:rd options:1<<20 reflection:&rr error:&err]||
+       ![d newComputePipelineStateWithDescriptor:cd options:0 reflection:&cr error:&err]||
+       ![d newComputePipelineStateWithFunction:nil options:0 reflection:&cr error:&err]||
+       ![d newComputePipelineStateWithDescriptor:cd error:&err])return 0;
+    [d newRenderPipelineStateWithDescriptor:rd completionHandler:^(id<MTLRenderPipelineState> p,NSError *e){late+=p&&!e;}];
+    [d newRenderPipelineStateWithDescriptor:rd options:0
+        completionHandler:^(id<MTLRenderPipelineState> p,MTLRenderPipelineReflection *f,NSError *e){late+=p&&!e;}];
+    [d newComputePipelineStateWithFunction:nil completionHandler:^(id<MTLComputePipelineState> p,NSError *e){late+=p&&!e;}];
+    [d newComputePipelineStateWithFunction:nil options:0
+        completionHandler:^(id<MTLComputePipelineState> p,MTLComputePipelineReflection *f,NSError *e){late+=p&&!e;}];
+    [d newComputePipelineStateWithDescriptor:cd options:0
+        completionHandler:^(id<MTLComputePipelineState> p,MTLComputePipelineReflection *f,NSError *e){late+=p&&!e;}];
+    if(late!=5||!swizzled)return 0;
     id<MTLTexture> real=image2d(d,MTLPixelFormatRGBA8Unorm,4,4,MTLTextureUsageRenderTarget);
     id<MTLBuffer> out=[d newBufferWithLength:128 options:0];
     if(!nothing||!idle||err||!gone||gone.width!=40000||!view||!real||!out)return 0;

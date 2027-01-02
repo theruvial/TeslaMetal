@@ -124,7 +124,7 @@ static TVReflection *reflectKernel(TVFunction *f){
     }
     TVReflection *result=[TVReflection new];result->args=all;return result;
 }
-static id computeState(id function,MTLComputePipelineDescriptor *d,MTLPipelineOption opts,
+static id builtCompute(id function,MTLComputePipelineDescriptor *d,MTLPipelineOption opts,
                        MTLAutoreleasedComputePipelineReflection *reflection,NSError **error){
     if(reflection)*reflection=nil;
     if(error)*error=nil;
@@ -187,6 +187,11 @@ static id standInCompute(id made,NSError **error){
     if(error)*error=nil;
     NSLog(@"TVKMetal STAND-IN compute pipeline: what it computes is missing");
     return p;
+}
+// Every compute factory goes through here, so none can hand the desktop nil.
+static id computeState(id function,MTLComputePipelineDescriptor *d,MTLPipelineOption opts,
+                       MTLAutoreleasedComputePipelineReflection *reflection,NSError **error){
+    return standInCompute(builtCompute(function,d,opts,reflection,error),error);
 }
 @interface TVComputeEncoder:TVEncoder<MTLComputeCommandEncoder>{
     uint32_t lengths[31];

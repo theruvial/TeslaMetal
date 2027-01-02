@@ -4,6 +4,8 @@
 // desktop now gets a stand-in instead: a pipeline that draws nothing, or a picture that nothing is written to. What it
 // would have shown is missing, and the log says so. Every other program still gets nil, and can handle it.
 
+// Libraries, functions, samplers and heaps are not covered: those still come back nil.
+
 // TVK_STAND_IN=1 lets a test program have the same, as only WindowServer could otherwise.
 static BOOL standsIn(void){
     const char *e=getenv("TVK_STAND_IN");

@@ -17,8 +17,6 @@ static BOOL standInPass(MTLRenderPassDescriptor *d){
     for(unsigned i=0;i<8;i++){
         t=(TVTexture *)d.colorAttachments[i].texture;
         if([t isKindOfClass:[TVTexture class]]&&t->standIn)return YES;
-        t=(TVTexture *)d.colorAttachments[i].resolveTexture;
-        if([t isKindOfClass:[TVTexture class]]&&t->standIn)return YES;
     }
     t=(TVTexture *)d.depthAttachment.texture;
     if([t isKindOfClass:[TVTexture class]]&&t->standIn)return YES;
