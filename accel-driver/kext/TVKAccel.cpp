@@ -19,6 +19,7 @@
 #include <mach/kmod.h>
 #include <sys/proc.h>
 #include "../Gate.h"
+#include "../screen/Flight.h"
 #include "Family.h"
 #include "Objects.h"
 #include "Parents.h"
@@ -274,10 +275,13 @@ public:
         tvkPresentOff();
         __atomic_store_n(&published, false, __ATOMIC_RELEASE);
         // The boot timers and two other files hold this object: wait for a timer that is running, and let go of the rest
-        // (review 2027-01-01). goodCall first, as it arms syncCall.
-        if (goodCall) thread_call_cancel_wait(goodCall);
-        if (syncCall) thread_call_cancel_wait(syncCall);
-        if (undoCall) thread_call_cancel_wait(undoCall);
+        // (review 2027-01-01). goodCall first, as it arms syncCall. Not thread_call_cancel_wait: macOS refuses a kext that
+        // asks for it (review 2027-01-02). No timer call stops this service, so none waits for itself here.
+        const bool goodDone = goodFlight.finish(goodCall), syncDone = syncFlight.finish(syncCall),
+                   undoDone = undoFlight.finish(undoCall);
+        if (!goodDone || !syncDone || !undoDone)
+            IOLog("TVKAccel stopping with a boot timer still running: good %d, sync %d, undo %d\n", !goodDone, !syncDone,
+                  !undoDone);
         extern IOService *tvkNode, *tvkScanService;
         if (tvkNode == this) tvkNode = nullptr;
         if (tvkScanService == this) tvkScanService = nullptr;

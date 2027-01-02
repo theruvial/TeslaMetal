@@ -266,17 +266,26 @@ class Timers(unittest.TestCase):
 
     def test_no_kext_asks_for_the_wait_macos_offers_nobody(self):
         # kmutil refused the screen driver for it (2027-01-01): "could not find a kext which exports this symbol".
-        for path in [*(ROOT/"screen").glob("*.cpp"), *(ROOT/"screen").glob("*.h"), *(ROOT/"kext").glob("*.cpp")]:
-            self.assertNotIn("thread_call_cancel_wait(", path.read_text(encoding="utf8"), path.name)
-
+        sources = [p for folder in ("kext", "screen") for p in (ROOT/folder).rglob("*")
+                   if p.suffix in (".c", ".cpp", ".h", ".inc", ".m") and p.name not in ("standins.h", "checks.cpp")]
+        self.assertTrue({"TVKAccel.cpp", "Direct.inc", "Flight.h"} <= {p.name for p in sources})
+        for path in sources:
+            code = re.sub(r"//[^\n]*|/\*.*?\*/", "", path.read_text(encoding="utf8"), flags=re.S)
+            self.assertNotRegex(code, r"\bthread_call_cancel_wait\b", path.name)
 
     def test_the_accelerator_waits_for_its_timers_and_forgets_itself_when_stopped(self):
         stop = body("kext/TVKAccel.cpp", "void stop(IOService *provider) override")
         before = stop[:stop.index("IOGraphicsAccelerator2::stop(provider)")]
-        waits = [before.index(f"thread_call_cancel_wait({call})") for call in ("goodCall", "syncCall", "undoCall")]
+        waits = [before.index(f"{name}Flight.finish({name}Call)") for name in ("good", "sync", "undo")]
         self.assertEqual(waits, sorted(waits))  # a running goodCall arms syncCall, so it is waited for first
         self.assertIn("if (tvkNode == this) tvkNode = nullptr;", before)
         self.assertIn("if (tvkScanService == this) tvkScanService = nullptr;", before)
+        # A timer the helper did not arm, or a call whose first line does not tell it, is not waited for.
+        direct = (ROOT/"kext/Direct.inc").read_text()
+        self.assertNotIn("thread_call_enter", direct)
+        for name in ("good", "sync", "undo"):
+            call = body("kext/Direct.inc", f"static void boot{name.title()}(")
+            self.assertRegex(call, rf"TVKFlight::Run run\([^;]*{name}Flight\);")
 
 
 class Pipes(unittest.TestCase):
