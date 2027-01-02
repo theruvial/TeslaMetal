@@ -29,6 +29,7 @@ static uint32_t read_reg(void *p,uint32_t a) {
     ++reads;
     switch(a) {
     case 0x400100: return trap;
+    case 0x400108: return trap==0x200000 ? 2 : 0; /* a memory trap, which a restart may clear */
     case 0x200: return 0x201100;
     case 0x2604: return 0x80000000u | ((GPU_INST+0x4200)>>8);
     case 0x400500: return ctrl;
@@ -201,6 +202,14 @@ static void test_a_screen_copy_that_hangs_restarts_the_chip_and_is_still_reporte
     o->size=5120*800; o->gpu_va=va; o->domain=TVK_DOMAIN_VRAM; o->kind=0x70; o->used=o->open=1;
     restarts=0;
     assert(gpu_show(&g,va,tile,slot)<0 && restarts==1 && !g.s.lost && g.resets==1);
+    /* The desktop hears that it has to set things up again: no batch was there to fail. */
+    assert(g.rebind==1 && gpu_show(&g,va,tile,slot)<0 && restarts==1);
+    /* A fault that is there before the copy starts restarts the chip as well. */
+    g.rebind=0; ticks+=100000000000ull; trap=0x200000; get=g.s.put=0;
+    assert(gpu_show(&g,va,tile,slot)<0 && restarts==2 && g.rebind==1);
+    /* So does a fence that no longer matches. */
+    g.rebind=0; trap=0; store(0,GPU_SEM,g.fence+1);
+    assert(gpu_show(&g,va,tile,slot)<0 && restarts==3);
     plain=0;
 }
 int main(void) {
