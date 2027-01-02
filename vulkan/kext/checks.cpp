@@ -1263,7 +1263,7 @@ extern "C" __declspec(dllexport) int check(){
             working=0;
             CHECK(!state(GPU_PLAYER,1000000) && gpu_role(device)==GPU_DESKTOP);
             // A desktop at work holds an app up, but not a player's video.
-            working=1u<<GPU_DESKTOP; s->grace=2000000; s->quiet=mach_absolute_time();
+            working=1u<<GPU_DESKTOP; s->grace=2000000; s->longest=20000000; s->quiet=mach_absolute_time();
             CHECK(!go(GPU_DESKTOP)); spins=0; sleepHook=oneLater;
             CHECK(!go(GPU_PLAYER) && !spins && device->share.owner[GPU_DESKTOP].pending);
             sleepHook=nullptr; s->grace=0;

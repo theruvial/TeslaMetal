@@ -25,7 +25,7 @@ mutants = [
  ('the turn ends the video beside', 'kext/TVKGPU.cpp', 'if (!g->share.side) finish(true);', 'if (1) finish(true);'),
  ('the timer forgets the video beside', 'kext/TVKGPU.cpp', '        s->finishAll(false);', '        s->finish(false);'),
  ('a wait does not look beside', 'kext/TVKGPU.cpp', 'g->share.owner[role].live) dev->finishBeside(false);', '0) dev->finishBeside(false);'),
- ('a video waits for the desktop', 'kext/TVKGPU.cpp', 'app && !dev->apart(role) && dev->makeWay(id)', 'app && dev->makeWay(id)'),
+ ('a video waits for the desktop', 'kext/TVKGPU.cpp', 'return g->share.side && role == GPU_PLAYER &&', 'return false && role == GPU_PLAYER &&'),
  ('a dark panel is not applied', 'kext/Wake.h', '(value || at == 0x61c084)', 'value'),
  ('asleep with video on', 'kext/Wake.h', ' & ~0x05428002u', ''),
  ('no video after a sleep', 'kext/TVKGPU.cpp', '        reloadVideo();\n        IOLog(', '        IOLog('),
