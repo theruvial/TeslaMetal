@@ -562,8 +562,8 @@ int gpu_show(struct gpu *g, uint64_t src, uint32_t tile, uint32_t slot)
         uint32_t reason = waiting_for(g);
         if (!reason) { if (healthy(g)) { gpu_fault(g, IB_GET); break; } return 0; }
         if (now_ns(g) - (g->deadline - WATCHDOG_NS) >= WATCHDOG_NS) { gpu_fault(g, reason); break; }
-        /* Alone on the chip a copy is soon done. Behind a picture of the player's it takes milliseconds, and looking
-         * every 10 us all that time cost a third of a processor core at 60 pictures a second (2027-01-02). */
+        /* Alone on the chip a copy is soon done. Behind a picture of the player's it can take milliseconds, so
+         * look less often then. It made no measurable difference on the test Mac with tvkflip=1 (2027-01-02). */
         delay_us(g, i < 40 ? 10 : SOON_US);
     }
     /* The copy failed. The chip is restarted if that is allowed, and the caller still hears of the copy. */
