@@ -9,20 +9,12 @@
 #include "vk_format.h"
 
 /* Un lado de la copia: lineal (pitch) o en mosaico (tile_mode + tamaño del nivel) */
-struct tvk_rect {
-   uint64_t base;       /* dirección: en mosaico, el nivel/capa; en lineal, la del píxel (x, y) */
-   uint32_t pitch;      /* solo lineal */
-   bool tiled;
-   uint32_t tile_mode;
-   uint32_t width;      /* en píxeles, solo en mosaico */
-   uint32_t height;
-   uint32_t x, y;       /* solo en mosaico */
-};
+#include "tvk_rect.h"
 
 /* M2MF queda en lineal al terminar: es lo que espera tvk_cmd_m2mf_copy */
 static void
-tvk_m2mf_rect(struct tvk_cmd_buffer *cmd, const struct tvk_rect *dst, const struct tvk_rect *src,
-              uint32_t cpp, uint32_t w, uint32_t h)
+tvk_m2mf_piece(struct tvk_cmd_buffer *cmd, const struct tvk_rect *dst, const struct tvk_rect *src,
+               uint32_t cpp, uint32_t w, uint32_t h)
 {
    uint64_t src_off = src->base, dst_off = dst->base;
    uint32_t sy = src->y, dy = dst->y;
@@ -97,6 +89,20 @@ tvk_m2mf_rect(struct tvk_cmd_buffer *cmd, const struct tvk_rect *dst, const stru
       p[1] = 1;
       p[2] = tvk_pkhdr(TVK_SUBC_M2MF, 0x021c, 1);   /* LINEAR_OUT */
       p[3] = 1;
+   }
+}
+
+static void
+tvk_m2mf_rect(struct tvk_cmd_buffer *cmd, const struct tvk_rect *dst, const struct tvk_rect *src,
+              uint32_t cpp, uint32_t w, uint32_t h)
+{
+   if (!tvk_rect_wide(dst, cpp, w) && !tvk_rect_wide(src, cpp, w)) {
+      tvk_m2mf_piece(cmd, dst, src, cpp, w, h);
+      return;
+   }
+   for (uint32_t i = 0; i < w; i += TVK_RECT_PIECE / cpp) {
+      const struct tvk_rect d = tvk_rect_from(*dst, i, cpp), s = tvk_rect_from(*src, i, cpp);
+      tvk_m2mf_piece(cmd, &d, &s, cpp, MIN2(w - i, TVK_RECT_PIECE / cpp), h);
    }
 }
 

@@ -403,12 +403,10 @@ tvk_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
       ext.height = 1;
    else if (pInfo->type == VK_IMAGE_TYPE_3D)
       ext = (VkExtent3D) { 2048, 2048, 2048 };
-   /* A row of 16 byte texels wider than 4096 passes 64 KiB, and pitch - 1 (storage images) and the x position of a
-    * copy are 16 bit fields: they would spill into their neighbours (review 2027-01-02). */
-   if (f->bpp == 16 && !f->blk) {
+   /* A storage image's row of 16 byte texels wider than 4096 passes 64 KiB, and the descriptor's pitch - 1 is a 16 bit
+    * field. Copies cut such a row into pieces (tvk_rect.h), so only storage use is limited (review 2027-01-02). */
+   if (f->bpp == 16 && !f->blk && (pInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT))
       ext.width = MIN2(ext.width, 4096);
-      ext.height = MIN2(ext.height, 4096);
-   }
    pProps->imageFormatProperties = (VkImageFormatProperties) {
       .maxExtent = ext,
       .maxMipLevels = linear ? 1 : util_logbase2(MAX3(ext.width, ext.height, ext.depth)) + 1,
