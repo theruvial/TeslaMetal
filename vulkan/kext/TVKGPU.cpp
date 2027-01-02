@@ -259,6 +259,8 @@ class TVKGPU : public IOService, public Apertures {
     int controlFull(unsigned, tvk_full_reply *);
     IONotifier *power = nullptr, *displayMatch = nullptr, *displayPower = nullptr;
     bool sleeping = false, parked = false, dark = false;
+    // A wide arena is mapped read-only for the comparison. A start refused then leaves it so.
+    bool arenaWritable = false;
     // powered: macOS tells us the real power change. going: it has announced a sleep and not yet said that it is awake again.
     bool powered = false, going = false;
     // Apart from powered: PMinit and the join are undone also when the driver's entry was refused (review 2027-01-01).
@@ -640,7 +642,7 @@ int TVKGPU::safe(void *ctx) {
         !scanout::boundsOK(d)) return refuse("identity, peers or memory bounds", s->alone());
     // After a real sleep the display is dead and its registers are noise. Nothing scans out of the arena, and the
     // mappings from before are still there.
-    if (s->cold && s->front && s->arena) return 0;
+    if (s->cold && s->front && s->arena && s->arenaWritable) return 0; // a store to a read-only map faults
     uint32_t bus = rd(d, 0x1100);
     if (!s->front) s->front = physical(0, 0x650000, false);
     // Every wider activation starts with a read-only mapping. Do not
@@ -656,6 +658,7 @@ int TVKGPU::safe(void *ctx) {
     // tvkdirect=1: a program's own uncached mapping of the same pages must not meet a second memory type.
     const bool combine = !s->allowDirect;
     if (!s->arena) s->arena = physical(GPU_BASE, bytes, !wide, !wide && combine);
+    s->arenaWritable = !wide; // a wide one was just dropped and mapped again
     if (!s->front || !s->arena || bus == ~0u) return refuse("memory mapping or bus status", bus);
     // The console counts only when the accelerator chose the direct start. Asked here and not in start(), where the other
     // kext may not have decided yet (2026-12-30).
@@ -694,6 +697,7 @@ int TVKGPU::safe(void *ctx) {
         s->arena->release();
         s->arena = physical(GPU_BASE, bytes, true, combine);
         if (!s->arena) return refuse("wider arena writable mapping", bytes);
+        s->arenaWritable = true;
     }
     if (changed) s->observed = true;
     return 0;
