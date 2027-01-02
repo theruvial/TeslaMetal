@@ -24,7 +24,7 @@ struct job { int on, video, hold, hang; uint64_t taken, done; };
 static struct job job[3]; /* by channel number */
 static uint32_t at[3];    /* queue position after the last job taken */
 static uint64_t gr_ns = 5 * MS, video_ns = 10 * MS;
-static int hold, hang_video, hang_gr;
+static int hold, hang_video, hang_gr, showing;
 
 static uint32_t *word(uint32_t a) { MODEL(a >= GPU_BASE && a < LIMIT && !(a & 3)); return ram + (a - GPU_BASE) / 4; }
 static uint32_t bank_of(unsigned id) { /* from the slot: where the channel's control memory is */
@@ -162,6 +162,7 @@ static void join(unsigned role, int video) {
     CHECK(!buffer(role, &r));
     struct tvk_channel_create_req q = { .hdr = HEADER(q, CHANNEL_CREATE), .object_count = video ? 3 : 1,
         .objects = { { 0xbeef5097, TVK_CLASS_3D } } };
+    if (showing && !video) q.objects[q.object_count++] = (struct tvk_engine_object){ 0xbeef502d, TVK_CLASS_2D };
     if (video) for (unsigned i = 0; i < 3; i++) q.objects[i] = (struct tvk_engine_object){ 0xbeef85b1 + i, gpu_video_units[i].oclass };
     struct tvk_channel_reply c;
     CHECK(!ask(role, &q, sizeof q, &c, sizeof c));
@@ -198,6 +199,7 @@ static void start(unsigned side) {
     g.share.owners = 3;
     g.share.side = side;
     g.recover = 1;
+    if (showing) CHECK(!gpu_show_enable(&g));
     CHECK(!gpu_share_enable(&g, 1));
 }
 static void three(void) { /* desktop and player with their channels on the chip */
@@ -411,6 +413,34 @@ static void an_idle_desktop_hears_that_its_setup_is_gone(void) {
     CHECK(go(GPU_DESKTOP) == TVK_E_REBIND); /* refused once, and it sends its setup again */
     CHECK(!go(GPU_DESKTOP) && !gpu_sync(&g) && !batch_of(GPU_DESKTOP));
 }
+/* The copy to the screen is no request of the desktop's, and it waits for the chip itself (review 2027-01-02). */
+static uint64_t picture(void) {
+    struct tvk_buffer_create_req q = { .hdr = HEADER(q, BUFFER_CREATE), .size = 5120 * 800, .align = 4096, .domain = TVK_DOMAIN_VRAM, .kind = 0x70 };
+    struct tvk_buffer_reply r;
+    CHECK(!ask(GPU_DESKTOP, &q, sizeof q, &r, sizeof r));
+    return r.gpu_va;
+}
+static uint64_t fault_at; /* the player's job faults then, while the copy waits */
+static void delay_fault(void *c, uint32_t us) { delay_(c, us); if (fault_at && clock_ns >= fault_at) { fault_at = 0; page_fault(GPU_PLAYER); } }
+static void a_screen_copy_survives_the_players_fault(void) {
+    showing = 1;
+    for (unsigned k = 0; k < 4; k++) { /* no fault, there before the copy, raised during it, a queue that hangs */
+        three();
+        const uint64_t at_va = picture();
+        if (k == 3) hold = hang_video = 1;
+        CHECK(!go(GPU_PLAYER) && !gpu_select(&g, id_of(GPU_DESKTOP)) && g.share.owner[GPU_PLAYER].pending);
+        if (k == 3) job[2].done = job[2].taken = ~0ull;
+        if (k == 1) page_fault(GPU_PLAYER);
+        if (k == 2) fault_at = clock_ns + MS, g.io.delay = delay_fault;
+        CHECK(!gpu_show(&g, at_va, 0x30, 0) == !k && !g.s.lost && gpu_role(&g) == GPU_DESKTOP && !fault_at);
+        CHECK(g.resets == !!k && !g.share.owner[GPU_DESKTOP].failed && g.share.owner[GPU_PLAYER].failed == !!k);
+        if (!k) { CHECK(!wait_for(GPU_PLAYER) && !batch_of(GPU_PLAYER)); continue; }
+        CHECK(!gpu_busy(&g) && batch_of(GPU_PLAYER) == TVK_E_BATCH);
+        hang_video = hold = 0;
+        CHECK(go(GPU_DESKTOP) == TVK_E_REBIND && !go(GPU_DESKTOP) && !gpu_sync(&g) && !gpu_show(&g, at_va, 0x30, 1));
+    }
+    showing = 0;
+}
 static void the_fourth_fault_in_a_minute_is_final(void) {
     three();
     for (unsigned i = 0; i < 4; i++) {
@@ -450,6 +480,7 @@ int main(void) {
     a_fault_met_by_a_request_is_recovered_too();
     a_player_without_a_channel_meets_a_fault();
     an_idle_desktop_hears_that_its_setup_is_gone();
+    a_screen_copy_survives_the_players_fault();
     the_fourth_fault_in_a_minute_is_final();
     switching_video_off_is_refused_while_it_works_beside();
     puts("a video channel beside the desktop's: passed");

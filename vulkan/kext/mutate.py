@@ -28,6 +28,7 @@ mutants = [
  ("another video channel ends the player's job unmerged", 'kext/TVKGPU.cpp', 'if (video || (other<GPU_OWNERS', 'if ((other<GPU_OWNERS'),
  ("the same with the player's turn", 'kext/TVKGPU.cpp', 'if (to==GPU_PLAYER || video || g->chid!=2)', 'if (to==GPU_PLAYER || g->chid!=2)'),
  ('a request trips over a fault', 'kext/TVKGPU.cpp', '        dev->look();\n', ''),
+ ('a screen copy trips over a fault', 'kext/Present.inc', '    look(); // as a request', '    // as a request'),
  ('a video waits for the desktop', 'kext/TVKGPU.cpp', 'return g->share.side && role == GPU_PLAYER &&', 'return false && role == GPU_PLAYER &&'),
  ('a dark panel is not applied', 'kext/Wake.h', '(value || at == 0x61c084)', 'value'),
  ('asleep with video on', 'kext/Wake.h', ' & ~0x05428002u', ''),

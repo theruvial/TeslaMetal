@@ -543,7 +543,9 @@ int gpu_show(struct gpu *g, uint64_t src, uint32_t tile, uint32_t slot)
         if (o->handle == 0xbeef502d && o->oclass == TVK_CLASS_2D) bound |= 1;
         if (o->handle == 0xbeef5097 && o->oclass == TVK_CLASS_3D) bound |= 2;
     }
-    if (bound != 3 || g->s.put >= IB_COUNT || healthy(g) || waiting_for(g)) return -1;
+    if (bound != 3 || g->s.put >= IB_COUNT) return -1;
+    if (healthy(g)) { gpu_poll(g); return -1; }
+    if (waiting_for(g)) return -1;
     for (unsigned i = 0; i < sizeof setup / 4; ++i) st(g, SHOW_PUSH + i*4, setup[i]);
     /* Panel: tiles of 32 rows, 8192 bytes a row (0x610b24 = 0x8003 on the test Mac). */
     uint32_t end = show_copy(g, SHOW_PUSH + sizeof setup, (uint32_t)src, tile, 1280,
@@ -551,17 +553,19 @@ int gpu_show(struct gpu *g, uint64_t src, uint32_t tile, uint32_t slot)
     /* A display copy can be the first PUT after rebinding WindowServer. */
     uint32_t put=g->s.put;
     if (g->first) put = prefix(g, put);
-    if (kick(g, descriptor(g, put, SHOW_PUSH, end - SHOW_PUSH), 0)) return -1;
+    if (kick(g, descriptor(g, put, SHOW_PUSH, end - SHOW_PUSH), 0)) { gpu_poll(g); return -1; }
 
     /* Synchronous CHID 1. Hardware makes progress without the timer.
      */
     for (unsigned i = 0; i <= WATCHDOG_NS / 10000u; ++i) {
-        if (healthy(g)) return -1;
+        if (healthy(g)) break;
         uint32_t reason = waiting_for(g);
-        if (!reason) return healthy(g) ? gpu_fault(g, IB_GET) : 0;
-        if (now_ns(g) - (g->deadline - WATCHDOG_NS) >= WATCHDOG_NS)
-            return gpu_fault(g, reason);
+        if (!reason) { if (healthy(g)) { gpu_fault(g, IB_GET); break; } return 0; }
+        if (now_ns(g) - (g->deadline - WATCHDOG_NS) >= WATCHDOG_NS) { gpu_fault(g, reason); break; }
         delay_us(g, 10);
     }
-    return gpu_fault(g, IB_GET);
+    /* The copy failed. The chip is restarted if that is allowed, and the caller still hears of the copy. */
+    if (!g->s.lost) gpu_fault(g, IB_GET);
+    gpu_poll(g);
+    return -1;
 }

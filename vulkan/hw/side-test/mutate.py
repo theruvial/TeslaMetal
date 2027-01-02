@@ -23,6 +23,8 @@ mutants = [
  ('no limit to resets', 'hw/submit.c', '!recoverable(g)) ||\n        (g->resets >= 3 &&', '!recoverable(g)) ||\n        (g->resets >= 3000 &&'),
  ('system memory waits for the desktop', 'hw/memory.c', '!(g->s.bound && g->chid == 2) && i < 4', 'i < 4'),
  ('a request trips over a fault', 'hw/share.inc', ' || gpu_look(g)) return', ') return'),
+ ('a copy meets the fault', 'hw/submit.c', 'if (healthy(g)) { gpu_poll(g); return -1; }', 'if (healthy(g)) return -1;'),
+ ('a copy that fails is final', 'hw/submit.c', '    if (!g->s.lost) gpu_fault(g, IB_GET);\n    gpu_poll(g);\n', '    if (!g->s.lost) gpu_fault(g, IB_GET);\n'),
  ('engines switched off at work', 'hw/video.c', 'g->share.owner[other].chid == 2 && g->share.owner[other].pending) return -1;', '0) return -1;'),
 ]
 bad = 0

@@ -1219,10 +1219,10 @@ extern "C" __declspec(dllexport) int check(){
         s->stop(&pci); s->release();
     }
     // tvkside=1: the player's video runs while the desktop draws. Neither waits for the other (2027-01-02).
-    for (int side=0;side<2;side++) {
-        recoveryArg=1; shareArg=1; playerArg=1; sideArg=side; arenaFree=32u<<20; desktopArg=consoleOK=showArg=1; sysArg=16; mbArg=64; uid=88;
+    for (int side=0;side<3;side++) { // 2: side by side, and a copy to the screen is what meets the fault
+        recoveryArg=1; shareArg=1; playerArg=1; sideArg=!!side; arenaFree=32u<<20; desktopArg=consoleOK=showArg=1; sysArg=16; mbArg=64; uid=88;
         s=new TVKGPU;
-        CHECK(s->start(&pci) && s->g->share.side==unsigned(side));
+        CHECK(s->start(&pci) && s->g->share.side==unsigned(!!side));
         IOUserClient *who[GPU_OWNERS]={};
         CHECK(!s->newUserClient(task,nullptr,0,&who[GPU_DESKTOP]));
         uid=501; processName="tvk-metal-tube";
@@ -1305,6 +1305,12 @@ extern "C" __declspec(dllexport) int check(){
         }
         if (side) { // a fault in the video, and the desktop is the first to ask for something
             trouble=true;
+            if (side==2) {
+                OSSymbol keyShow={"TVKPresentV1"};
+                TVKPresent r={sizeof(TVKPresent),TVK_PRESENT_CLOSE,50,42,8192,2,nullptr};
+                CHECK(device->show_slots && s->callPlatformFunction(&keyShow,false,&r,nullptr,nullptr,nullptr)==kIOReturnSuccess);
+                CHECK(!trouble && !device->s.lost && !gpu_busy(device));
+            }
             CHECK(!go(GPU_DESKTOP) && !trouble && !device->s.lost && !device->share.owner[GPU_PLAYER].pending);
             CHECK(go(GPU_PLAYER)==TVK_E_DEVICE);
         }

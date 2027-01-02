@@ -168,6 +168,7 @@ IOReturn TVKGPU::present(TVKPresent &r) {
     if (r.action != TVK_PRESENT_SHOW && r.action != TVK_PRESENT_CLOSE && r.action != TVK_PRESENT_CPU)
         return kIOReturnBadArgument;
     if (!g->show_slots) return r.action == TVK_PRESENT_SHOW ? kIOReturnUnsupported : kIOReturnSuccess;
+    look(); // as a request does: with tvkside=1 a player's fault may be waiting, and the copy would trip over it
     // Without a desktop its pictures are settled already. A switch that failed leaves
     // stores unsettled, so it must not read as "draw it yourself".
     if (g->share.mode && g->share.owner[GPU_DESKTOP].id && !choose(g->share.owner[GPU_DESKTOP].id))
@@ -210,7 +211,13 @@ IOReturn TVKGPU::present(TVKPresent &r) {
             // from the pipe is strict. READY revokes layer-observed changes.
             if (r.seed && r.seed != q.seed) settle(*match,true);
             else if (layoutOK(o,q) && o->last_write[0] == match->write) {
+                const unsigned before = g->resets;
                 if (!gpu_show(g, o->gpu_va + q.offset, q.tile_mode, r.slot)) return kIOReturnSuccess;
+                if (before != g->resets) {
+                    // The jobs the reset ended have failed, so there is nothing of theirs to merge.
+                    IOLog("TVKGPU: reset %u during a screen copy, reason %x\n", g->resets, g->s.reason);
+                    IOLockWakeup(lock, g, false);
+                }
                 keepLost();
                 if (g->s.lost) return kIOReturnError;
             }
