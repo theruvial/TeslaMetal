@@ -31,6 +31,12 @@ class Lows(unittest.TestCase):
         lend = lend[:lend.index('CALayer<TVKDrawableLayer> *TVKMetalCreateLayer(')]
         self.assertLess(lend.index('@synchronized(self){'), lend.index('ring[i]'))
 
+    def test_a_grid_that_is_not_a_multiple_is_not_refused_for_its_edge_boxes(self):
+        compute = read('Compute.inc')
+        self.assertIn('VALIDATE(n<=p->info[0]&&(box||!p->multiple||!(n%32)));', compute)
+        threads = compute[compute.index('- (void)dispatchThreads:'):compute.index('- (void)dispatchThreadgroupsWithIndirectBuffer:')]
+        self.assertLess(threads.index('(!p->multiple||!(l.width*l.height*l.depth%32))'), threads.index('[self encodeGroups:'))
+
 
 if __name__ == '__main__':
     unittest.main()
