@@ -93,6 +93,7 @@ static uint64_t clock_ns(void *p){(void)p;return ticks;}
 static void delay(void *p,uint32_t us) {
     (void)p;
     ticks+=us*1000;
+    if(plain) { ticks+=100000000; return; } /* nothing moves: let the watchdog come soon */
     assert(puts_seen);
     check_leaves();
     if(++waits==2) {
@@ -104,7 +105,8 @@ int gpu_flush(struct gpu *d){(void)d;return 0;}
 int gpu_wait(struct gpu *d,uint32_t a,uint32_t mask,uint32_t expected){
     return (rd(d,a)&mask)!=expected;
 }
-int gpu_restart(struct gpu *d,uint64_t ref){(void)d;(void)ref;assert(0);return -1;}
+static unsigned restarts;
+int gpu_restart(struct gpu *d,uint64_t ref){assert(ref);++restarts;d->s.lost=0;return 0;}
 static void test_present(unsigned place,int scatter) {
     memset(&g,0,sizeof g);
     g.io=(struct gpu_io){0,read_reg,write_reg,load,store,zeros,clock_ns,delay,0};
@@ -182,9 +184,29 @@ static void test_a_running_batch_costs_no_register_read_until_its_fence_or_a_mil
     }
     plain=trap=0;
 }
+static void test_a_screen_copy_that_hangs_restarts_the_chip_and_is_still_reported(void) {
+    memset(&g,0,sizeof g);
+    g.io=(struct gpu_io){0,read_reg,write_reg,load,store,zeros,clock_ns,delay,0};
+    g.limit=GPU_SHORT_END; g.core.system_limit=1u<<24; g.core.object_count=1; g.s.level=3;
+    assert(!gpu_show_enable(&g) && !gpu_vm(&g));
+    store(0,GPU_SEM,0);
+    g.s.up=g.s.bound=1; g.ref=1; g.s.active=65537; g.recover=1;
+    g.binding_count=2;
+    g.bindings[0]=(struct tvk_engine_object){0xbeef502d,TVK_CLASS_2D};
+    g.bindings[1]=(struct tvk_engine_object){0xbeef5097,TVK_CLASS_3D};
+    ctrl=0x10001; get=g.s.put=0; plain=1; waits=2; puts_seen=0; tile=0x30; slot=0; /* the queue never takes it */
+    uint64_t cookie,va;
+    assert(!gpu_alloc(&g,65537,5120*800,4096,TVK_DOMAIN_VRAM,0x70,0,&cookie,&va));
+    struct tvk_object *o=g.objects;
+    o->size=5120*800; o->gpu_va=va; o->domain=TVK_DOMAIN_VRAM; o->kind=0x70; o->used=o->open=1;
+    restarts=0;
+    assert(gpu_show(&g,va,tile,slot)<0 && restarts==1 && !g.s.lost && g.resets==1);
+    plain=0;
+}
 int main(void) {
     test_a_running_batch_costs_no_register_read_until_its_fence_or_a_millisecond();
     test_window_is_in_reach_and_screen_pictures_stay_out();
+    test_a_screen_copy_that_hangs_restarts_the_chip_and_is_still_reported();
     test_present(0,0);
     test_present(2,1);
     test_present(1,0);
