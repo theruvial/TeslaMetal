@@ -58,6 +58,23 @@ void wake_orders() {
         c.r[0x61c084] = restored;
         assert(l.on(c) == 1 && (c.r[0x61c084] & 0xffffff) == tvkDuty(128, 0xb98));
     }
+    { // a_brightness_set_before_the_restore_is_worked_out_again_from_the_real_scale
+        Chip c; TVKPanelLight l;
+        c.r[0x61c080] = 0xb98; c.r[0x61c084] = 0x600;
+        assert(l.off(c) == 1 && l.on(c) == 1);
+        c.r[0x61c080] = 0x412; // the chip lost its power: the firmware's scale, until the restore
+        assert(l.set(c, 128));
+        c.r[0x61c080] = 0xb98; c.r[0x61c084] = restored;
+        assert(l.on(c) == 1 && (c.r[0x61c084] & 0xffffff) == tvkDuty(128, 0xb98));
+    }
+    { // a_light_the_scripts_switch_on_in_a_dark_wake_is_not_kept_as_the_persons_level
+        Chip c; TVKPanelLight l;
+        c.r[0x61c080] = 0xb98; c.r[0x61c084] = 0x600;
+        assert(l.off(c) == 1);
+        c.r[0x61c084] = 0x40000412;
+        assert(l.off(c) == 1 && !(c.r[0x61c084] & 0xffffff));
+        assert(l.on(c) == 1 && (c.r[0x61c084] & 0xffffff) == 0x600);
+    }
 }
 void brightness() {
     // the_slider_follows_the_duty_squared_and_never_goes_black_above_zero
