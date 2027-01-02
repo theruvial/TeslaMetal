@@ -1238,7 +1238,7 @@ extern "C" __declspec(dllexport) int check(){
         for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
     }
     { // A sleep while no client has the chip up: nothing is parked, but a cold wake still ends with the panel's
-      // step done, the display word off Busy and cold cleared (it used to stay set and skip the next start's checks).
+      // step done and the display word off Busy. cold stays set until the chip is up again.
         static uint32_t before[0x400000];
         for (unsigned i=0;i<0x400000;++i) before[i]=regs[i];
         recoveryArg=1; wakeArg=1; regs[0x1540/4]=0xf7030003;
@@ -1249,7 +1249,39 @@ extern "C" __declspec(dllexport) int check(){
         CHECK(!s->parked && regs[word]==TVKRelight::Busy);
         regs[0x100e10/4]=regs[0x100e14/4]=0; regs[0x200/4]=0x40030000; regs[0x32f4/4]=0; regs[0x2604/4]=0x0f7b96f9;
         s->setPowerState(1,nullptr);
-        CHECK(s->woke && !s->cold && regs[word]!=TVKRelight::Busy && !device->s.lost);
+        CHECK(s->woke && s->cold && regs[word]!=TVKRelight::Busy && !device->s.lost);
+        s->stop(&pci); s->release();
+        wakeArg=0;
+        for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];
+    }
+    { // The same sleep after a client had started the chip and left. The display comes back from a cold chip and
+      // does not read as it did after a start, so the next start must not run the full display check (review 2027-01-02).
+        static uint32_t before[0x400000];
+        for (unsigned i=0;i<0x400000;++i) before[i]=regs[i];
+        recoveryArg=1; wakeArg=1; regs[0x1540/4]=0xf7030003;
+        s=new TVKGPU;
+        const unsigned word=(0x700000+(TVKRelight::Word&0xffff))/4;
+        auto start=[&]{
+            if (s->newUserClient(task,nullptr,0,&c)) return false;
+            a={}; a.structureInput=&create; a.structureInputSize=sizeof(create);
+            a.structureOutput=&bo; a.structureOutputSize=sizeof(bo);
+            a.scalarOutputCount=1; a.scalarOutput=out;
+            const bool made=!call() && !out[0] && device->s.up;
+            c->clientClose(); c->release();
+            return made && !device->s.up;
+        };
+        CHECK(s->start(&pci) && start());
+        goSleep(s);
+        CHECK(!s->parked && regs[word]==TVKRelight::Busy);
+        regs[0x100e10/4]=regs[0x100e14/4]=0; regs[0x200/4]=0x40030000; regs[0x32f4/4]=0; regs[0x2604/4]=0x0f7b96f9;
+        regs[0x610a3c/4]=0xdae46fba; regs[0x610b1c/4]=0xa8936614; // the fake chip's relight does not bring these back
+        s->setPowerState(1,nullptr);
+        CHECK(s->woke && regs[word]!=TVKRelight::Busy && !device->s.lost);
+        sleepAction(s,nullptr,kIOMessageSystemHasPoweredOn,s,nullptr,0);
+        regs[word]=0x1234;
+        s->resume(); // what every request does: the panel is lit once per wake, not again
+        CHECK(regs[word]==0x1234);
+        CHECK(start() && !device->s.lost && !s->cold);
         s->stop(&pci); s->release();
         wakeArg=0;
         for (unsigned i=0;i<0x400000;++i) regs[i]=before[i];

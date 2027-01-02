@@ -1303,6 +1303,7 @@ void TVKGPU::reloadVideo() {
 void TVKGPU::resume() {
     if (sleeping) return;
     TVKWakeIo io{g};
+    bool restored = false; // registers put back by this call
     if (wakeSwitch && wakeState.saved && wakeState.cold(io)) {
         IOLog("TVKGPU wake: the chip is cold, putting registers back\n");
         pci->configWrite16(kIOPCIConfigCommand, pci->configRead16(kIOPCIConfigCommand) | 6); // memory and bus master
@@ -1310,7 +1311,7 @@ void TVKGPU::resume() {
         if (posted) IOLog("TVKGPU wake: start-up scripts done\n");
         else IOLog("TVKGPU wake: start-up scripts incomplete\n");
         wakeState.restore(io, wakeSay);
-        cold = true;
+        restored = cold = true;
         woke = true;
     } else if (wakeSwitch && wakeState.saved) {
         TVKRelight::tell(io, TVKRelight::inUse(io)); // it never lost its power
@@ -1320,13 +1321,12 @@ void TVKGPU::resume() {
     }
     if (!parked) {
         // It slept while the chip was not up, or lost: park() left early and there is nothing to bring back. The
-        // registers of a cold chip were still put back above, so the panel and the two flags need their wake too.
-        // Without this the panel stayed dark, the display word stayed at Busy, and a cold that stayed true made the
-        // next start skip its display checks (review 2027-01-01).
-        if (cold) {
+        // registers of a cold chip were still put back above, so the panel needs its step too, once: this runs on
+        // every request. cold stays set until the chip is up again, as the display just brought back need not pass
+        // the full check in safe() and the next start would be refused (review 2027-01-02).
+        if (restored) {
             IOLog("TVKGPU wake: the chip was not running when it slept, lost %u\n", g->s.lost);
             relightPanel();
-            cold = false;
         }
         wakeFull();
         return;
@@ -1952,7 +1952,10 @@ int TVKGPUClient::request(const tvk_hdr *q, size_t n, void *out, size_t m) {
              gpu_request(g, id, q, n, out, m);
     // The chip stops when its last client leaves, and that switches the video engines off. Only a wake loaded them
     // again, so after a logout video submits were refused until the next sleep (review 2027-01-01).
-    if (!wasUp && g->s.up) dev->reloadVideo();
+    if (!wasUp && g->s.up) {
+        dev->cold = false; // up again: from here on the display is checked in full (review 2027-01-02)
+        dev->reloadVideo();
+    }
     // Include quota/handle refusals before gpu_alloc. Under the device lock,
     // count the same unavailable pages as find_run, excluding the full PT.
     if (rc && dev->pressure && q->op == TVK_OP_BUFFER_CREATE) {
