@@ -15,8 +15,9 @@ request_checked(tvk_dev_t dev, const struct tvk_hdr *hdr, void *reply, size_t si
    uint64_t status = UINT64_MAX;
    int ret = tvk_io_call(dev, hdr, reply, size, &status);
    /* Only a well-formed rejection proves that no PUT happened.
-    * Transport errors and backend faults leave publication uncertain. */
-   if (published && (ret || status == TVK_OK || status == TVK_E_DEVICE || status > TVK_E_REBIND))
+    * Transport errors and backend faults leave publication uncertain. The kext's "busy" is a rejection too: it gives it
+    * before it runs the request, while the chip is off for lack of memory (review 2027-01-02). */
+   if (published && (ret ? ret != -EBUSY : status == TVK_OK || status == TVK_E_DEVICE || status > TVK_E_REBIND))
       *published = true;
    if (ret)
       return ret;

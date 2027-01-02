@@ -713,6 +713,12 @@ TEST(test_bad_pushes_and_device_failure_queue_nothing)
    OK(tvk_bo_wait(d, &b, true, true));
    fail_submit = false;
    p.bytes = TVK_MAX_PUSH_BYTES;
+   /* The kext answers busy without running the request (a chip left off for lack of memory), so nothing was sent and
+    * the program keeps its device (review 2027-01-02). */
+   call_error = kIOReturnBusy;
+   assert(tvk_channel_submit_checked(&ch, &p, 1, NULL, 0, &published) == -EBUSY);
+   assert(!published && !submitted);
+   call_error = 0;
    OK(tvk_channel_submit(&ch, &p, 1, NULL, 0));
    assert(last_sequence == 1);
    OK(tvk_channel_submit(&ch, &p, 1, NULL, 0));
