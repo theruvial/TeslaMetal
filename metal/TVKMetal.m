@@ -92,6 +92,7 @@ static dispatch_queue_t submissions,completions;
 static BOOL inlineSubmit; // TVK_INLINE_SUBMIT, inline-submit: a command that is alone is submitted on the thread that commits
 static BOOL earlyFinish;  // TVK_EARLY_FINISH, early-finish: waiters wake after the handlers, not after the recording is freed
 static BOOL chipReads;    // TVK_CHIP_READS, chip-reads: the chip fetches a changed shared picture itself (chipRead)
+static int importMost=TVSlotsSafe; // registrations at once; more only with keepImports, and lowered to what the kernel allows
 static BOOL keepImports;  // TVK_KEEP_IMPORTS, keep-imports: the desktop keeps other programs' pictures registered with the chip (Imports.h)
 static BOOL urgentQueues; // TVK_QUEUE_QOS, queue-qos: both queues ask for user-interactive priority
 static BOOL switchedOn(NSString *dir,const char *variable,NSString *file){
@@ -208,6 +209,7 @@ static BOOL start(void) {
     earlyFinish=switchedOn(dir,"TVK_EARLY_FINISH",@"early-finish");
     chipReads=switchedOn(dir,"TVK_CHIP_READS",@"chip-reads");
     keepImports=desktopProgram()&&switchedOn(dir,"TVK_KEEP_IMPORTS",@"keep-imports");
+    importMost=tvSlotMost(keepImports);
     urgentQueues=switchedOn(dir,"TVK_QUEUE_QOS",@"queue-qos");
     dispatch_queue_attr_t order=DISPATCH_QUEUE_SERIAL;
     if(urgentQueues)order=dispatch_queue_attr_make_with_qos_class(order,QOS_CLASS_USER_INTERACTIVE,0);
@@ -828,7 +830,6 @@ static void reportStores(double elapsed){
 // A live buffer holds a busy slot for its entire lifetime. Only idle
 // IOSurface entries may be evicted. The kernel enforces global quotas.
 static unsigned importRefusals; // by the driver, not by the limits here
-static int importMost=TVSlots;  // lowered to what the kernel turned out to allow
 static VkBuffer importOnce(const void *owner,void *address,size_t bytes,BOOL metal,BOOL kept){
     @synchronized([TVBuffer class]){
         int n=tvSlotFind(imports,owner),act;
@@ -2204,7 +2205,7 @@ enum{ TVPoolQueries=64 };
 @public TVTexture *target,*z; VkImage targets[8]; VkFormat formats[8]; uint32_t alphaMask;
     unsigned unresolved; BOOL lines,usingNormalized;
     TVTexture *attached[8],*snap[8]; // the pass's color textures, and one snapshot texture per index
-    VkRenderingAttachmentInfo passColors[8],passDepth; uint32_t passCount,passKind; // passKind bits: 1 depth, 2 stencil
+    VkRenderingAttachmentInfo passColors[8],passDepth,passStencil; uint32_t passCount,passKind; // passKind bits: 1 depth, 2 stencil
     unsigned resolving; // attachments that have a resolve texture, bits as in `unresolved`
     MTLScissorRect cut; BOOL cutSet; // the covered part of the target a snapshot must copy
     TVBuffer *results; NSMutableArray *pools; NSMutableData *offsets; BOOL counting; // Visibility.inc
@@ -2318,7 +2319,7 @@ SLOTS(Fragment,fragment)
             if(!s){[cmd fail:@"framebuffer fetch: snapshot texture"];return NO;}
             snap[i]=s;
         }
-        [cmd->keep addObject:s];name(cmd,s);
+        [(cmd->inlineData?:cmd->keep) addObject:s];name(cmd,s); // ours, so also kept by a borrowed command
         fetch[i]=s;
     }
     // A count cannot be split across two Vulkan passes.
@@ -2335,11 +2336,14 @@ SLOTS(Fragment,fragment)
     barrier(cmd->cb);
     VkRenderingAttachmentInfo resumed[8];
     for(unsigned i=0;i<8;i++){resumed[i]=passColors[i];resumed[i].loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;}
-    VkRenderingAttachmentInfo deep=passDepth;deep.loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;
+    // Stencil resumes with its own store and resolve, not the depth's (review 2027-01-01): they are two
+    // attachments of the Metal pass even when they are one texture.
+    VkRenderingAttachmentInfo deep=passDepth,stencil=passStencil;
+    deep.loadOp=stencil.loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;
     vkCmdBeginRendering(cmd->cb,&(VkRenderingInfo){.sType=VK_STRUCTURE_TYPE_RENDERING_INFO,
         .renderArea={{0,0},{target->w,target->h}},.layerCount=1,.colorAttachmentCount=passCount,
         .pColorAttachments=resumed,.pDepthAttachment=passKind&1?&deep:NULL,
-        .pStencilAttachment=passKind&2?&deep:NULL});
+        .pStencilAttachment=passKind&2?&stencil:NULL});
     return YES;
 }
 - (void)draw:(MTLPrimitiveType)type start:(NSUInteger)first count:(NSUInteger)n instances:(NSUInteger)instances
@@ -2480,8 +2484,10 @@ SLOTS(Fragment,fragment)
     if(([a isKindOfClass:[TVTexture class]]&&a->scale)||([b isKindOfClass:[TVTexture class]]&&b->scale)){
         [cmd fail:@"texture blit on reduced IOSurface"];return;
     }
+    // One image may be both ends, but not one level and slice of it: those could overlap (review 2027-01-01).
     VALIDATE(region(a,o,n,sl,ss)&&region(b,d,n,dl,ds)&&a->pixel==b->pixel&&
-             a->image!=b->image&&trackSurface(cmd,a,NO)&&trackSurface(cmd,b,YES));
+             (a->image!=b->image||a->level+sl!=b->level+dl||a->slice+ss!=b->slice+ds)&&
+             trackSurface(cmd,a,NO)&&trackSurface(cmd,b,YES));
     [cmd->keep addObject:a];[cmd->keep addObject:b];name(cmd,(TVResource *)a);name(cmd,(TVResource *)b);barrier(cmd->cb);
     NOTE(cmd," image %lux%lu",(unsigned long)n.width,(unsigned long)n.height);
     vkCmdCopyImage(cmd->cb,a->image,VK_IMAGE_LAYOUT_GENERAL,b->image,VK_IMAGE_LAYOUT_GENERAL,1,&(VkImageCopy){
@@ -2570,6 +2576,8 @@ SLOTS(Fragment,fragment)
 // the drawable, the program's reference to the texture, and every command buffer that used it each
 // hold the borrowed object. When all three are out, the frame gets an image of its own, as before.
 - (TVTexture *)drawableImage:(MTLTextureDescriptor *)d{
+    // A program may ask from two threads: without the lock both could be lent the same image (review 2027-01-01).
+    @synchronized(self){
     const char *mode=getenv("TVK_METAL_DRAWABLES");
     BOOL pool=!mode||strcmp(mode,"fresh");
     for(int i=0;i<3;i++)if(ring[i]&&(!pool||ring[i]->w!=d.width||ring[i]->h!=d.height)){ring[i]=nil;lent[i]=nil;}
@@ -2584,6 +2592,7 @@ SLOTS(Fragment,fragment)
     TVTexture *t=lend(ring[slot]);
     lent[slot]=t;
     return t;
+    }
 }
 @end
 CALayer<TVKDrawableLayer> *TVKMetalCreateLayer(id<MTLDevice> d){
@@ -3083,9 +3092,13 @@ static TVTexture *attachment(MTLRenderPassAttachmentDescriptor *a,VkRenderingAtt
         [self fail:recursive?@"recursive commit would block completion":@"command admission timeout"];
         [self settle];
         @synchronized(self){state=MTLCommandBufferStatusError;}
+        // The scheduled handlers run too, and first: a program may count on both (review 2027-01-01). The flag is set
+        // before them, so that one may call waitUntilScheduled.
+        [gate lock];scheduledDone=YES;[gate broadcast];[gate unlock];
 #ifdef TVK_PRESSURE
         inFlightWorker++;
 #endif
+        for(MTLCommandBufferHandler block in scheduled)block(self);
         for(MTLCommandBufferHandler block in handlers)block(self);
 #ifdef TVK_PRESSURE
         inFlightWorker--;

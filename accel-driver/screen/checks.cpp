@@ -17,8 +17,9 @@ static int lit = 1;
 static void setLight(bool on) { lit = on; }
 static uint32_t applied = 9999;
 static void setSlider(uint32_t v) { applied = v; }
-static struct { int tables, none; uint32_t blue; } coloured;
-static void setColour(const uint16_t *t) { if (t) { ++coloured.tables; coloured.blue = t[255 * 4 + 2]; } else ++coloured.none; }
+static struct { int tables, none, unlocked; uint32_t blue; } coloured;
+// The table must be handed over under the driver's one lock, so that it cannot change half way.
+static void setColour(const uint16_t *t) { coloured.unlocked += !IOLockAlloc()->held; if (t) { ++coloured.tables; coloured.blue = t[255 * 4 + 2]; } else ++coloured.none; }
 static void sinkMove(int x, int y, bool visible) { sunk.x = x; sunk.y = y; sunk.visible = visible; }
 
 static IOPCIDevice card; static IOService nub; static OSNumber dependent, head; static OSData edidData;
@@ -62,6 +63,7 @@ extern "C" __declspec(dllexport) int check() {
     g = f; g.width = 1920; CHECK(tvkScreenRefusal(g));
     g = f; g.depth = 16; CHECK(tvkScreenRefusal(g));
     g = f; g.barLength[0] = 0x100000; CHECK(tvkScreenRefusal(g));
+    g = f; g.barLength[0] = TVKS_OFFSET / 2; CHECK(tvkScreenRefusal(g)); // shorter than the console's offset
 
     machine();
     TVKTiming t;
@@ -120,6 +122,7 @@ extern "C" __declspec(dllexport) int check() {
     CHECK(s.setGammaTable(3, 256, 11, warm) == 0 && !coloured.tables);
     CHECK(s.callPlatformFunction(&colourName, false, reinterpret_cast<void *>(&setColour), nullptr, nullptr, nullptr) == 0);
     CHECK(coloured.tables == 1 && coloured.blue == 1023u << 3);
+    CHECK(!coloured.unlocked);
     CHECK(s.setGammaTable(3, 256, 11, black, false) == 0 && coloured.tables == 1 && !coloured.none);
     for (unsigned c = 0; c < 3; ++c) for (unsigned i = 0; i < 256; ++i) warm[c * 256 + i] = uint16_t((i * 257) >> 5);
     CHECK(s.setGammaTable(3, 256, 11, warm) == 0 && coloured.tables == 1 && coloured.none == 1);
@@ -204,9 +207,31 @@ extern "C" __declspec(dllexport) int check() {
     CHECK(s.registerForInterruptType(kIOFBVBLInterruptType, blank, nullptr, nullptr, &ref) == 0 && ref);
     Call *c = &calls[callCount - 1];
     CHECK(c->entered == 1);
-    c->fn(c->arg, nullptr); CHECK(blanks == 1 && c->entered == 2);
-    CHECK(s.setInterruptState(ref, 0) == 0); c->fn(c->arg, nullptr); CHECK(blanks == 1);
+    fire(c); CHECK(blanks == 1 && c->entered == 2);
+    CHECK(s.setInterruptState(ref, 0) == 0); fire(c); CHECK(blanks == 1);
+    c->waiting = false; // on its way already, too late to cancel
     CHECK(s.unregisterInterrupt(ref) == 0); c->fn(c->arg, nullptr); CHECK(c->entered == 3);
+
+    // stop() waits for a vblank that has left the queue but not begun, also when it arms itself again on the way.
+    {
+        static TVKFlight f; static thread_call_t t; static int ran; static bool again;
+        t = thread_call_allocate([](thread_call_param_t, thread_call_param_t) {
+            TVKFlight::Run run(f); ++ran; if (again) { again = false; f.arm(t, 1); } }, nullptr);
+        CHECK(f.finish(t) && f.finish(nullptr) && !slept);      // never armed: nothing to wait for
+        f.arm(t, 1); CHECK(f.finish(t) && !ran && !slept);      // still waiting: taken out, never runs
+        f.arm(t, 1); f.arm(t, 1); CHECK(f.finish(t) && !ran && !slept); // armed twice while queued: one call
+        f.arm(t, 1); t->waiting = false; flying = t; again = true;
+        CHECK(f.finish(t) && ran == 1 && slept == 1 && !t->waiting); // it armed itself: that one is cancelled
+        // One on its way and a second queued behind it: cancelling the second must not forget the first
+        // (review 2027-01-02).
+        ran = slept = 0;
+        f.arm(t, 1); t->waiting = false; flying = t;
+        f.arm(t, 1); CHECK(t->waiting);
+        CHECK(f.finish(t) && ran == 1 && slept == 1 && !t->waiting);
+        slept = 0;
+        f.arm(t, 1); t->waiting = false;                        // one that never ends is not waited for for ever
+        CHECK(!f.finish(t) && slept == 2000);
+    }
 
     // Real sleep, only with tvkscreensleep=1: macOS is allowed to sleep, and a wake reports what the chip lost.
     static NVDA z;
@@ -231,29 +256,31 @@ extern "C" __declspec(dllexport) int check() {
     CHECK(lid.probe(&nub, &score) && lid.start(&nub) && callCount == timers + 1);
     Call *l = &calls[timers];
     CHECK(l->entered == 1 && l->when == 15 && !rootDomain.got);
-    l->fn(l->arg, nullptr); CHECK(rootDomain.got == 1 && rootDomain.last == kIOPMEnableClamshell);
+    fire(l); CHECK(rootDomain.got == 1 && rootDomain.last == kIOPMEnableClamshell);
+    lid.lidSoon(); // the next one
+    l->waiting = false; // on its way already
     const int stopped = cancelled;
     CHECK(lid.setAttribute(kIOPowerStateAttribute, 0) == 0 && cancelled == stopped + 1);
     l->fn(l->arg, nullptr); CHECK(rootDomain.got == 1); // too late to cancel: still nothing
     CHECK(lid.setAttribute(kIOPowerStateAttribute, 1) == 0 && lid.setAttribute(kIOPowerStateAttribute, 2) == 0);
-    CHECK(l->entered == 2); l->fn(l->arg, nullptr); CHECK(rootDomain.got == 2);
+    CHECK(l->entered == 3); fire(l); CHECK(rootDomain.got == 2);
     argLid = 0; argSleep = 0;
 
     // Without tvkvblidle=1 the timer keeps running while macOS has the interrupt off (checked above: entered 3).
     // With it, the timer stops there and starts again with the interrupt.
     argVblIdle = 1; blanks = 0; c->entered = 0;
     CHECK(s.registerForInterruptType(kIOFBVBLInterruptType, blank, nullptr, nullptr, &ref) == 0 && c->entered == 1);
-    c->fn(c->arg, nullptr); CHECK(blanks == 1 && c->entered == 2);
+    fire(c); CHECK(blanks == 1 && c->entered == 2);
     CHECK(s.setInterruptState(ref, 0) == 0 && c->entered == 2);
-    c->fn(c->arg, nullptr); CHECK(blanks == 1 && c->entered == 2);   // stopped: nothing wakes the processor
+    fire(c); CHECK(blanks == 1 && c->entered == 2);   // stopped: nothing wakes the processor
     CHECK(s.setInterruptState(ref, 1) == 0 && c->entered == 3);      // started again
     CHECK(s.setInterruptState(ref, 1) == 0 && c->entered == 3);      // only once
-    c->fn(c->arg, nullptr); CHECK(blanks == 2 && c->entered == 4);
+    fire(c); CHECK(blanks == 2 && c->entered == 4);
     CHECK(s.setInterruptState(ref, 0) == 0 && s.setInterruptState(ref, 1) == 0 && c->entered == 4); // never stopped
-    CHECK(s.setInterruptState(ref, 0) == 0); c->fn(c->arg, nullptr); CHECK(c->entered == 4);
+    CHECK(s.setInterruptState(ref, 0) == 0); fire(c); CHECK(c->entered == 4);
     CHECK(s.unregisterInterrupt(ref) == 0);
     CHECK(s.registerForInterruptType(kIOFBVBLInterruptType, blank, nullptr, nullptr, &ref) == 0 && c->entered == 5);
-    c->fn(c->arg, nullptr); CHECK(blanks == 3 && c->entered == 6);
+    fire(c); CHECK(blanks == 3 && c->entered == 6);
     CHECK(s.unregisterInterrupt(ref) == 0);
     argVblIdle = 0;
     // The gap: macOS switches the interrupt on after the timer call has seen it off.
@@ -265,6 +292,6 @@ extern "C" __declspec(dllexport) int check() {
     const int before = callCount;
     CHECK(!a.start(&s) && callCount == before); // off without tvkscreenask
     argAsk = 120; CHECK(a.start(&s));
-    calls[callCount - 1].fn(&a, nullptr);
+    fire(&calls[callCount - 1]);
     return 0;
 }

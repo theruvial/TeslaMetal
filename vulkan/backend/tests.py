@@ -11,7 +11,7 @@ CORE = HERE.parent / "core"
 TESLA = HERE.parent / "backend"
 BIN = Path(os.environ.get("CLANG_BIN", "C:/Program Files/LLVM/bin"))
 SOURCES = [HERE / "tvk_platform_iokit.c", HERE / "tvk_iokit.c"]
-FLAGS = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-DTVK_FAKE_IOKIT", "-I", CORE, "-I", TESLA]
+FLAGS = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-DTVK_FAKE_IOKIT", "-DTVK_SHADOW_SELECTORS", "-I", CORE, "-I", TESLA]
 
 
 class Backend(unittest.TestCase):

@@ -81,6 +81,10 @@ struct tvk_meta_save {
 static void
 tvk_meta_begin(struct tvk_cmd_buffer *cmd, struct tvk_meta_save *s)
 {
+   /* A blit or a resolve is not a draw of the program's: conditional rendering does not apply to it, as for the
+    * image clears (tvk_cond_pausa). The shaders here draw for real, so without this the chip dropped the whole
+    * copy while a false condition was active (review 2027-01-01, confirmed by reading). */
+   tvk_cond_pausa(cmd, true);
    cmd->reuse.end = 0;
    s->gfx = cmd->gfx;
    s->dyn = cmd->vk.dynamic_graphics_state;
@@ -107,6 +111,7 @@ tvk_meta_end(struct tvk_cmd_buffer *cmd, struct tvk_meta_save *s)
    cmd->vk.dynamic_graphics_state.ms.sample_locations = &cmd->dyn_sl;
    BITSET_ONES(cmd->vk.dynamic_graphics_state.dirty);
    cmd->gfx.dirty = ~0u;
+   tvk_cond_pausa(cmd, false);
 }
 
 void

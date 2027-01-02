@@ -264,6 +264,24 @@ static void a_resumed_video_channel_binds_on_mesas_subchannels(void) {
     CHECK(p[8] == ((1u << 18) | (6u << 13)) && p[9] == 0xbeef85b2);
 }
 
+/* Several names for one engine are allowed on a channel. Binding each one ran past the 128 bytes kept for the
+ * bindings, and the fence commands then overwrote what did not fit. */
+static void many_video_names_stay_in_the_room_ahead_of_the_fence(void) {
+    static const struct tvk_engine_object many[6] = {
+        { 0xbeef85b1, TVK_CLASS_MSVLD }, { 0xbeef85c1, TVK_CLASS_MSVLD }, { 0xbeef85c2, TVK_CLASS_MSVLD },
+        { 0xbeef85c3, TVK_CLASS_MSVLD }, { 0xbeef85b2, TVK_CLASS_MSPDEC }, { 0xbeef85b3, TVK_CLASS_MSPPP },
+    };
+    running(1);
+    CHECK(open_channel(many, 6) == 0);
+    g.first = 2;
+    CHECK(submit() == 0);
+    const uint32_t *p = &WORD(GPU_PUSH);
+    CHECK(p[1] == 0xbeef85b1); /* the first name of each engine, once */
+    CHECK(p[9] == 0xbeef85b2);
+    CHECK(p[18] == 0xbeef85b3);
+    CHECK(p[25] == 0 && p[31] == 0); /* nothing after the third engine */
+}
+
 static void video_work_needs_the_engines_on(void) {
     running(0);
     CHECK(open_channel(video_objects, 3) == 0);
@@ -320,6 +338,17 @@ static void video_cannot_be_switched_off_under_a_running_batch(void) {
     CHECK(gpu_video_stop(&g) != 0 && g.video_mc);
 }
 
+static void a_recoverable_fault_in_a_video_batch_reaches_the_reset(void) {
+    running(1); g.recover = 1;
+    CHECK(open_channel(video_objects, 3) == 0);
+    CHECK(submit() == 0);
+    reg[0x400100 / 4] = 0x200000; reg[0x400108 / 4] = 0x40; /* a memory trap, which gpu_poll recovers from */
+    gpu_poll(&g);
+    /* The engines no longer stand in the way of the reset. This register model does not hold all the state the
+     * reset itself checks, so whether it then succeeds is the sharing test's subject, not this one's. */
+    CHECK(g.s.reason == 0x400100 && !g.video_mc);
+}
+
 int main(void) {
     a_video_channel_binds_three_engines();
     video_and_graphics_do_not_mix_on_a_channel();
@@ -327,11 +356,13 @@ int main(void) {
     stopping_a_video_channel_kicks_each_engine_out();
     the_engines_memory_survives_a_switch_between_programs();
     a_resumed_video_channel_binds_on_mesas_subchannels();
+    many_video_names_stay_in_the_room_ahead_of_the_fence();
     video_work_needs_the_engines_on();
     a_translation_flush_reaches_the_video_engines();
     a_batch_is_not_done_while_an_engine_is_busy();
     a_hung_engine_costs_an_app_only_its_video();
     video_cannot_be_switched_off_under_a_running_batch();
+    a_recoverable_fault_in_a_video_batch_reaches_the_reset();
     a_hung_engine_that_stalls_the_queue_goes_to_the_reset_path();
     graphics_shutdown_turns_video_off_first();
     recovery_turns_video_off_before_it_checks_the_chip();

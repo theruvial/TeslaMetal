@@ -161,7 +161,9 @@ tvk_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
    VK_FROM_HANDLE(tvk_device, dev, device);
 
    const struct tvk_format *fmt = tvk_format(pCreateInfo->format);
+   /* A storage image of a 16 byte format wider than 4096 overflows its pitch field (tvk_format.c, review 2027-01-02). */
    if (!fmt || pCreateInfo->mipLevels > TVK_MAX_MIP ||
+       (fmt->bpp == 16 && !fmt->blk && (pCreateInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT) && pCreateInfo->extent.width > 4096) ||
        (pCreateInfo->samples != VK_SAMPLE_COUNT_1_BIT &&
         (pCreateInfo->samples != VK_SAMPLE_COUNT_4_BIT || pCreateInfo->mipLevels > 1 ||
          pCreateInfo->imageType != VK_IMAGE_TYPE_2D || pCreateInfo->tiling != VK_IMAGE_TILING_OPTIMAL)))
@@ -321,19 +323,32 @@ tvk_GetDeviceImageSubresourceLayoutKHR(VkDevice device, const VkDeviceImageSubre
 VKAPI_ATTR VkResult VKAPI_CALL
 tvk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount, const VkBindImageMemoryInfo *pBindInfos)
 {
+   VK_FROM_HANDLE(tvk_device, dev, device);
+   VkResult result = VK_SUCCESS;
    for (uint32_t i = 0; i < bindInfoCount; i++) {
       VK_FROM_HANDLE(tvk_device_memory, mem, pBindInfos[i].memory);
       VK_FROM_HANDLE(tvk_image, img, pBindInfos[i].image);
+      const VkBindMemoryStatusKHR *status =
+         vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS_KHR);
+
+      /* No memory handle: the program wants a swapchain's memory (VkBindImageMemorySwapchainInfoKHR). An image of
+       * ours is not laid out like a swapchain's picture (tvk_CreateImage does not read VkImageSwapchainCreateInfoKHR),
+       * so this one is refused and the others go on. NULL was read here before (review 2027-01-01). */
+      if (!mem) {
+         VkResult r = vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "binding an image to a swapchain's memory is not supported");
+         if (status && status->pResult)
+            *status->pResult = r;
+         result = r;
+         continue;
+      }
 
       img->mem = mem;
       img->addr = mem->bo.offset + pBindInfos[i].memoryOffset;
 
-      const VkBindMemoryStatusKHR *status =
-         vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS_KHR);
       if (status && status->pResult)
          *status->pResult = VK_SUCCESS;
    }
-   return VK_SUCCESS;
+   return result;
 }
 
 /* ---- Tablas de texturas y samplers ---- */
@@ -357,6 +372,13 @@ tvk_txc_alloc(struct tvk_device *dev, bool tsc, const uint32_t words[8])
       uint32_t *dst = (uint32_t *)((char *)dev->txc.map + (tsc ? TVK_TSC_OFFSET : 0) + id * 32);
       memcpy(dst, words, 32);
       __atomic_store_n(&dev->txc_dirty, 1, __ATOMIC_SEQ_CST);   /* after the words, never before */
+   }
+   if (!id) {
+      /* More samplers are advertised than the table holds, and some callers go on with another entry: say so.
+       * A few lines per process are enough (review 2027-01-02). */
+      static unsigned told;
+      if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 4)
+         tvk_report("tvk: the %s table is full (%u entries)", tsc ? "sampler" : "texture", TVK_TIC_COUNT - 1);
    }
    return id;
 }
@@ -666,6 +688,7 @@ tvk_sampler_tsc_borde(struct tvk_device *dev, uint16_t tsc, uint16_t clave)
    if (!clave || !tsc)
       return tsc;
    uint16_t id = tsc;
+   bool ninth = false;
    simple_mtx_lock(&dev->txc_lock);
    struct tvk_sampler *smp = dev->tsc_smp[tsc];
    if (smp && smp->borde) {
@@ -697,9 +720,17 @@ tvk_sampler_tsc_borde(struct tvk_device *dev, uint16_t tsc, uint16_t clave)
             tvk_txc_free(dev, true, n);
             return tsc;
          }
+      } else {
+         ninth = true;
       }
    }
    simple_mtx_unlock(&dev->txc_lock);
+   if (ninth) {
+      /* the view gets the sampler's own entry, with its border unswizzled: wrong, so say so (review 2027-01-02) */
+      static unsigned told;
+      if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 4)
+         tvk_report("tvk: a sampler needs a ninth border colour variant, 8 are kept: the border colour is wrong");
+   }
    return id;
 }
 

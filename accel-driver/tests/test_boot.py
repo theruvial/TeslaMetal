@@ -268,6 +268,27 @@ class Boot(unittest.TestCase):
         self.assertEqual([self.dll.readBad(b, len(b)) for b in (b"\1", b"\7", b"", b"\1\1")], [1, 7, 0, 0])
         self.assertEqual([getattr(self.dll, "raise")(n) for n in (0, 1, 254, 255)], [1, 2, 255, 255])
 
+    def test_stopping_leaves_no_boot_timer_and_a_cancelled_one_writes_no_count(self):
+        self.boot(bad=1)
+        self.dll.server(88) # arms the one-minute clock
+        self.assertEqual(self.dll.stopTimers(), 1)
+        self.dll.wait(100)
+        self.assertEqual(self.dll.count(), 2)
+        self.boot()
+        self.dll.server(88)
+        self.dll.wait(61) # the clock ran and armed the later sync
+        self.assertEqual(self.dll.stopTimers(), 1)
+        self.dll.wait(17*60)
+        self.assertEqual(self.log().count("bad=0"), 1)
+        self.boot(word=False, run=False, bad=1)
+        self.dll.server(88)
+        self.dll.thread() # takes the count back itself, not through the timer
+        self.assertEqual(self.dll.stopTimers(), 1)
+        self.boot(word=False, bad=1)
+        self.dll.server(88) # the timer takes it back
+        self.dll.wait(1)
+        self.assertEqual((self.dll.count(), self.dll.stopTimers()), (1, 1))
+
     # ---- what the PC can only read ----
     def test_start_prepares_before_the_service_is_registered_and_window_server_waits_before_it_is_judged(self):
         boot = body("kext/TVKAccel.cpp", "bool start(IOService *provider) override")

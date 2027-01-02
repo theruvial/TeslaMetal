@@ -78,7 +78,10 @@ using thread_call_param_t = void *;
 struct Call { void (*f)(void *, void *); void *a; uint64_t when; }; using thread_call_t = Call *;
 static Call calls[3]; static unsigned callCount;
 static thread_call_t thread_call_allocate(void (*f)(void *, void *), void *a) { calls[callCount] = {f, a, 0}; return &calls[callCount++]; }
-static void thread_call_enter_delayed(thread_call_t c, uint64_t when) { c->when = when; }
+// A `when` of 0 is a call that is not queued. Both answer as xnu does: whether it was.
+static bool thread_call_enter_delayed(thread_call_t c, uint64_t when) { const bool was = c->when; c->when = when; return was; }
+static bool thread_call_cancel(thread_call_t c) { const bool was = c->when; c->when = 0; return was; }
+#include "screen/Flight.h"
 using thread_t = void *; using wait_result_t = int;
 static void (*threadBody)(void *, wait_result_t); static void *threadArg;
 static int kernel_thread_start(void (*f)(void *, wait_result_t), void *a, thread_t *) { threadBody = f; threadArg = a; return 0; }
@@ -144,6 +147,12 @@ EXPORT void wait(int seconds) {
 EXPORT void dies(int pid) { dead = pid; }
 EXPORT void byHand(int on) { a->desktop = on; }
 EXPORT void stopping() { a->bootStop(); }
+// What TVKAccel::stop does with the three timers. 1: none was left due or running.
+EXPORT int stopTimers() {
+    const bool good = a->goodFlight.finish(a->goodCall), sync = a->syncFlight.finish(a->syncCall),
+               undo = a->undoFlight.finish(a->undoCall);
+    return good && sync && undo;
+}
 EXPORT int count() { return nvram; }
 EXPORT int noSleep() { return tvkDirect; }
 EXPORT int ms() { return int(now / 1000000); }

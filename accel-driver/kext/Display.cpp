@@ -6,6 +6,7 @@
 // (nvrm-accel.cpp:1491 at 9b26f256, 2026-12-18). SPDX-License-Identifier: GPL-3.0-only
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <kern/thread_call.h>
 #include <kern/clock.h>
@@ -256,15 +257,18 @@ void tvkPointerConnect(bool on) {
     const OSSymbol *light = OSSymbol::withCString("TVKPanelPower");
     if (!light) return;
     if (!on) tvkPanelPower(true); // nobody could turn it on again later
-    const IOReturn p = tvkScreen->callPlatformFunction(light, false, on && panelCall ? reinterpret_cast<void *>(&tvkPanelPower) : nullptr, nullptr, nullptr, nullptr);
+    // Only with the display registers open (tvkflip=1). Without them panelWork writes nothing: the light was
+    // taken over and then never switched, and the slider moved with no effect (review 2027-01-01).
+    const bool can = on && panelCall && screenSwitch.bar;
+    const IOReturn p = tvkScreen->callPlatformFunction(light, false, can ? reinterpret_cast<void *>(&tvkPanelPower) : nullptr, nullptr, nullptr, nullptr);
     light->release();
     // And its brightness (2026-12-31). A screen driver without tvkbright=1 answers "unsupported".
     if (const OSSymbol *level = OSSymbol::withCString("TVKPanelLevel")) {
-        tvkScreen->callPlatformFunction(level, false, on && panelCall ? reinterpret_cast<void *>(&tvkPanelBrightness) : nullptr,
+        tvkScreen->callPlatformFunction(level, false, can ? reinterpret_cast<void *>(&tvkPanelBrightness) : nullptr,
                                         nullptr, nullptr, nullptr);
         level->release();
     }
-    IOLog("TVKAccel panel: light follows macOS %d (0x%x)\n", on && panelCall, p);
+    IOLog("TVKAccel panel: light follows macOS %d (0x%x)\n", can, p);
 }
 // The processor's own picture is going to the panel: there is no clean copy to repaint the pointer from.
 static void panelTaken() {
@@ -1377,6 +1381,8 @@ bool TVKDisplayPipe::init(IOGraphicsAccelerator2 *accel, IOAccelDisplayMachine *
     if (!at) { tvkScanService = accel; tvkFirstPipe = this; }
     TVKSTEP("pipe init: calling IOAccelLegacyDisplayPipe::init");
     bool ok = IOAccelLegacyDisplayPipe::init(accel, machine, fb, at);
+    // A refused pipe goes away: nothing may reach it through this pointer (review 2027-01-01).
+    if (!ok && tvkFirstPipe == this) tvkFirstPipe = nullptr;
     if (ok && !at) {
         tvkScreen = fb;
         if (tvkPipeLevel == 2 && frames.worker) thread_call_enter(frames.worker);
@@ -1393,7 +1399,9 @@ IOAccelMemory *TVKDisplayPipe::initFramebufferResource(unsigned int at, IOAccelR
     // nullptr is the family's own default: it gets no memory object for the
     // screen. The swap worker copies the locked picture.
     tvkStartSee();
-    if ((!scanning() && !__atomic_load_n(&tvkGive, __ATOMIC_ACQUIRE)) || at || index || !resource) {
+    // frames.lock exists only at tvkaccelpipe=2 (tvkFramesStart). Since tvkGive defaults to 1 the first test no longer
+    // stops level 1, and IOLockLock(nullptr) is a panic (review 2027-01-01).
+    if ((!scanning() && !__atomic_load_n(&tvkGive, __ATOMIC_ACQUIRE)) || at || index || !resource || !frames.lock) {
         PIPELOG("framebuffer resource %u asked for, none given", at);
         return nullptr;
     }

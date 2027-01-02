@@ -18,7 +18,10 @@ static BOOL beginPass(TVCommand *c,TVRender *e,MTLRenderPassDescriptor *d){
         if(i>=limits.maxColorAttachments||!t||t->aspect!=VK_IMAGE_ASPECT_COLOR_BIT)return NO;
         if(!e->target)e->target=t;
         if(t->w!=e->target->w||t->h!=e->target->h||t->samples!=e->target->samples)return NO;
-        for(unsigned j=0;j<i;j++)if(e->targets[j]==t->image)return NO;
+        // Refused only for the same picture twice: other slices and levels of one image are pictures of their own
+        // (review 2027-01-01).
+        for(unsigned j=0;j<i;j++)
+            if(e->targets[j]==t->image&&e->attached[j]->level==t->level&&e->attached[j]->slice==t->slice)return NO;
         if(!trackSurface(c,t,a.storeAction!=MTLStoreActionDontCare))return NO;
         if(t->backing&&a.storeAction==MTLStoreActionDontCare){
             TVTexture *root=t;
@@ -80,7 +83,7 @@ static BOOL beginPass(TVCommand *c,TVRender *e,MTLRenderPassDescriptor *d){
         if(d.stencilAttachment.resolveTexture)e->resolving|=512;
         if(stencilInto){[(c->inlineData?:c->keep) addObject:stencilInto];name(c,stencilInto);}
         stencil.clearValue.depthStencil.stencil=d.stencilAttachment.clearStencil&255;
-        if(!both)e->passDepth=stencil;
+        e->passStencil=stencil;
         e->passKind|=2;
     }
     if(!e->target)return NO;

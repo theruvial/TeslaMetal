@@ -196,6 +196,10 @@ static uint32_t prefix(struct gpu *g, uint32_t slot)
         if (e >= 0) {
             /* nv98_video.c: bind, then every memory handle is the VM object. */
             const struct gpu_video_unit *u = gpu_video_units + e;
+            /* A second name for the same engine. One binding each fits in SKIP, eight objects' worth did not
+             * (review 2027-01-01). */
+            if (seen & 1u << u->sub) continue;
+            seen |= 1u << u->sub;
             st(g, at, SET(u->sub, 0u, 1u));
             st(g, at + 4, o->handle);
             st(g, at + 8, SET(u->sub, 0x180u, u->dmas));
@@ -345,6 +349,10 @@ int gpu_poll(struct gpu *g)
             (!hang && !recoverable(g)) ||
             (g->resets >= 3 && now - g->reset_time[slot] < 60000000000ull))
             return -1;
+        /* gpu_restart starts by stopping the video engines, and gpu_video_stop refuses while a batch of a video
+         * channel is pending, which it always is here. So a fault that was meant to be recovered never was. The
+         * batch is given up anyway: switch the engines off as the hang path does (review 2027-01-01). */
+        if (g->video_mc && gpu_video_bound(g)) gpu_video_kill(g);
         if (gpu_restart(g, g->ref)) {
             g->reset_failed = 1; /* never retry a partial reset */
             g->pending = seq;

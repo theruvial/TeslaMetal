@@ -40,6 +40,7 @@ gid_t getegid(void);
 int setuid(uid_t);
 long sysconf(int);
 unsigned sleep(unsigned);
+unsigned alarm(unsigned);
 int usleep(useconds_t);
 int access(const char *, int);
 int unlink(const char *);

@@ -353,7 +353,7 @@ static int planes_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
 // visible through the view. The second completion must see stored BGRA bytes.
 static int desktop_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
 {
-    if (![d supportsTextureSampleCount:1] || [d supportsTextureSampleCount:4] ||
+    if (![d supportsTextureSampleCount:1] || ![d supportsTextureSampleCount:4] || [d supportsTextureSampleCount:2] ||
         ![d newSharedEvent] || ![d newFence] || [d newHeapWithDescriptor:[MTLHeapDescriptor new]]) return 0;
     NSDictionary *props=@{(__bridge NSString *)kIOSurfaceWidth:@8,
         (__bridge NSString *)kIOSurfaceHeight:@4, (__bridge NSString *)kIOSurfaceBytesPerElement:@4,
@@ -894,21 +894,40 @@ int main(int argc,char **argv)
         }
         const char *names[]={"device","buffer_copy","clear","triangle","cube","texture","blend"};
         enum probe last=BLEND;
-        if (argc>1) {
+        /* "all": every probe, and one that fails does not stop the rest. Without an argument only the seven
+         * below "names" run, so the others ran only when somebody named them (review 2027-01-01). */
+        const int all=argc==2 && !strcmp(argv[1],"all");
+        int failed=0;
+        if (argc>1 && !all) {
             for (last=DEVICE;last<=BLEND && strcmp(argv[1],names[last]);last++) {}
             if (argc>2 || last>BLEND) {
-                fprintf(stderr,"usage: tvk-metal-tests [small_buffers|compute_images|compute_spread|compute_sample|compute_tail|compute_api|compute_groups|compute_threads|compute_indirect|constants|planes|device|nocopy|nocopy_draw|buffer_copy|clear|triangle|cube|texture|blend|desktop|flight|heaps|events|commands|passes|blits|views|faces|alpha|stencil|samplers|formats]\n");
+                fprintf(stderr,"usage: tvk-metal-tests [all|small_buffers|compute_images|compute_spread|compute_sample|compute_tail|compute_api|compute_groups|compute_threads|compute_indirect|constants|planes|device|nocopy|nocopy_draw|buffer_copy|clear|triangle|cube|texture|blend|desktop|flight|heaps|events|commands|passes|blits|views|faces|alpha|stencil|samplers|formats]\n");
                 return 2;
             }
         }
         id<MTLDevice> d=TVKMetalCreateDevice();
         id<MTLCommandQueue> q=[d newCommandQueue];
+        if (all) {
+            const struct {const char *name;int (*run)(id<MTLDevice>,id<MTLCommandQueue>);} more[]={
+                {"planes",planes_probe},{"desktop",desktop_probe}};
+            for(unsigned i=0;i<sizeof extra/sizeof *extra+sizeof more/sizeof *more;i++) @autoreleasepool {
+                const unsigned n=sizeof extra/sizeof *extra;
+                int ok=d && (i<n?extra[i].run:more[i-n].run)(d,q);
+                printf("{\"test\":\"%s\",\"pass\":%s}\n",i<n?extra[i].name:more[i-n].name,ok?"true":"false");
+                fflush(stdout);
+                failed|=!ok;
+            }
+            int ok=d && flight_probe(d);
+            printf("{\"test\":\"flight\",\"pass\":%s}\n",ok?"true":"false");
+            failed|=!ok;
+        }
         for (enum probe k=DEVICE;k<=last;k++) @autoreleasepool {
             int ok=k==DEVICE ? d && d.name && q : k==COPY ? copy_probe(d,q) : pixels(d,q,k);
             printf("{\"test\":\"%s\",\"pass\":%s}\n",names[k],ok?"true":"false");
             fflush(stdout);
-            if (!ok) return 1;
+            failed|=!ok;
+            if (!ok && !all) return 1;
         }
+        return failed;
     }
-    return 0;
 }

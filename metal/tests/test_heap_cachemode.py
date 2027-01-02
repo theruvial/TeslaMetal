@@ -9,14 +9,12 @@ RAM (every resource answers MTLCPUCacheModeDefaultCache):
      bits, so heapBufferSizeAndAlignWithLength:options: answers {0,0} and
      heap allocations return nil for the same hint (HeapAllocation.inc).
 
-The behavioural table at the end uses the public MTLResourceOptions bit
-layout (Apple's public MTLResource.h: CPUCacheMode in bits 0-3,
-StorageMode in bits 4-7, HazardTracking in bits 8-9;
-MTLCPUCacheModeWriteCombined = 1, MTLStorageModeShared = 2).
+The table at the end compiles the real heapOptions (clang and lld-link from
+CLANG_BIN or PATH) and asks it about the public MTLResourceOptions bit layout.
 
 Usage: test_heap_cachemode.py <project-root>
 Exit 0 = PASS, 1 = FAIL (fails on the older code)."""
-import pathlib, re, sys
+import _ctypes, ctypes, os, pathlib, re, shutil, subprocess, sys, tempfile
 
 root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".")
 tvk = (root / "metal/TVKMetal.m").read_text(errors="replace")
@@ -59,19 +57,40 @@ else:
     print("FAIL: heapOptions allowed-mask changed shape unexpectedly")
     bad += 1
 
-# --- Behavioural table (public constants) ------------------------------------
-CPU_CACHE_MASK, STORAGE_MASK, HAZARD_MASK = 0xF, 0xF0, 0x300
-WRITE_COMBINED, SHARED = 1, 2 << 4
-old_allowed = STORAGE_MASK | HAZARD_MASK
-new_allowed = old_allowed | CPU_CACHE_MASK
-opts = SHARED | WRITE_COMBINED
-old_ok = not (opts & ~old_allowed)
-new_ok = not (opts & ~new_allowed)
-print(f"options Shared|WriteCombined = 0x{opts:03x}: live heapOptions -> "
-      f"{'accept' if old_ok else 'REFUSE'}; patched -> {'accept' if new_ok else 'REFUSE'}")
-if old_ok or not new_ok:
-    print("FAIL: behavioural table does not show the expected change")
-    bad += 1
+# --- The real heapOptions, compiled and asked -------------------------------
+# Until 2027-01-01 this part only did arithmetic on its own constants and could not fail.
+# CPUCacheMode is bits 0-3 (WriteCombined 1), StorageMode bits 4-7 (Shared 0, Managed 1,
+# Private 2, Memoryless 3), HazardTracking bits 8-9.
+TABLE = [
+    (0x000, 1, "Shared"),
+    (0x001, 1, "Shared|WriteCombined"),
+    (0x121, 1, "Private|WriteCombined|Untracked"),
+    (0x010, 0, "Managed"),
+    (0x030, 0, "Memoryless"),
+    (0x400, 0, "an unknown bit"),
+]
+source = """
+typedef unsigned long long NSUInteger; typedef NSUInteger MTLResourceOptions; typedef int BOOL;
+enum { MTLResourceCPUCacheModeMask = 0xF, MTLResourceStorageModeMask = 0xF0,
+       MTLResourceHazardTrackingModeMask = 0x300, MTLResourceStorageModeShared = 0,
+       MTLResourceStorageModePrivate = 0x20 };
+""" + re.search(r"static BOOL heapOptions\(MTLResourceOptions o\)\{.*?\n\}", heap, re.S).group(0) + """
+__declspec(dllexport) int ask(unsigned o) { return heapOptions(o); }
+"""
+folder = os.environ.get("CLANG_BIN")
+clang, link = (shutil.which(name, path=folder or None) for name in ("clang", "lld-link"))
+if not (clang and link):
+    sys.exit("FAIL: heapOptions NOT CHECKED, no clang and lld-link: set CLANG_BIN")
+with tempfile.TemporaryDirectory() as td:
+    pathlib.Path(td, "h.c").write_text(source)
+    subprocess.run([clang, "-ffreestanding", "-c", "h.c", "-o", "h.obj"], cwd=td, check=True)
+    subprocess.run([link, "/dll", "/noentry", "/nodefaultlib", "/out:h.dll", "h.obj"], cwd=td, check=True)
+    dll = ctypes.CDLL(str(pathlib.Path(td, "h.dll")))
+    for options, want, what in TABLE:
+        got = dll.ask(options)
+        bad += got != want
+        print(f"{'OK' if got == want else 'FAIL'}: heapOptions({what}) = {got}, expected {want}")
+    _ctypes.FreeLibrary(dll._handle)
 
 print("FAIL" if bad else "PASS")
 sys.exit(1 if bad else 0)

@@ -35,6 +35,7 @@ __private_extern__ kmod_stop_func_t *_antimain = nullptr;
 #include "../kext/Pointer.h"
 #include "Bright.h"
 #include "VblIdle.h"
+#include "Flight.h"
 #include "../kext/Colour.h"
 
 #define SAY(fmt, ...) IOLog("TVKScreen: " fmt "\n", ##__VA_ARGS__)
@@ -97,6 +98,7 @@ class NVDA : public IOFramebuffer {
     void *vblRef = nullptr;
     int vblEnabled = 0;
     thread_call_t vblTimer = nullptr;
+    TVKFlight vblFlight, lidFlight;
     uint64_t vblNext = 0;
     TVKVblIdle vblIdle;
 
@@ -184,11 +186,12 @@ public:
         uint64_t period, now = mach_absolute_time();
         nanoseconds_to_absolutetime(timed ? (1000000000ull << 16) / timing.refresh : 16666667ull, &period);
         vblNext = vblNext && vblNext + period > now ? vblNext + period : now + period;
-        thread_call_enter_delayed(vblTimer, vblNext);
+        vblFlight.arm(vblTimer, vblNext);
     }
     // macOS ignores the lid until the display code sends this, 15 s after a start or a wake. IOGraphics never does on
     // the test Mac ("clamshell ... disabled 1", 2026-12-31 11:32), and it switches the lid off again before each sleep.
     static void lidFire(thread_call_param_t me, thread_call_param_t) {
+        TVKFlight::Run run(static_cast<NVDA *>(me)->lidFlight);
         if (static_cast<NVDA *>(me)->power == 0) return; // asleep again: the next wake sends it
         IOPMrootDomain *root = IOService::getPMRootDomain();
         const IOReturn r = root ? root->receivePowerNotification(kIOPMEnableClamshell) : kIOReturnNotFound;
@@ -198,10 +201,11 @@ public:
         if (!lidTimer) return;
         uint64_t when;
         clock_interval_to_deadline(15, kSecondScale, &when);
-        thread_call_enter_delayed(lidTimer, when);
+        lidFlight.arm(lidTimer, when);
     }
     static void vblFire(thread_call_param_t me, thread_call_param_t) {
         NVDA *s = static_cast<NVDA *>(me);
+        TVKFlight::Run run(s->vblFlight);
         IOFBInterruptProc proc = __atomic_load_n(&s->vblProc, __ATOMIC_ACQUIRE);
         if (!proc) return;
         if (__atomic_load_n(&s->vblEnabled, __ATOMIC_SEQ_CST)) proc(s->vblTarget, s->vblRef);
@@ -288,7 +292,10 @@ public:
 
     void stop(IOService *provider) override {
         unregisterInterrupt(&vblProc);
-        if (lidTimer) thread_call_cancel(lidTimer);
+        // Wait for a call that is running: both read this object, which is going away (review 2027-01-01).
+        // unregisterInterrupt itself does not wait: its callers were not checked for what they hold.
+        const bool lidDone = lidFlight.finish(lidTimer), vblDone = vblFlight.finish(vblTimer);
+        if (!lidDone || !vblDone) SAY("stopping with a timer still running: lid %d, vblank %d", !lidDone, !vblDone);
         if (window) window->release();
         window = nullptr;
         if (brightness) { brightness->write(nullptr); brightness->detach(this); brightness->release(); brightness = nullptr; }
@@ -338,7 +345,7 @@ public:
         tvkPowerEvents(power, to, events);
         const bool waking = power == 0;
         power = to;
-        if (to == 0 && lidTimer) thread_call_cancel(lidTimer);
+        if (to == 0) lidFlight.cancel(lidTimer);
         if (waking && to) lidSoon();
         if (waking || to == 0) sleepRecord(waking); // before the light goes off, and as soon as we are back
         for (TVKPowerEvent e : events) {
@@ -367,7 +374,11 @@ public:
         }
         if (name && name->isEqualTo("TVKColourSink")) {
             __atomic_store_n(&colourSink, reinterpret_cast<void (*)(const uint16_t *)>(a), __ATOMIC_RELEASE);
-            handColour(); // the tables came before the accelerator did
+            // The tables came before the accelerator did. Under the lock, so that a new table cannot change this one half
+            // way to the chip (review 2027-01-01).
+            if (gammaLock) IOLockLock(gammaLock);
+            handColour();
+            if (gammaLock) IOLockUnlock(gammaLock);
             return kIOReturnSuccess;
         }
         if (!name || !name->isEqualTo("TVKPointerSink")) return IOFramebuffer::callPlatformFunction(name, wait, a, b, c, d);
@@ -565,7 +576,7 @@ public:
         if (ref == &connectProc) return kIOReturnSuccess;
         if (ref != &vblProc) return kIOReturnBadArgument;
         __atomic_store_n(&vblProc, static_cast<IOFBInterruptProc>(nullptr), __ATOMIC_RELEASE);
-        if (vblTimer) thread_call_cancel(vblTimer); // kept allocated: a running call may still hold it
+        vblFlight.cancel(vblTimer); // kept allocated: a running call may still hold it
         vblIdle.end();
         return kIOReturnSuccess;
     }
@@ -584,8 +595,10 @@ OSDefineMetaClassAndStructors(NVDA, IOFramebuffer)
 class TVKScreenAsk : public IOService {
     OSDeclareDefaultStructors(TVKScreenAsk)
     thread_call_t later = nullptr;
+    TVKFlight flight;
     static void ask(thread_call_param_t p, thread_call_param_t) {
         TVKScreenAsk *s = static_cast<TVKScreenAsk *>(p);
+        TVKFlight::Run run(s->flight);
         IOFramebuffer *fb = OSDynamicCast(IOFramebuffer, s->getProvider());
         if (!fb) return;
         const char *n = fb->getName();
@@ -638,8 +651,13 @@ public:
         SAY("ask %s: in %d s", provider->getName(), seconds);
         uint64_t when;
         clock_interval_to_deadline(uint32_t(seconds), kSecondScale, &when);
-        thread_call_enter_delayed(later, when);
+        flight.arm(later, when);
         return true;
+    }
+    // The delayed question reads this object and its provider: it must not run after either is gone.
+    void stop(IOService *provider) override {
+        if (later && flight.finish(later)) { thread_call_free(later); later = nullptr; }
+        IOService::stop(provider);
     }
 };
 OSDefineMetaClassAndStructors(TVKScreenAsk, IOService)

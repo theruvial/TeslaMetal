@@ -48,6 +48,14 @@ cmp "$kc" "$backup/original.kc"
 stage=$backup/stage
 mkdir "$stage"
 ids=(-b org.thea.TVKGPU)
+# Every other org.thea kext in today's collection (the screen driver), so the rebuild does not drop it without a
+# word. Before this the list held only the two names below, and an install or a removal took TVKScreen out of the
+# collection: the next start had no screen driver (review 2027-01-01).
+ours() { kmutil inspect -A "$1" | awk '{for(i=1;i<=NF;i++) if(index($i,"org.thea.")==1) print $i}' | sort -u; }
+now=$(ours "$kc")
+others=$(grep -vxF -e org.thea.TVKGPU -e org.thea.TVKAccel <<<"$now" || true)
+for id in $others; do ids+=(-b "$id"); done
+[[ -z $others ]] || echo "Keeping $(echo $others)"
 if [[ $action == install ]]; then
     [[ -f build/complete && ! -L build ]]
     pair build/TVKAccel.kext build/TVKAccelMetal.bundle
@@ -110,6 +118,7 @@ kmutil inspect -A "$backup/new.kc" | awk -v gpu="$version" -v action="$action" '
         if ($i=="org.thea.TVKAccel") { a++; av=$(i+1) }
     }}
     END { exit !(g==1 && gv==gpu && (action=="install" ? a==1 && av=="1.0.0" : a==0)) }'
+[[ $(ours "$backup/new.kc" | grep -vxF -e org.thea.TVKGPU -e org.thea.TVKAccel) == "$others" ]]
 chown root:wheel "$backup/new.kc"
 chmod 744 "$backup/new.kc"
 mv -f "$backup/new.kc" "$kc"

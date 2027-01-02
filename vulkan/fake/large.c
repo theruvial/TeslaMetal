@@ -43,6 +43,10 @@ static uint32_t *tvk_cmd_space(struct tvk_cmd_buffer *c,unsigned n) {
    assert(c->cmds.n<=ARRAY_N(c->cmds.data));
    return c->cmds.data+c->cmds.n-n;
 }
+#include "../driver/tvk_borrow.h"
+#include "../driver/tvk_inside.h"
+/* The locks are empty here, so tvk_bo_borrow and tvk_bo_return do not use their device. */
+#pragma clang diagnostic ignored "-Wunused-parameter"
 #include "submit.inc"
 /* As in checks/sync.c, model the Mesa loss sink. No external waits or signals. */
 #define VK_TIMEOUT 2
@@ -125,7 +129,8 @@ void test_large_draws_preserve_fifo_order(void) {
    assert(!tvk_bo_new(d.fd,1280*800*4,4096,TVK_DOMAIN_VRAM,0,0,&target));
    assert(!tvk_bo_new(d.fd,16384,4096,TVK_DOMAIN_VRAM,0,0,&index));
    assert(!tvk_bo_map(d.fd,&index));
-   for(unsigned i=0;i<4096;i++) ((unsigned *)index.map)[i]=i%3;
+   /* Every index differs from every other, so a draw that reads from a wrong offset does not match the reference. */
+   for(unsigned i=0;i<4096;i++) ((unsigned *)index.map)[i]=i;
    test_empty_work_skips_the_chip_and_writes_keep_the_wait(&d,&c,&target);
    c.refs.n=2;
    c.refs.data[0]=(struct tvk_submit_bo){&target,true};

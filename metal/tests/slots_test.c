@@ -70,7 +70,24 @@ static void test_only_whole_pages_up_to_8_mib_are_kept(void){
     assert(!tvKeptSpan(8200,4096)&&!tvKeptSpan(8192,5000)&&!tvKeptSpan(0,4096)&&!tvKeptSpan(8192,0));
     assert(!tvKeptSpan(8192,((size_t)8<<20)+4096));
 }
+static void test_without_keeping_no_more_than_eight_old_pictures_stay_wired(void){
+    const size_t sizes[]={1384448,(size_t)6<<20};
+    for(int k=0;k<2;k++){
+        clear();
+        for(int i=0;i<40;i++){ // each video picture arrives as a new texture, so none is ever found again
+            int at;
+            while(tvSlotRoom(s,sizes[k],0,tvSlotMost(0),&at)==TVSlotDrop)s[at]=(TVSlot){0};
+            s[at]=(TVSlot){.owner=&ids[i],.bytes=sizes[k],.used=++tick};
+        }
+        size_t sum=0;
+        int n=0;
+        for(int i=0;i<TVSlots;i++){n+=s[i].owner!=NULL;sum+=s[i].bytes;}
+        assert(n<=TVSlotsSafe&&sum<=TV_IMPORT_BYTES/2);
+    }
+    assert(tvSlotMost(1)==TVSlots);
+}
 int main(void){
+    test_without_keeping_no_more_than_eight_old_pictures_stay_wired();
     test_a_ring_of_27_video_pictures_is_registered_once();
     test_an_older_kernel_gets_no_more_than_eight();
     test_kept_pictures_leave_slots_and_bytes_for_the_desktop();

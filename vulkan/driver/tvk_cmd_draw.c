@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "tvk_private.h"
+#include "tvk_inside.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -788,7 +789,9 @@ tvk_emit_linkage(struct tvk_cmd_buffer *cmd, const struct tvk_gfx_prog *vp,
    struct tvk_varying dummy = { 0 };
    uint32_t interp = fp->interp, colors = fp->colors, psiz = 0, primid = 0, layerid = 0, viewportid = 0;
    uint32_t lin[4] = { 0 }, pntc[8] = { 0 };
-   uint8_t map[64];
+   /* Room for the most the tables can ask for: position 4, clip 8, TVK_MAX_VARYINGS inputs of 4, layer, viewport and
+    * point size. The chip takes TVK_RESULT_MAP of them; with map[64] the rest went past the array (review 2027-01-01). */
+   uint8_t map[4 + 8 + TVK_MAX_VARYINGS * 4 + 3 + 1];
    int m, n, i;
 
    memset(map, gp ? 0x80 : 0x40, sizeof(map));
@@ -818,7 +821,8 @@ tvk_emit_linkage(struct tvk_cmd_buffer *cmd, const struct tvk_gfx_prog *vp,
          int mm = m;
          for (int c = 0; c < 4; ++c)
             if (fp->in[i].mask & (1 << c)) {
-               pntc[mm / 8] |= (c + 1) << ((mm % 8) * 4);
+               if (mm < TVK_RESULT_MAP) /* pntc holds one nibble for each map entry */
+                  pntc[mm / 8] |= (c + 1) << ((mm % 8) * 4);
                ++mm;
             }
       }
@@ -837,6 +841,20 @@ tvk_emit_linkage(struct tvk_cmd_buffer *cmd, const struct tvk_gfx_prog *vp,
       psiz = (m << 4) | 1;
       map[m++] = vp->psiz;
    }
+   if (m > TVK_RESULT_MAP) {
+      /* More components than the chip links. The advertised 64 per stage plus position and clip distances can get
+       * here; the tail is not linked, and nothing past the map is sent or named. */
+      static bool told;
+      if (!told) {
+         told = true;
+         tvk_report("tvk: %d linked components, the chip takes %d; the last ones are not linked", m, TVK_RESULT_MAP);
+      }
+      if (primid >= TVK_RESULT_MAP) primid = 0;
+      if (layerid >= TVK_RESULT_MAP) layerid = 0;
+      if (viewportid >= TVK_RESULT_MAP) viewportid = 0;
+      if ((psiz >> 4) >= TVK_RESULT_MAP) psiz = 0;
+      m = TVK_RESULT_MAP;
+   }
    /* transform feedback: cada atributo i se saca de la posición c del mapa que lleva su registro
     * (si el FP no lo usa, se añade) */
    uint8_t so_map[128] = { 0 };
@@ -849,7 +867,7 @@ tvk_emit_linkage(struct tvk_cmd_buffer *cmd, const struct tvk_gfx_prog *vp,
             if (map[c] == vp->so_map[i] && !so_map[c])
                break;
          if (c == m) {
-            if (m == 64)
+            if (m == TVK_RESULT_MAP)
                break;
             map[m++] = vp->so_map[i];
          }
@@ -1043,11 +1061,15 @@ tvk_emit_textures(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, const
    /* textureGather con comparación: la operación de cada sampler (tvk_lower_gather_cmp_instr) */
    if (sh->gather_cmp) {
       uint32_t ops[TVK_MAX_TEXTURES];
+      /* A set may keep the slot of a destroyed sampler, and another thread may be destroying the one that has it
+       * now. The table is read under its lock (review 2027-01-01), taken once for all units: this runs per draw. */
+      simple_mtx_lock(&dev->txc_lock);
       for (uint32_t u = 0; u < TVK_MAX_TEXTURES; u++) {
          const struct tvk_descriptor *d = u < sh->smp_count ? tvk_slot_image_desc(ds, &sh->smp[u]) : NULL;
          const struct tvk_sampler *smp = d && d->tsc ? dev->tsc_smp[d->tsc] : NULL;
          ops[u] = smp ? smp->cmp : VK_COMPARE_OP_ALWAYS;
       }
+      simple_mtx_unlock(&dev->txc_lock);
       tvk_cmd_1(cmd, subc, cb_addr, (TVK_CB_AUX_CMP(stage, 0) << (8 - 2)) | TVK_CB_AUX);
       p = tvk_cmd_mthd_ni(cmd, subc, cb_data, TVK_MAX_TEXTURES);
       memcpy(p, ops, sizeof(ops));
@@ -1408,6 +1430,17 @@ tvk_emit_draw(struct tvk_cmd_buffer *cmd, const struct tvk_draw *d)
 {
    if (!d->count || !d->instances)
       return;
+   /* Indices are copied by the processor at submit: only those inside the buffer are drawn (tvk_inside.h). The
+    * same arithmetic as tvk_emit_draw_view, in 64 bits so that a huge first index cannot wrap back inside. */
+   struct tvk_draw inside;
+   if (d->indexed) {
+      const uint64_t start = (uint64_t)d->first + ((d->ib_offset & 3) >> (d->isz >> 1));
+      inside = *d;
+      inside.count = d->ib_bo ? tvk_indices_inside(d->ib_bo->size, d->ib_offset & ~3ull, d->isz, start, d->count) : 0;
+      if (!inside.count)
+         return;
+      d = &inside;
+   }
    if (!d->view_mask) {
       tvk_emit_draw_view(cmd, d, 0);
       return;

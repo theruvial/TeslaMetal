@@ -19,6 +19,9 @@ typedef struct {
     double when;
     int busy,kept; // kept: owned by the picture itself, not by one texture
 } TVSlot;
+// Without the keeping, an entry belongs to one texture and is never found again, so more room only leaves more old pictures
+// wired: 720p60 video fell from 54.8 to 51.6 a second when everyone got the 40 (measured 2027-01-01).
+static inline int tvSlotMost(int keeping){return keeping?TVSlots:TVSlotsSafe;}
 static inline int tvSlotFind(const TVSlot *s,const void *owner){
     for(int n=0;n<TVSlots;n++)if(s[n].owner==owner)return n;
     return -1;
@@ -31,6 +34,7 @@ static inline int tvSlotOldest(const TVSlot *s,int keptOnly){
 // What to do before `bytes` more: TVSlotFree and a free slot in *at, TVSlotDrop and the one to let go, or TVSlotNone.
 enum { TVSlotNone, TVSlotDrop, TVSlotFree };
 static inline int tvSlotRoom(const TVSlot *s,size_t bytes,int kept,int most,int *at){
+    const size_t limit=most>TVSlotsSafe?TV_IMPORT_BYTES:TV_IMPORT_BYTES/2;
     size_t total=0,pinned=0,keptBytes=0;
     int count=0,held=0,keptCount=0,empty=-1;
     for(int n=0;n<TVSlots;n++){
@@ -40,12 +44,12 @@ static inline int tvSlotRoom(const TVSlot *s,size_t bytes,int kept,int most,int 
         if(s[n].kept){keptBytes+=s[n].bytes;keptCount++;}
     }
     // Do not drop every idle one only to find that the busy ones leave too little.
-    if(held>=most||bytes>TV_IMPORT_BYTES||pinned>TV_IMPORT_BYTES-bytes)return TVSlotNone;
+    if(held>=most||bytes>limit||pinned>limit-bytes)return TVSlotNone;
     if(kept&&(keptCount>=TVKeptSlots||keptBytes+bytes>TV_KEPT_BYTES)){
         *at=tvSlotOldest(s,1);
         return *at<0?TVSlotNone:TVSlotDrop;
     }
-    if(count<most&&empty>=0&&total+bytes<=TV_IMPORT_BYTES){*at=empty;return TVSlotFree;}
+    if(count<most&&empty>=0&&total+bytes<=limit){*at=empty;return TVSlotFree;}
     *at=tvSlotOldest(s,0);
     return *at<0?TVSlotNone:TVSlotDrop;
 }

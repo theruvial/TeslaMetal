@@ -7,7 +7,8 @@ import subprocess as sp
 def missing_symbols(lines):
     defined, strong, weak = set(), set(), set()
     for line in lines:
-        m = re.search(r'\bexternal\s+(\S+)', line)
+        # Not "non-external": a static function cannot be what another file refers to (review 2027-01-01).
+        m = re.search(r'(?<![-\w])external\s+(\S+)', line)
         if not m:
             continue
         symbol = m[1]

@@ -20,6 +20,7 @@ mutants = [
  ('the third place without its switch', 'kext/TVKGPU.cpp', 'arg("tvkplayer")==1 ? 3 : 2', '3'),
  ('sleep image for two', 'kext/TVKGPU.cpp', '*g->share.owners<<20', '*2<<20'),
  ('a failed browser stops the player', 'kext/TVKGPU.cpp', 'if (app && g->share.owner[role].failed)', 'if (app && g->share.owner[GPU_APP].failed)'),
+ ('a dark panel is not applied', 'kext/Wake.h', '(value || at == 0x61c084)', 'value'),
  ('asleep with video on', 'kext/Wake.h', ' & ~0x05428002u', ''),
  ('no video after a sleep', 'kext/TVKGPU.cpp', '        reloadVideo();\n        IOLog(', '        IOLog('),
  ('no video after a sleep with sharing', 'kext/TVKGPU.cpp', '        reloadVideo();\n        for (auto &guest', '        for (auto &guest'),

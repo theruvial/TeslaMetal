@@ -256,6 +256,7 @@ struct tvk_device {
    /* bufferDeviceAddress: las memorias con dirección (van en los envíos que usan la memoria global, porque el shader
     * puede llegar a cualquiera) y la TIC RGBA32UI de [0, 2 GiB) para leerla en los shaders gráficos */
    simple_mtx_t bda_lock;
+   simple_mtx_t map_lock;     /* app map/unmap against a submit's borrowed mapping (tvk_borrow.h) */
    struct list_head bda;
    uint32_t bda_count;
    bool run_global, run_global_write;
@@ -421,12 +422,19 @@ struct tvk_varying {
    uint8_t sn, si;  /* semántica TGSI */
 };
 
+/* Entries in a program's in[] and out[] tables; tvk_*_assign_slots refuses a shader that needs more. */
+#define TVK_MAX_VARYINGS 16
+/* Components the chip's result map takes (the size nv50_fp_linkage_validate uses). */
+#define TVK_RESULT_MAP 64
+/* One line where a program without a terminal can still show it (syslog on the Mac). tvk_shader.c */
+void tvk_report(const char *format, ...);
+
 /* Lo que necesitan el enlace VP→FP y el estado 3D (como nv50_program) */
 struct tvk_gfx_prog {
    uint8_t max_out;          /* VP_REG_ALLOC_RESULT o FP_RESULT_COUNT */
    uint8_t in_nr, out_nr;
-   struct tvk_varying in[16];
-   struct tvk_varying out[16];
+   struct tvk_varying in[TVK_MAX_VARYINGS];
+   struct tvk_varying out[TVK_MAX_VARYINGS];
    uint32_t attrs[3];        /* VP_ATTR_EN_0/1 y VP_GP_BUILTIN_ATTR_EN */
    uint8_t psiz;
    uint8_t bfc[2];

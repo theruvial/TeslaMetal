@@ -24,6 +24,58 @@ void light() {
     // a_chip_that_does_not_answer_or_a_strange_level_is_left_alone
     c.r[0x61c884] = 0x6000; assert(!l.off(c)); c.r[0x61c884] = ~0u; assert(!l.off(c) && c.writes == 2);
 }
+// The GPU driver restores a cold chip's registers and writes the dark level saved at sleep. That can come before or
+// after macOS asks for light (2027-01-02 review). The accelerator calls on() again when it is told about the restore.
+void wake_orders() {
+    const uint32_t restored = 1u << 31; // the saved dark level, with "take the new value"
+    { // the_panel_is_lit_when_the_restore_comes_after_macOS_asked_for_light
+        Chip c; TVKPanelLight l;
+        c.r[0x61c080] = 0xb98; c.r[0x61c084] = 0x600;
+        assert(l.off(c) == 1);
+        assert(l.on(c) == 1);
+        c.r[0x61c084] = restored;
+        assert(l.on(c) == 1 && (c.r[0x61c084] & 0xffffff) == 0x600);
+    }
+    { // the_panel_is_lit_when_the_restore_comes_first
+        Chip c; TVKPanelLight l;
+        c.r[0x61c080] = 0xb98; c.r[0x61c084] = 0x600;
+        assert(l.off(c) == 1);
+        c.r[0x61c084] = restored;
+        assert(l.on(c) == 1 && (c.r[0x61c084] & 0xffffff) == 0x600);
+    }
+    { // a_dark_wake_stays_dark_after_the_restore
+        Chip c; TVKPanelLight l;
+        c.r[0x61c080] = 0xb98; c.r[0x61c084] = 0x600;
+        assert(l.off(c) == 1);
+        c.r[0x61c084] = restored;
+        const unsigned writes = c.writes;
+        assert(!l.off(c) && c.writes == writes && !(c.r[0x61c084] & 0xffffff));
+    }
+    { // a_brightness_set_while_lit_is_the_one_that_comes_back
+        Chip c; TVKPanelLight l;
+        c.r[0x61c080] = 0xb98; c.r[0x61c084] = 0x600;
+        assert(l.off(c) == 1 && l.on(c) == 1 && l.set(c, 128));
+        c.r[0x61c084] = restored;
+        assert(l.on(c) == 1 && (c.r[0x61c084] & 0xffffff) == tvkDuty(128, 0xb98));
+    }
+    { // a_brightness_set_before_the_restore_is_worked_out_again_from_the_real_scale
+        Chip c; TVKPanelLight l;
+        c.r[0x61c080] = 0xb98; c.r[0x61c084] = 0x600;
+        assert(l.off(c) == 1 && l.on(c) == 1);
+        c.r[0x61c080] = 0x412; // the chip lost its power: the firmware's scale, until the restore
+        assert(l.set(c, 128));
+        c.r[0x61c080] = 0xb98; c.r[0x61c084] = restored;
+        assert(l.on(c) == 1 && (c.r[0x61c084] & 0xffffff) == tvkDuty(128, 0xb98));
+    }
+    { // a_light_the_scripts_switch_on_in_a_dark_wake_is_not_kept_as_the_persons_level
+        Chip c; TVKPanelLight l;
+        c.r[0x61c080] = 0xb98; c.r[0x61c084] = 0x600;
+        assert(l.off(c) == 1);
+        c.r[0x61c084] = 0x40000412;
+        assert(l.off(c) == 1 && !(c.r[0x61c084] & 0xffffff));
+        assert(l.on(c) == 1 && (c.r[0x61c084] & 0xffffff) == 0x600);
+    }
+}
 void brightness() {
     // the_slider_follows_the_duty_squared_and_never_goes_black_above_zero
     assert(tvkDuty(0, 0xb98) == 0 && tvkDuty(1, 0xb98) == (0xb98 >> 7) && tvkDuty(128, 0xb98) == 747);
@@ -44,6 +96,7 @@ void brightness() {
 int main() {
     brightness();
     light();
+    wake_orders();
     // every_pixel_has_its_own_place_inside_the_picture
     std::vector<bool> used(0x640000 / 4);
     for (unsigned y = 0; y < 800; ++y) for (unsigned x = 0; x < 1280; ++x) {
@@ -64,6 +117,17 @@ int main() {
     assert(tvkUntilBlank(842) == 18 && tvkUntilBlank(31) > 14000 && tvkUntilBlank(31) < 16667);
 }
 '''
+class PanelSignal(unittest.TestCase):
+    def test_the_two_kexts_use_the_same_number_for_a_restored_chip(self):
+        define = "#define TVK_MESSAGE_CHIP_RESTORED iokit_vendor_specific_msg(1)"
+        for path in (ROOT / "kext/Panel.inc", ROOT.parent / "vulkan/kext/TVKGPU.cpp"):
+            self.assertIn(define, path.read_text(encoding="utf8"), path)
+
+    def test_the_accelerator_listens_and_stops_listening(self):
+        panel = (ROOT / "kext/Panel.inc").read_text(encoding="utf8")
+        self.assertIn("panelListen();", panel[panel.index("static void panelWork("):])
+        self.assertIn("tvkPanelForget();", (ROOT / "kext/TVKAccel.cpp").read_text(encoding="utf8"))
+
 class Places(unittest.TestCase):
     def test_places_layout_choice_and_timing(self):
         with tempfile.TemporaryDirectory() as tmp:

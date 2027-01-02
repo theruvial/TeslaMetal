@@ -214,6 +214,8 @@ def main():
                         _IOSurfaceGetBytesPerRow _kIOSurfaceWidth _kIOSurfaceHeight _kIOSurfaceBytesPerElement
                         _kIOSurfaceBytesPerRow _kIOSurfacePixelFormat
                     """.split())
+                if name == 'chip_review': # turns the display off and on, with a limit on its own run
+                    allowed.update({'_alarm','_sleep','_system'})
                 allowed.update(api)
             require(refs,allowed,name+' unexpected public imports or unresolved symbols')
         print('Mach-O imports passed. Apple SDK link, runtime and GPU not exercised.')

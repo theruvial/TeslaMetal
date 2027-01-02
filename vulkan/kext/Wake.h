@@ -197,7 +197,7 @@ struct TVKWake {
                        at == 0x004224 || at == 0x004124 || at == 0x004164) {
                 continue; // done with its PLL
             } else if (at == 0x61c004 || at == 0x61c084) {
-                put(io, say, at, r[i].name, value && value != ~0u ? value | (1u << 31) : value); // bit 31 applies it
+                put(io, say, at, r[i].name, applied(at, value));
             } else {
                 if (at == 0x610010) caps(io, say);
                 put(io, say, at, r[i].name, value);
@@ -229,6 +229,11 @@ struct TVKWake {
         for (uint32_t a : insisted) say("start check", a, 0, 0, io.rd(a)); // what gpu_preflight will read
         saved = false;
     }
+    // Bit 31 makes the panel take a new power or light value. A light of 0 needs it too: the firmware lights the panel fully,
+    // and without it a dark wake stayed lit with an empty screen (2027-01-01, 1.3.59).
+    static uint32_t applied(uint32_t at, uint32_t value) {
+        return value != ~0u && (value || at == 0x61c084) ? value | 1u << 31 : value;
+    }
     // Only the display's own registers, on a chip that is already warm: what a replay puts back before each try.
     template<class Io, class Say> void display(Io &io, Say &say) {
         unsigned n;
@@ -237,7 +242,7 @@ struct TVKWake {
             const uint32_t at = r[i].at;
             uint32_t value = kept[i];
             if (at < 0x610000) continue;
-            if ((at == 0x61c004 || at == 0x61c084) && value && value != ~0u) value |= 1u << 31; // applies it
+            if (at == 0x61c004 || at == 0x61c084) value = applied(at, value);
             if (at == 0x610010) caps(io, say);
             put(io, say, at, r[i].name, value);
         }

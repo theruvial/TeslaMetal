@@ -28,11 +28,18 @@ assert missing_symbols([
  '(undefined) external _required',
  '(undefined) weak external _required'
 ]) == (['_required'],['_tvk_Missing'])
+# A function local to one object file does not satisfy another file's reference (2027-01-01 review).
+assert missing_symbols([
+ '(undefined) weak external _tvk_Hidden',
+ '000004 (__TEXT,__text) non-external _tvk_Hidden',
+]) == ([],['_tvk_Hidden'])
 for script in [Path('build-on-mac.sh'),*Path('.').glob('*/build.sh'),Path('raw/run.sh'),Path('install/manage.sh'),Path('install/swap-kext.sh')]:
     assert b'\r' not in script.read_bytes(),script
     bash=Path('C:/Program Files/Git/bin/bash.exe')
     if bash.exists():
         subprocess.run([bash,'--noprofile','--norc','-n',script.as_posix()],check=True)
+    else:
+        print('SKIPPED: shell syntax of',script.as_posix(),'(no bash at',str(bash)+')',flush=True)
 def run(*args):
     print('Running',*args,flush=True)
     subprocess.run([sys.executable,'-B',*args],check=True,timeout=240)
@@ -46,6 +53,11 @@ run('driver/test_sync.py')
 run('driver/test_bda.py')
 run('driver/test_names.py')
 run('driver/test_block_threads.py')
+run('driver/test_code_space.py')
+run('driver/test_lazy_flush.py')
+run('driver/test_pass_tables.py')
+run('driver/test_reuse.py')
+run('driver/test_tile32.py')
 run('vulkan-tests/tests.py')
 run('build-tools/build.py','--cross')
 run('build-tools/legacy.py')
@@ -53,6 +65,23 @@ run('review/live.py')
 run('live/check.py')
 run('features/check.py')
 run('driver/test_wsi.py')
+run('driver/test_varyings.py')
+run('driver/test_format_query.py')
+run('driver/test_wide_formats.py')
+run('driver/test_txc_full.py')
+run('driver/test_bind_memory.py')
+run('driver/test_inside.py')
+run('driver/test_units.py')
+run('driver/test_meta_cond.py')
+run('driver/test_query_order.py')
+run('driver/test_layout_limits.py')
+run('driver/test_device_locks.py')
+run('driver/test_borrow.py')
+run('hw/share-test/test.py')
+run('hw/share-test/test_move_in.py')
+run('hw/show-test/test.py')
+run('hw/video-test/test.py')
+run('video/test.py')
 run('install/check.py')
 run('review/direct.py')
 run('review/clocks.py')

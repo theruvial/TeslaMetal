@@ -1,10 +1,13 @@
 /* Run the production draw encoder with CPU-only objects. No shader compiler or chip. */
 #include "../tvk_private.h"
-#define tvk_cond_pausa(...) abort()
+#define tvk_cond_pausa(...) ((void)0) /* no conditional rendering here; a blit or resolve pauses it since 2027-01-01 */
 #define tvk_resolve(...) abort()
 #define tvk_zs_guardar(...) (abort(),0)
 #define tvk_zs_restaurar(...) abort()
 #define vk_cmd_set_vertex_binding_strides(...) abort()
+/* One thread and no device here. test_device_locks.py checks the locking itself. */
+#define simple_mtx_lock(m) ((void)(m))
+#define simple_mtx_unlock(m) ((void)(m))
 #define tvk_cmd_upload(...) (abort(),0)
 #define tvk_cmd_m2mf_copy(...) abort()
 VkResult __vk_errorf(const void *o,VkResult e,const char *f,int n,const char *fmt,...){abort();return e;}
@@ -26,6 +29,7 @@ uint32_t *tvk_cmd_space(struct tvk_cmd_buffer *c,uint32_t n) {
 void tvk_cmd_ref_bo(struct tvk_cmd_buffer *c,struct tvk_bo *b,bool w){refs++;}
 const struct tvk_shader *tvk_const_index_select(struct tvk_cmd_buffer *c,const struct tvk_shader *s,const struct tvk_desc_state *d){return s;}
 void tvk_watch_draw(const struct tvk_shader *s,int i){}
+void tvk_report(const char *format,...){abort();} /* nothing here links more components than the chip takes */
 struct tvk_shader *tvk_fs_vacio(struct tvk_device *d){abort();return 0;}
 uint16_t tvk_sampler_tsc_borde(struct tvk_device *d,uint16_t s,uint16_t b){return s;}
 uint16_t tvk_memory_ssbo_tic(struct tvk_device *d,struct tvk_device_memory *m){abort();return 0;}
@@ -66,7 +70,7 @@ static void setup(void){
    d->vi=&cmd.dyn_vi;cmd.dyn_vi.attributes_valid=3;
    cmd.dyn_vi.attributes[1].offset=16;d->vi_binding_strides[0]=32;
    cmd.gfx.vb[0].bo=&bo;cmd.gfx.vb[0].addr=0x10000;cmd.gfx.vb[0].size=4096;
-   cmd.gfx.ib.bo=&bo;cmd.gfx.ib.size=2;
+   bo.size=4096;cmd.gfx.ib.bo=&bo;cmd.gfx.ib.size=2;
    d->ia.primitive_topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
    d->vp.viewport_count=d->vp.scissor_count=1;
    d->vp.viewports[0]=(VkViewport){0,800,1280,-800,0,1};

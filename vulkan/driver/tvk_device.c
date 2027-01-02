@@ -4,6 +4,8 @@
  */
 #include "tvk_private.h"
 #include "tvk_present.h"
+#include "tvk_borrow.h"
+#include "tvk_inside.h"
 
 #include <sys/mman.h>
 
@@ -61,6 +63,24 @@ tvk_traza(int sig)
 #ifdef __APPLE__
 #include <syslog.h>
 #endif
+/* A submit reads a buffer the app may map or unmap at the same moment (tvk_borrow.h). 0 or the backend's error. */
+static int
+tvk_bo_borrow(struct tvk_device *dev, struct tvk_bo *bo)
+{
+   simple_mtx_lock(&dev->map_lock);
+   int ret = tvk_borrow_take(dev->fd, bo);
+   simple_mtx_unlock(&dev->map_lock);
+   return ret;
+}
+
+static void
+tvk_bo_return(struct tvk_device *dev, struct tvk_bo *bo)
+{
+   simple_mtx_lock(&dev->map_lock);
+   tvk_borrow_give(bo);
+   simple_mtx_unlock(&dev->map_lock);
+}
+
 static int
 tvk_submit_error(const char *step, int ret, unsigned pushes, unsigned buffers)
 {
@@ -219,11 +239,9 @@ tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
          data += align(ibs[i].bytes, 64);
          copied = true;
       } else if (copy && !tvk_bo_written(bo, bos, bo_count)) {
-         bool mapped = bo->map != NULL;
-         if (mapped || !tvk_bo_map(dev->fd, bo)) {
+         if (!tvk_bo_borrow(dev, bo)) {
             memcpy((char *)ring->map + data, (const char *)bo->map + ibs[i].offset, ibs[i].bytes);
-            if (!mapped)
-               tvk_bo_unmap(bo);
+            tvk_bo_return(dev, bo);
             push[np++] = (struct tvk_push_entry) { ring, data, ibs[i].bytes };
             data += align(ibs[i].bytes, 64);
             copied = true;
@@ -366,8 +384,7 @@ tvk_debug_volcar(struct tvk_device *dev, struct tvk_cmd_buffer *cmd)
       return;
 
    struct tvk_bo *bo = &cmd->volcar.mem->bo;
-   bool mapped = bo->map != NULL;
-   if (!mapped && tvk_bo_map(dev->fd, bo))
+   if (tvk_bo_borrow(dev, bo))
       return;
    FILE *f = fopen(path, "wb");
    if (f) {
@@ -386,8 +403,7 @@ tvk_debug_volcar(struct tvk_device *dev, struct tvk_cmd_buffer *cmd)
       fclose(f);
       fprintf(stderr, "tesla: fotograma %u en %s\n", frame, path);
    }
-   if (!mapped)
-      tvk_bo_unmap(bo);
+   tvk_bo_return(dev, bo);
 }
 
 /* Manda las palabras [from, to) del command buffer con sus trozos IB desde *ib hasta ib_end */
@@ -470,12 +486,10 @@ tvk_cond_pasa(struct tvk_device *dev, const struct tvk_cmd_indirect *ind)
    struct tvk_bo *cbo = ind->cond_bo;
    if (!cbo)
       return true;
-   const bool cmapped = cbo->map != NULL;
-   if (!cmapped && tvk_bo_map(dev->fd, cbo))
+   if (tvk_bo_borrow(dev, cbo))
       return true;
    const uint32_t v = ((const uint32_t *)((const char *)cbo->map + ind->cond_off))[1];
-   if (!cmapped)
-      tvk_bo_unmap(cbo);
+   tvk_bo_return(dev, cbo);
    return ind->cond_mode == NV50_3D_COND_MODE_EQUAL ? v == 0 : v != 0;
 }
 
@@ -504,12 +518,11 @@ tvk_run_indirect(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struc
          struct tvk_bo *cbo = ind->xfb_bo[b];
          if (!cbo)
             continue;
-         bool cmapped = cbo->map != NULL;
          uint32_t v = 0;
-         if (cmapped || !tvk_bo_map(dev->fd, cbo)) {
+         /* the program chose the offset: a counter outside its buffer reads as 0 (review 2027-01-02) */
+         if (tvk_records_inside(cbo->size, ind->xfb_offset[b], 0, 1, 1) && !tvk_bo_borrow(dev, cbo)) {
             v = *(const uint32_t *)((const char *)cbo->map + ind->xfb_offset[b]);
-            if (!cmapped)
-               tvk_bo_unmap(cbo);
+            tvk_bo_return(dev, cbo);
          }
          tvk_emit_xfb_offset(tmp, b, v);
       }
@@ -522,12 +535,16 @@ tvk_run_indirect(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struc
    }
 
    struct tvk_bo *bo = ind->bo;
-   bool mapped = bo->map != NULL;
-   if (!mapped && (ret = tvk_bo_map(dev->fd, bo)))
+   if ((ret = tvk_bo_borrow(dev, bo)))
       return ret;
 
    if (ind->kind == TVK_IND_DECODE) {
-      tvk_decodificar(ind, (const uint8_t *)bo->map + ind->offset);
+      /* The offset and the row pitch come from the program's copy region. Blocks that do not all lie inside the
+       * buffer are not read: the texels become 0 (review 2027-01-02). */
+      if (tvk_records_inside(bo->size, ind->offset, ind->stride, ind->dec.bw * 4, ind->dec.bh) == ind->dec.bh)
+         tvk_decodificar(ind, (const uint8_t *)bo->map + ind->offset);
+      else
+         memset(ind->dec.dst, 0, (size_t)ind->dec.dpitch * ind->dec.bh * 4);
       goto out;
    }
    if (ind->kind == TVK_IND_QUERY_SUB) {
@@ -545,7 +562,8 @@ tvk_run_indirect(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struc
    util_dynarray_init(&tmp->ibs, NULL);
    if (ind->kind == TVK_IND_BYTE_COUNT) {
       /* DrawIndirectByteCount: los vértices que escribió el transform feedback */
-      const uint32_t v = *(const uint32_t *)((const char *)bo->map + ind->offset);
+      const uint32_t v = tvk_records_inside(bo->size, ind->offset, 0, 1, 1) ?
+                         *(const uint32_t *)((const char *)bo->map + ind->offset) : 0;
       struct tvk_draw d = ind->draw;
       d.count = v > ind->count ? (v - ind->count) / ind->stride : 0;
       tvk_emit_draw(tmp, &d);
@@ -559,15 +577,18 @@ tvk_run_indirect(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struc
    uint32_t count = ind->count;
    if (ind->count_bo) {
       struct tvk_bo *cbo = ind->count_bo;
-      bool cmapped = cbo->map != NULL;
-      if (!cmapped && (ret = tvk_bo_map(dev->fd, cbo))) {
+      if ((ret = tvk_bo_borrow(dev, cbo))) {
          free(tmp);
          goto out;
       }
-      count = MIN2(count, *(const uint32_t *)((const char *)cbo->map + ind->count_offset));
-      if (!cmapped)
-         tvk_bo_unmap(cbo);
+      /* a count that lies outside its buffer draws nothing */
+      count = tvk_records_inside(cbo->size, ind->count_offset, 0, 1, 1) ?
+              MIN2(count, *(const uint32_t *)((const char *)cbo->map + ind->count_offset)) : 0;
+      tvk_bo_return(dev, cbo);
    }
+   /* Only the argument records that lie inside the buffer are read (tvk_inside.h): 3 words for a dispatch, 5 for an
+    * indexed draw, 4 for a plain one. */
+   count = tvk_records_inside(bo->size, ind->offset, ind->stride, ind->dispatch ? 3 : ind->draw.indexed ? 5 : 4, count);
    for (uint32_t k = 0; k < count; k++) {
       const uint32_t *a = (const uint32_t *)((const char *)bo->map + ind->offset + (uint64_t)k * ind->stride);
       if (ind->dispatch) {
@@ -601,8 +622,7 @@ tvk_run_indirect(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struc
    util_dynarray_fini(&tmp->ibs);
    free(tmp);
 out:
-   if (!mapped)
-      tvk_bo_unmap(bo);
+   tvk_bo_return(dev, bo);
    return ret;
 }
 
@@ -841,6 +861,22 @@ tvk_device_free_ring(struct tvk_device *dev)
       tvk_bo_free(dev->fd, &dev->big);
 }
 
+/* The locks and the reference table that tvk_device_init_engines makes. A creation that failed after it kept them
+ * (review 2027-01-01). */
+static void
+tvk_device_free_locks(struct tvk_device *dev)
+{
+   if (!dev->bo_refs)
+      return; /* not made yet */
+   simple_mtx_destroy(&dev->code_lock);
+   simple_mtx_destroy(&dev->txc_lock);
+   _mesa_hash_table_u64_destroy(dev->bo_refs);
+   simple_mtx_destroy(&dev->bo_refs_lock);
+   simple_mtx_destroy(&dev->bda_lock);
+   simple_mtx_destroy(&dev->map_lock);
+   simple_mtx_destroy(&dev->tls_lock);
+}
+
 #define OUT_MTHD(subc, mthd, n) (p[c++] = tvk_pkhdr((subc), (mthd), (n)))
 #define OUT(v) (p[c++] = (uint32_t)(v))
 #define OUT1(subc, mthd, v) do { OUT_MTHD(subc, mthd, 1); OUT(v); } while (0)
@@ -889,6 +925,7 @@ tvk_device_init_engines(struct tvk_device *dev)
    dev->null_tsc = tvk_default_tsc(dev);
    simple_mtx_init(&dev->bo_refs_lock, mtx_plain);
    simple_mtx_init(&dev->bda_lock, mtx_plain);
+   simple_mtx_init(&dev->map_lock, mtx_plain);
    list_inithead(&dev->bda);
    simple_mtx_init(&dev->tls_lock, mtx_plain);
    dev->bo_refs = _mesa_hash_table_u64_create(NULL);
@@ -1224,6 +1261,7 @@ fail_cache:
 fail_chan:
    tvk_device_free_bos(dev);
    tvk_device_free_ring(dev);
+   tvk_device_free_locks(dev);
    tvk_channel_free(&dev->chan);
 fail_fd:
    tvk_platform_close(dev->fd);
@@ -1249,14 +1287,9 @@ tvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       dev->fs_vacio->vk.ops->destroy(&dev->vk, &dev->fs_vacio->vk, &dev->vk.alloc);
    tvk_device_free_bos(dev);
    tvk_device_free_ring(dev);
-   simple_mtx_destroy(&dev->code_lock);
-   simple_mtx_destroy(&dev->txc_lock);
-   _mesa_hash_table_u64_destroy(dev->bo_refs);
-   simple_mtx_destroy(&dev->bo_refs_lock);
-   simple_mtx_destroy(&dev->bda_lock);
    if (dev->tls_nuevo.handle)
       tvk_bo_free(dev->fd, &dev->tls_nuevo);
-   simple_mtx_destroy(&dev->tls_lock);
+   tvk_device_free_locks(dev);
    tvk_channel_free(&dev->chan);
    tvk_platform_close(dev->fd);
    vk_device_finish(&dev->vk);
@@ -1508,8 +1541,12 @@ tvk_memory_unmap(struct tvk_device_memory *mem, bool reservar)
       return;
 #ifdef __APPLE__
    (void)reservar;
-   tvk_bo_unmap(&mem->bo);
-   if (mem->bo.map) {
+   /* A submit may be reading through this mapping: then it stays until that reader gives it back (tvk_borrow.h). */
+   struct tvk_device *dev = container_of(mem->vk.base.device, struct tvk_device, vk);
+   simple_mtx_lock(&dev->map_lock);
+   const bool gone = tvk_borrow_app_unmap(&mem->bo);
+   simple_mtx_unlock(&dev->map_lock);
+   if (!gone) {
       fprintf(stderr, "tesla: unmap failed, pointer kept\n");
       return;
    }
@@ -1620,8 +1657,10 @@ tvk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo, voi
       *ppData = NULL;
       return VK_SUCCESS;
    }
+#ifndef __APPLE__
    if (mem->bo.map)
       return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED, "la memoria ya está mapeada");
+#endif
 
 #ifdef __APPLE__
    /* La API de plataforma no tiene parámetro de dirección: colocado, rechazado
@@ -1648,7 +1687,16 @@ tvk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo, voi
    }
 #endif
 
+#ifdef __APPLE__
+   /* Under the lock: a mapping a submit put up for its own read is adopted, not refused (tvk_borrow.h). */
+   simple_mtx_lock(&dev->map_lock);
+   int ret = tvk_borrow_app_map(dev->fd, &mem->bo);
+   simple_mtx_unlock(&dev->map_lock);
+   if (ret == -EEXIST)
+      return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED, "la memoria ya está mapeada");
+#else
    int ret = tvk_bo_map(dev->fd, &mem->bo);
+#endif
    if (ret)
       return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED, "mmap: %s", strerror(-ret));
 
