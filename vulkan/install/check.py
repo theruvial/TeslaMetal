@@ -60,7 +60,8 @@ kmutil() {
             while [[ $# -gt 1 && $1 != -A ]]; do shift; done
             [[ $1 == -A ]] || return 1
             echo new > "$2" ;;
-        inspect) cat listing ;;
+        inspect)
+            if [[ -f drop && $3 == */new.kc ]]; then grep -v TVKScreen listing; else cat listing; fi ;;
         *) return 1 ;;
     esac
 }
@@ -94,6 +95,9 @@ def simulate(action="upgrade", loaded="1.3.53", installed="1.3.53", candidate="1
                 row += "0"
             if fault=="duplicate":
                 row += "\n" + row
+            row += "\norg.thea.TVKScreen 0.1.0" # another of our drivers, which has to stay
+            if fault=="dropped":
+                (base/"drop").touch()
             (base/"listing").write_bytes((row+"\n").encode())
             if fault=="interrupt":
                 (base/"interrupt").touch()
@@ -130,15 +134,15 @@ def simulate(action="upgrade", loaded="1.3.53", installed="1.3.53", candidate="1
                 archive, = archives
                 assert version(archive)==installed
                 assert (archive.parent/kc.name).read_bytes()==b"old"
-                assert [c.split()[0] for c in calls]==["create","inspect"]
-                assert calls[0].split("-b ")[1:]==["org.thea.TVKGPU"]
+                assert [c.split()[0] for c in calls]==["inspect","create","inspect"]
+                assert calls[1].split("-b ")[1:]==["org.thea.TVKGPU ","org.thea.TVKScreen"]
             else:
                 assert version(dst)==installed and kc.read_bytes()==b"old"
                 assert not list(kc.parent.glob("*.restore"))
-                if fault in ("inspect","duplicate","sync","interrupt","undo"):
+                if fault in ("inspect","duplicate","dropped","sync","interrupt","undo"):
                     assert b"are back in place" in result.stderr
                     assert (b"did not confirm" in result.stderr)==(fault=="sync")
-                    assert len(calls)==2
+                    assert len(calls)==3
                 else:
                     assert not calls
             return
@@ -194,6 +198,6 @@ simulate("swap",installed="1.3.53",success=True)
 simulate("swap",installed="1.3.59",success=True)
 simulate("swap",installed="1.3.60",success=True)
 simulate("swap",installed="1.3.61")
-for problem in ["sip","signature","rename","inspect","duplicate","sync","interrupt","undo"]:
+for problem in ["sip","signature","rename","inspect","duplicate","dropped","sync","interrupt","undo"]:
     simulate("swap",fault=problem)
 print("Passed swap preview, version and SIP checks, collection inspection and rollback")

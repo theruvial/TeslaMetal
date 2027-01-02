@@ -7,7 +7,7 @@ headers="$sdk/System/Library/Frameworks/Kernel.framework/Headers"
 resource=$(xcrun clang -print-resource-dir)
 runtime="$resource/lib/darwin/libclang_rt.cc_kext.a"
 if [[ ! -f "$runtime" ]]; then runtime="$sdk/usr/lib/libcc_kext.a"; fi
-[[ -d $headers && -f $runtime ]]
+[[ -d $headers && -f $runtime ]] || exit 1
 mkdir build
 k=build/TVKAccel.kext
 p=build/TVKAccelMetal.bundle
