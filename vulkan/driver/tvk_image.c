@@ -161,7 +161,9 @@ tvk_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
    VK_FROM_HANDLE(tvk_device, dev, device);
 
    const struct tvk_format *fmt = tvk_format(pCreateInfo->format);
+   /* A 16 byte format wider than 4096 overflows 16 bit fields (tvk_format.c, review 2027-01-02). */
    if (!fmt || pCreateInfo->mipLevels > TVK_MAX_MIP ||
+       (fmt->bpp == 16 && !fmt->blk && pCreateInfo->extent.width > 4096) ||
        (pCreateInfo->samples != VK_SAMPLE_COUNT_1_BIT &&
         (pCreateInfo->samples != VK_SAMPLE_COUNT_4_BIT || pCreateInfo->mipLevels > 1 ||
          pCreateInfo->imageType != VK_IMAGE_TYPE_2D || pCreateInfo->tiling != VK_IMAGE_TILING_OPTIMAL)))
