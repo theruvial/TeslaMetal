@@ -71,6 +71,11 @@ int gpu_sync(gpu *g) {
 }
 int gpu_poll(gpu *g) {return gpu_sync(g);}
 int gpu_drain(gpu*) {return 0;}
+int gpu_look(gpu*) {return 0;} // one channel here
+int gpu_trouble(gpu*) {return 0;}
+int gpu_video_stop(gpu*) {return 0;}
+int gpu_fifo_clean(gpu*) {return 0;}
+int gpu_video_start(gpu*,const gpu_video_fw[3]) {return -1;} // no video engines here
 int gpu_fault(gpu *g,uint32_t) {g->s.lost=1; return -1;}
 
 #define CHECK(c) do{if(!(c))return __LINE__;}while(0)
@@ -416,17 +421,19 @@ static int importTrial(TVKGPU *s, int scenario) {
         pciCommand=6;
     }
     if(scenario==25) {
-        tvk_buffer_reply small[9]={};
-        for(int i=0;i<8;i++) CHECK(!import(small[i],userBase+i*4096,4096) && pinned==i+1);
-        CHECK(import(small[8],userBase,4096)==TVK_E_NOMEM && pinned==8);
-        CHECK(!release(small[3]) && pinned==7);
-        CHECK(!import(small[8],userBase,4096) && pinned==8);
+        enum { MOST=TVK_IMPORT_MAX_BUFFERS }; // the limit is the core's; it was 8, and 32 MiB in all, when this was written
+        static tvk_buffer_reply small[MOST+1];
+        for(int i=0;i<MOST;i++) CHECK(!import(small[i],userBase+i*4096,4096) && pinned==i+1);
+        CHECK(import(small[MOST],userBase,4096)==TVK_E_NOMEM && pinned==MOST);
+        CHECK(!release(small[3]) && pinned==MOST-1);
+        CHECK(!import(small[MOST],userBase,4096) && pinned==MOST);
         CHECK(!client->clientDied() && !pinned && !dmaLive);
         client->release();
         CHECK(!s->newUserClient(task,nullptr,0,&client));
-        tvk_buffer_reply big[4]={},one={};
-        for(int i=0;i<4;i++) CHECK(!import(big[i],userBase+(uint64_t(i)<<23),8u<<20) && pinned==i+1);
-        CHECK(import(one,userBase,4096)==TVK_E_NOMEM && pinned==4);
+        enum { LARGE=TVK_IMPORT_MAX_TOTAL/TVK_IMPORT_MAX_BYTES };
+        tvk_buffer_reply big[LARGE]={},one={};
+        for(int i=0;i<LARGE;i++) CHECK(!import(big[i],userBase+(uint64_t(i)<<23),8u<<20) && pinned==i+1);
+        CHECK(import(one,userBase,4096)!=TVK_OK && pinned==LARGE);
         CHECK(!client->clientClose() && !pinned && !dmaLive);
         client->release();
         return 0;

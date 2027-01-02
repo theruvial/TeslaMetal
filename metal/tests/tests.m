@@ -853,6 +853,96 @@ static int small_buffers_probe(id<MTLDevice> d,id<MTLCommandQueue> q)
     return 1;
 }
 
+// With TVK_STAND_IN=1, as WindowServer always has it: what can't be made is handed out as a stand-in, and using it
+// neither fails the command buffer nor writes anything (gap review, item 1).
+static int standin_probe(id<MTLDevice> d,id<MTLCommandQueue> q){
+    MTLRenderPipelineDescriptor *rd=[MTLRenderPipelineDescriptor new]; // no functions, so it is refused
+    rd.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
+    NSError *err=nil;
+    id<MTLRenderPipelineState> nothing=[d newRenderPipelineStateWithDescriptor:rd error:&err];
+    id<MTLComputePipelineState> idle=[d newComputePipelineStateWithFunction:nil error:&err];
+    MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+        width:40000 height:4 mipmapped:NO];
+    td.usage=MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget;
+    id<MTLTexture> gone=[d newTextureWithDescriptor:td];
+    id<MTLTexture> view=[gone newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
+    id<MTLTexture> real=image2d(d,MTLPixelFormatRGBA8Unorm,4,4,MTLTextureUsageRenderTarget);
+    // A swizzled view of a stand-in once destroyed the picture every other stand-in looks into.
+    id<MTLTexture> swizzled=[gone newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm textureType:MTLTextureType2D
+        levels:NSMakeRange(0,1) slices:NSMakeRange(0,1) swizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleBlue,
+        MTLTextureSwizzleGreen,MTLTextureSwizzleRed,MTLTextureSwizzleAlpha)];
+    // Every way to make a pipeline.
+    MTLComputePipelineDescriptor *cd=[MTLComputePipelineDescriptor new];
+    MTLRenderPipelineReflection *rr=nil;MTLComputePipelineReflection *cr=nil;
+    __block int late=0;
+    if(![d newRenderPipelineStateWithDescriptor:rd options:MTLPipelineOptionArgumentInfo reflection:&rr error:&err]||
+       ![d newRenderPipelineStateWithDescriptor:rd options:1<<20 reflection:&rr error:&err]||
+       ![d newComputePipelineStateWithDescriptor:cd options:0 reflection:&cr error:&err]||
+       ![d newComputePipelineStateWithFunction:nil options:0 reflection:&cr error:&err])return 0;
+    [d newRenderPipelineStateWithDescriptor:rd completionHandler:^(id<MTLRenderPipelineState> p,NSError *e){late+=p&&!e;}];
+    [d newRenderPipelineStateWithDescriptor:rd options:0
+        completionHandler:^(id<MTLRenderPipelineState> p,MTLRenderPipelineReflection *f,NSError *e){late+=p&&!e;}];
+    [d newComputePipelineStateWithFunction:nil completionHandler:^(id<MTLComputePipelineState> p,NSError *e){late+=p&&!e;}];
+    [d newComputePipelineStateWithFunction:nil options:0
+        completionHandler:^(id<MTLComputePipelineState> p,MTLComputePipelineReflection *f,NSError *e){late+=p&&!e;}];
+    [d newComputePipelineStateWithDescriptor:cd options:0
+        completionHandler:^(id<MTLComputePipelineState> p,MTLComputePipelineReflection *f,NSError *e){late+=p&&!e;}];
+    if(late!=5||!swizzled)return 0;
+    // A view that is refused of a picture that exists, and a heap texture of the wrong storage mode.
+    MTLHeapDescriptor *hd=[MTLHeapDescriptor new];hd.size=1<<20;hd.storageMode=MTLStorageModePrivate;
+    id<MTLHeap> heap=[d newHeapWithDescriptor:hd];
+    MTLTextureDescriptor *wrong=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+        width:4 height:4 mipmapped:NO];
+    wrong.storageMode=MTLStorageModeShared;
+    if(!heap||![heap newTextureWithDescriptor:wrong]||![real newTextureViewWithPixelFormat:MTLPixelFormatR8Unorm])return 0;
+    // Read through a stand-in afterwards: the one picture they all share must still be there, and black.
+    id<MTLRenderPipelineState> sample=pipeline(d,MTLPixelFormatRGBA8Unorm,0,1,0);
+    id<MTLSamplerState> sampler=[d newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
+    struct point points[]={{{-1,-1,0,1},{0,0,0,1}},{{3,-1,0,1},{0,0,0,1}},{{-1,3,0,1},{0,0,0,1}}};
+    id<MTLBuffer> vertices=[d newBufferWithBytes:points length:sizeof points options:0];
+    id<MTLTexture> seen=image2d(d,MTLPixelFormatRGBA8Unorm,2,2,MTLTextureUsageRenderTarget);
+    if(!sample||!sampler||!vertices||!seen)return 0;
+    id<MTLCommandBuffer> look=[q commandBuffer];
+    id<MTLRenderCommandEncoder> l=[look renderCommandEncoderWithDescriptor:pass(seen,nil)];
+    [l setRenderPipelineState:sample];[l setVertexBuffer:vertices offset:0 atIndex:0];
+    [l setViewport:(MTLViewport){0,0,2,2,0,1}];
+    [l setFragmentTexture:gone atIndex:0];[l setFragmentSamplerState:sampler atIndex:0];
+    [l drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[l endEncoding];
+    if(!submit(look))return 0;
+    uint32_t pixel=1;
+    [seen getBytes:&pixel bytesPerRow:4 fromRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0];
+    if(pixel)return 0;
+    id<MTLBuffer> out=[d newBufferWithLength:128 options:0];
+    if(!nothing||!idle||err||!gone||gone.width!=40000||!view||!real||!out)return 0;
+    memset(out.contents,0x55,out.length);
+    uint32_t dot=0x01020304u;
+    [gone replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:&dot bytesPerRow:4];
+    id<MTLCommandBuffer> c=[q commandBuffer];
+    id<MTLRenderCommandEncoder> r=[c renderCommandEncoderWithDescriptor:pass(real,nil)];
+    [r setRenderPipelineState:nothing];
+    [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [r endEncoding];
+    r=[c renderCommandEncoderWithDescriptor:pass(gone,nil)];
+    [r setViewport:(MTLViewport){0,0,4,4,0,1}];
+    [r setRenderPipelineState:nothing];
+    [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [r endEncoding];
+    id<MTLComputeCommandEncoder> k=[c computeCommandEncoder];
+    [k setComputePipelineState:idle];
+    [k dispatchThreads:MTLSizeMake(8,1,1) threadsPerThreadgroup:MTLSizeMake(8,1,1)];
+    [k endEncoding];
+    id<MTLBlitCommandEncoder> b=[c blitCommandEncoder];
+    [b copyFromTexture:gone sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(4,4,1)
+              toBuffer:out destinationOffset:64 destinationBytesPerRow:16 destinationBytesPerImage:64];
+    [b copyFromTexture:real sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(4,4,1)
+              toBuffer:out destinationOffset:0 destinationBytesPerRow:16 destinationBytesPerImage:64];
+    [b endEncoding];
+    if(!submit(c))return 0;
+    const uint32_t *got=out.contents;
+    for(unsigned i=0;i<16;i++)if(got[i]!=0xffff0000u||got[16+i]!=0x55555555u)return 0; // cleared blue, untouched
+    return 1;
+}
+
 int main(int argc,char **argv)
 {
     @autoreleasepool {
@@ -880,6 +970,13 @@ int main(int argc,char **argv)
             printf("{\"test\":\"flight\",\"pass\":%s}\n",ok?"true":"false");
             return !ok;
         }
+        if (argc==2 && !strcmp(argv[1],"standin")) {
+            setenv("TVK_STAND_IN","1",1); // before the device, which makes its blank picture
+            id<MTLDevice> d=TVKMetalCreateDevice();
+            int ok=d && standin_probe(d,[d newCommandQueue]);
+            printf("{\"test\":\"standin\",\"pass\":%s}\n",ok?"true":"false");
+            return !ok;
+        }
         if (argc==2 && !strcmp(argv[1],"planes")) {
             id<MTLDevice> d=TVKMetalCreateDevice();
             int ok=d && planes_probe(d,[d newCommandQueue]);
@@ -901,7 +998,7 @@ int main(int argc,char **argv)
         if (argc>1 && !all) {
             for (last=DEVICE;last<=BLEND && strcmp(argv[1],names[last]);last++) {}
             if (argc>2 || last>BLEND) {
-                fprintf(stderr,"usage: tvk-metal-tests [all|small_buffers|compute_images|compute_spread|compute_sample|compute_tail|compute_api|compute_groups|compute_threads|compute_indirect|constants|planes|device|nocopy|nocopy_draw|buffer_copy|clear|triangle|cube|texture|blend|desktop|flight|heaps|events|commands|passes|blits|views|faces|alpha|stencil|samplers|formats]\n");
+                fprintf(stderr,"usage: tvk-metal-tests [all|standin|small_buffers|compute_images|compute_spread|compute_sample|compute_tail|compute_api|compute_groups|compute_threads|compute_indirect|constants|planes|device|nocopy|nocopy_draw|buffer_copy|clear|triangle|cube|texture|blend|desktop|flight|heaps|events|commands|passes|blits|views|faces|alpha|stencil|samplers|formats]\n");
                 return 2;
             }
         }

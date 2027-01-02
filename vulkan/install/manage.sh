@@ -13,14 +13,14 @@ esac
 if [[ $# == 1 ]]; then
     echo "Dry run only. $1 $dst. Apply requires --apply on MacBook7,1 with macOS 12.7.6."
     if [[ $1 == upgrade ]]; then
-        echo 'Keep 1.3.53 in /Library/TVKGPU-backup-1.3.53.XXXXXXXX and stage 1.3.61.'
+        echo 'Keep 1.3.53 in /Library/TVKGPU-backup-1.3.53.XXXXXXXX and stage 1.3.63.'
         echo 'If loaded, leave the running driver alone until restart.'
     fi
     exit 0
 fi
-[[ $# == 2 && $2 == --apply && $EUID == 0 && $(uname) == Darwin ]]
-[[ $(sysctl -n hw.model) == MacBook7,1 && $(sw_vers -productVersion) == 12.7.6 ]]
-[[ ! -L $dst && ! -L /Library/Extensions ]]
+[[ $# == 2 && $2 == --apply && $EUID == 0 && $(uname) == Darwin ]] || exit 1
+[[ $(sysctl -n hw.model) == MacBook7,1 && $(sw_vers -productVersion) == 12.7.6 ]] || exit 1
+[[ ! -L $dst && ! -L /Library/Extensions ]] || exit 1
 loaded=$(kmutil showloaded)
 # Match the bundle field exactly. Reject ambiguous or mismatched versions.
 running=$(awk '{for (i=1; i<=NF; i++) if ($i=="org.thea.TVKGPU") print "version" $(i+1)}' <<< "$loaded")
@@ -30,10 +30,10 @@ if [[ -n $running && ( $1 != upgrade || $running != 'version(1.3.53)' ) ]]; then
 fi
 check_bundle() {
     local unsafe
-    [[ -d $1 && ! -L $1 ]]
+    [[ -d $1 && ! -L $1 ]] || exit 1
     unsafe=$(find "$1" ! -type d ! -type f -print)
-    [[ -z $unsafe ]]
-    [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Contents/Info.plist") == org.thea.TVKGPU ]]
+    [[ -z $unsafe ]] || exit 1
+    [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Contents/Info.plist") == org.thea.TVKGPU ]] || exit 1
 }
 check_version() {
     local version
@@ -54,7 +54,7 @@ if [[ $1 == upgrade ]]; then
     check_bundle "$dst"
     check_version "$dst" 1.3.53
 else
-    [[ ! -e $dst ]]
+    [[ ! -e $dst ]] || exit 1
 fi
 if grep -Eq 'TVKSteps|TVKInventory|TVKProbe|TVKStub|GeForceTesla|NVDAResmanTesla|NVDANV50HalTesla' <<< "$loaded"; then
     echo 'Conflicting kext loaded. Stop here.' >&2
@@ -68,7 +68,7 @@ check_bundle "$stage/TVKGPU.kext"
 chown -R root:wheel "$stage/TVKGPU.kext"
 chmod -R go-w "$stage/TVKGPU.kext"
 codesign --verify --strict "$stage/TVKGPU.kext"
-check_version "$stage/TVKGPU.kext" 1.3.61
+check_version "$stage/TVKGPU.kext" 1.3.63
 if [[ $1 == upgrade ]]; then
     archive=$(mktemp -d "/Library/TVKGPU-backup-1.3.53.XXXXXXXX")
     echo "Backup destination $archive/TVKGPU.kext"
@@ -87,7 +87,7 @@ mv "$stage/TVKGPU.kext" "$dst"
 trap - EXIT HUP INT TERM
 rmdir "$stage"
 if [[ -n $running ]]; then
-    echo '1.3.61 staged on disk. 1.3.53 remains active. No load or unload requested.'
+    echo '1.3.63 staged on disk. 1.3.53 remains active. No load or unload requested.'
     echo 'Check Security & Privacy for approval. Verify the loaded version after restart.'
     exit 0
 fi

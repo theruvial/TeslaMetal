@@ -7,6 +7,7 @@ static TVKPanelLight panelLight;
 static thread_call_t panelCall;
 static int panelWanted = 1;
 static int32_t panelSlider = -1; // a brightness not yet written
+static int panelBack; // the chip was restored since panelWork last ran: its light has to be set again, whatever it was
 static IONotifier *panelRestored; // the GPU driver says that it put the chip's registers back
 static int panelListening, panelStopped; // one thread registers, and none after stop (review 2027-01-02)
 
@@ -15,7 +16,9 @@ static int panelListening, panelStopped; // one thread registers, and none after
 // TVKGPU.cpp. No lock here: the sender holds its own.
 #define TVK_MESSAGE_CHIP_RESTORED iokit_vendor_specific_msg(1)
 static IOReturn chipRestored(void *, void *, UInt32 message, IOService *, void *, vm_size_t) {
-    if (message == TVK_MESSAGE_CHIP_RESTORED && panelCall) thread_call_enter(panelCall);
+    if (message != TVK_MESSAGE_CHIP_RESTORED || !panelCall) return kIOReturnSuccess;
+    __atomic_store_n(&panelBack, 1, __ATOMIC_RELEASE);
+    thread_call_enter(panelCall);
     return kIOReturnSuccess;
 }
 // Once, from the panel's own thread: the GPU driver can start after this one, and it is there by the first display sleep.
@@ -57,8 +60,9 @@ static bool blackPicture() {
     return true;
 }
 static void panelWork(thread_call_param_t, thread_call_param_t) {
-    const bool on = __atomic_load_n(&panelWanted, __ATOMIC_ACQUIRE);
     if (!screenSwitch.bar) return;
+    const bool back = __atomic_exchange_n(&panelBack, 0, __ATOMIC_ACQ_REL);
+    const bool on = __atomic_load_n(&panelWanted, __ATOMIC_ACQUIRE);
     panelListen();
     const int32_t slider = __atomic_exchange_n(&panelSlider, -1, __ATOMIC_ACQ_REL);
     const auto show = [](const char *when) {
@@ -72,8 +76,15 @@ static void panelWork(thread_call_param_t, thread_call_param_t) {
     told = true;
     // A brightness alone: no lights to switch, no black picture, no log line per key press.
     static bool done = true;
-    if (slider >= 0) panelLight.set(screenSwitch, uint32_t(slider));
-    if (slider >= 0 && on == done) return;
+    // The first few after each switch of the display, to see what macOS sends after a wake (2027-01-02).
+    static unsigned say = 0;
+    if (slider >= 0) {
+        const bool took = panelLight.set(screenSwitch, uint32_t(slider));
+        if (say && say--) IOLog("TVKAccel panel brightness: %d%s\n", int(slider), took ? "" : ", the chip has no light yet");
+    }
+    // Not after a restore: in a dark wake that would skip the switch-off and leave the light on (review 2027-01-02).
+    if (slider >= 0 && on == done && !back) return;
+    if (on != done) say = 4;
     done = on;
     const unsigned n = on ? panelLight.on(screenSwitch) : panelLight.off(screenSwitch);
     const bool black = !on && blackPicture();

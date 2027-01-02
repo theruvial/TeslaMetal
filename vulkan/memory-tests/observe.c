@@ -60,6 +60,11 @@ int gpu_flush(struct gpu *g)
     flushes++;
     return fail == 2;
 }
+int gpu_drain_beside(struct gpu *g) /* one channel here */
+{
+    (void)g;
+    return 0;
+}
 int gpu_drain(struct gpu *g)
 {
     (void)g;

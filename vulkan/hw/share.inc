@@ -72,6 +72,52 @@ int gpu_enroll(struct gpu *g, unsigned role) {
     return gpu_open(g, &d->owner[role].id);
 }
 
+/* A channel that is on the chip stays there, with the job it may be running. */
+static void put_aside(struct gpu *g) {
+    struct gpu_owner *o=&g->share.owner[gpu_role(g)];
+    o->submitted=g->s.submitted;
+    o->completed=g->s.completed;
+    if (!g->s.bound) return;
+    o->live=1;
+    o->chid=g->chid; o->put=g->s.put; o->fence=g->fence; o->first=g->first;
+    o->pending=g->pending; o->deadline=g->deadline; o->looked=g->looked;
+    o->ref=g->ref; o->rebind=g->rebind; o->count=g->binding_count;
+    for (unsigned i=0;i<o->count;i++) o->objects[i]=g->bindings[i];
+}
+/* An owner whose channel is not on the chip has the turn without one. Its reference stays in its record. */
+static void take_up(struct gpu *g, unsigned role) {
+    struct gpu_dispatch *d=&g->share;
+    struct gpu_owner *o=&d->owner[role];
+    g->s.active=o->id;
+    g->s.submitted=o->submitted;
+    g->s.completed=o->completed;
+    g->private_offset=role*d->stride;
+    g->move_pt=g->core.move_images ? gpu_private(g,GPU_USER+GPU_FULL_PT) : 0;
+    g->s.bound=o->live;
+    g->pending=g->deadline=g->ref=0;
+    g->rebind=g->chid=0;
+    if (!o->live) return;
+    g->chid=o->chid; g->s.put=o->put; g->fence=o->fence; g->first=o->first;
+    g->pending=o->pending; g->deadline=o->deadline; g->looked=o->looked;
+    g->ref=o->ref; g->rebind=o->rebind; g->binding_count=o->count;
+    for (unsigned i=0;i<o->count;i++) g->bindings[i]=o->objects[i];
+    o->live=0;
+    o->pending=o->ref=0;
+}
+unsigned gpu_turn(struct gpu *g, unsigned role) {
+    unsigned had=gpu_role(g);
+    if (role!=had) { put_aside(g); take_up(g,role); }
+    return had;
+}
+int gpu_drain_beside(struct gpu *g) {
+    unsigned i=gpu_beside(g);
+    if (i==OWNERS || !g->share.owner[i].pending) return 0;
+    unsigned had=gpu_turn(g,i);
+    int rc=gpu_drain(g);
+    gpu_turn(g,had);
+    return rc;
+}
+
 /* Preserve the channel reference until the RAMFC can be rebuilt. */
 static int park(struct gpu *g, struct gpu_dispatch *d) {
     if (g->pending && gpu_sync(g)) return TVK_E_DEVICE;
@@ -80,13 +126,41 @@ static int park(struct gpu *g, struct gpu_dispatch *d) {
     old->submitted=g->s.submitted;
     old->completed=g->s.completed;
     if (g->s.bound) {
+        /* Saved after the stop: that may wait for the channel beside this one, which goes through the same record. */
+        const uint64_t ref = g->ref;
+        if (!gpu_channel_stop(g, ref)) return TVK_E_DEVICE;
         old->rebind = g->rebind;
-        old->ref = g->ref;
+        old->ref = ref;
         old->count = g->binding_count;
+        old->chid = 0;
         for (unsigned i = 0; i < old->count; i++) old->objects[i] = g->bindings[i];
-        if (!gpu_channel_stop(g, old->ref)) return TVK_E_DEVICE;
     }
     return TVK_OK;
+}
+
+/* Make the channel whose reference the owner kept. */
+static int bring_back(struct gpu *g, struct gpu_owner *o) {
+    uint64_t cookie;
+    g->restoring = 1;
+    int rc = gpu_channel_create(g, o->id, o->ref, o->objects, o->count, &cookie);
+    g->restoring = 0;
+    if (rc) { gpu_fault(g, 0xd006); return TVK_E_DEVICE; }
+    g->first = 2; /* attach the engines again */
+    g->rebind = o->rebind;
+    o->ref = 0;
+    return TVK_OK;
+}
+int gpu_retire_beside(struct gpu *g) {
+    struct gpu_dispatch *d=&g->share;
+    unsigned i=gpu_beside(g);
+    if (i==OWNERS) return TVK_OK;
+    const int was=g->s.bound;
+    unsigned had=gpu_turn(g,i);
+    int rc=park(g,d);
+    if (rc) return rc;
+    take_up(g,had);
+    /* A fault in the job that was waited for took this one's channel too. */
+    return was && !g->s.bound && d->owner[had].ref ? bring_back(g,&d->owner[had]) : TVK_OK;
 }
 
 /* Locked power transition. Compare all control memory, including every
@@ -95,7 +169,7 @@ int gpu_power(struct gpu *g, uint32_t *image, int wake) {
     struct gpu_dispatch *d=&g->share;
     if (!image || g->s.lost || wake != (int)d->sleeping) return TVK_E_DEVICE;
     if (!wake) {
-        if (!g->s.up || park(g,d) || stop(g)) return TVK_E_DEVICE;
+        if (!g->s.up || gpu_retire_beside(g) || park(g,d) || stop(g)) return TVK_E_DEVICE;
         d->sleeping=1;
     } else if (g->io.safe(g->io.ctx) || gpu_preflight(g)) {
         return TVK_E_DEVICE;
@@ -124,39 +198,31 @@ int gpu_select(struct gpu *g, uint32_t id) {
     struct gpu_owner *next = &d->owner[role];
     if (d->sleeping) return TVK_E_BUSY;
     if (!id || next->id != id) return TVK_E_NOENT;
-    if (g->shutdown || g->s.lost) return TVK_E_DEVICE;
-    if (g->s.active == id) return TVK_OK;
+    if (g->shutdown || g->s.lost || gpu_look(g)) return TVK_E_DEVICE;
+    if (g->s.active == id && (g->s.bound || !next->ref)) return TVK_OK;
     if (!g->s.up) {
         if (start(g, id)) return TVK_E_DEVICE;
         /* gpu_vm already reserved the first table via busy(). */
         for (unsigned i = (d->stride-(1u<<20))>>18; i < (d->owners*d->stride-(1u<<20))>>18; ++i) g->occupied[i] = UINT64_MAX;
 
+    } else if (next->live) {
+        gpu_turn(g,role);
+        return TVK_OK;
     } else {
-        if (park(g,d)) return TVK_E_DEVICE;
+        /* Two that draw take turns. Only a player's video channel and one that draws are on the chip together. */
+        unsigned other=gpu_beside(g);
+        if (other<OWNERS && d->owner[other].chid!=2 && gpu_retire_beside(g)) return TVK_E_DEVICE;
+        if (d->side && g->s.bound && (g->chid==2 || (role==PLAYER && !gpu_video_bound(g)))) put_aside(g);
+        else if (park(g,d)) return TVK_E_DEVICE;
     }
-    g->s.active = id;
-    g->s.submitted=next->submitted;
-    g->s.completed=next->completed;
-    g->private_offset = role * d->stride;
-    g->move_pt = g->core.move_images ? gpu_private(g,GPU_USER+GPU_FULL_PT) : 0;
-    g->rebind = 0;
+    take_up(g,role);
     if (!next->initialized) {
         /* Leave the common runlist word intact in bank zero. */
         if (gpu_build_directory(g)) return TVK_E_DEVICE;
         next->initialized = 1;
     }
     if (gpu_tlb(g)) return TVK_E_DEVICE;
-    if (next->ref) {
-        uint64_t cookie;
-        g->restoring = 1;
-        int rc = gpu_channel_create(g, id, next->ref, next->objects, next->count, &cookie);
-        g->restoring = 0;
-        if (rc) { gpu_fault(g, 0xd006); return TVK_E_DEVICE; }
-        g->first = 2; /* attach the engines again */
-        g->rebind = next->rebind;
-        next->ref = 0;
-    }
-    return TVK_OK;
+    return next->ref ? bring_back(g,next) : TVK_OK;
 }
 
 /* Charge live objects, including
@@ -228,6 +294,7 @@ int gpu_depart(struct gpu *g, unsigned role) {
     int rc=gpu_select(g,o->id);
     if (rc) return rc;
     if (g->pending && gpu_sync(g)) return TVK_E_DEVICE;
+    if (gpu_retire_beside(g)) return TVK_E_DEVICE; /* the FIFO is reset below */
     if (tvk_client_death(&g->core,o->id) || g->s.lost || g->s.bound) return TVK_E_DEVICE;
     /* No address can be reused before the outer lock is released. Flush
      * FIFO state once at teardown, never during a normal owner change. */

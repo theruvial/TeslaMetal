@@ -5,7 +5,7 @@
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 if [[ $# == 0 ]]; then
-    echo 'Dry run only. Replace TVKGPU with 1.3.61 and rebuild the auxiliary collection.'
+    echo 'Dry run only. Replace TVKGPU with 1.3.63 and rebuild the auxiliary collection.'
     echo 'Requires a dedicated test Mac with kext approval disabled. Read install/README.md.'
     exit 0
 fi
@@ -14,7 +14,7 @@ if [[ $# != 1 || $1 != --apply || $EUID != 0 ]]; then
     exit 2
 fi
 cd "$(dirname "$0")/.."
-[[ $(uname) == Darwin && $(sysctl -n hw.model) == MacBook7,1 && $(sw_vers -productVersion) == 12.7.6 ]]
+[[ $(uname) == Darwin && $(sysctl -n hw.model) == MacBook7,1 && $(sw_vers -productVersion) == 12.7.6 ]] || exit 1
 # Match only the test machine's recorded NVRAM value, including bit 0x200.
 [[ $(nvram csr-active-config | cut -f2) == '%03%0a%00%00' ]] || {
     echo 'Unexpected SIP configuration. Stopping.' >&2
@@ -24,7 +24,7 @@ src="$PWD/build/TVKGPU.kext"
 dst=/Library/Extensions/TVKGPU.kext
 kc=/Library/KernelCollections/AuxiliaryKernelExtensions.kc
 system=/System/Library/KernelCollections
-[[ ! -L /Library/Extensions && ! -L /Library/KernelCollections && -f $kc && ! -L $kc ]]
+[[ ! -L /Library/Extensions && ! -L /Library/KernelCollections && -f $kc && ! -L $kc ]] || exit 1
 check_bundle() {
     # Joined with && because "set -e" is off inside an "if".
     local unsafe
@@ -34,14 +34,14 @@ check_bundle() {
     [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Contents/Info.plist") == org.thea.TVKGPU ]]
 }
 version() { /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$1/Contents/Info.plist"; }
-check_bundle "$dst"
+check_bundle "$dst" || exit 1
 old=$(version "$dst")
 case "$old" in
-    1.2.0|1.3.0|1.3.1|1.3.2|1.3.3|1.3.4|1.3.5|1.3.6|1.3.7|1.3.8|1.3.9|1.3.13|1.3.21|1.3.27|1.3.28|1.3.32|1.3.35|1.3.38|1.3.40|1.3.51|1.3.52|1.3.53|1.3.54|1.3.55|1.3.56|1.3.57|1.3.58|1.3.59|1.3.60) ;;
+    1.2.0|1.3.0|1.3.1|1.3.2|1.3.3|1.3.4|1.3.5|1.3.6|1.3.7|1.3.8|1.3.9|1.3.13|1.3.21|1.3.27|1.3.28|1.3.32|1.3.35|1.3.38|1.3.40|1.3.51|1.3.52|1.3.53|1.3.54|1.3.55|1.3.56|1.3.57|1.3.58|1.3.59|1.3.60|1.3.61|1.3.62) ;;
     *) echo 'Unexpected installed version.' >&2; exit 1 ;;
 esac
-check_bundle "$src"
-[[ $(version "$src") == 1.3.61 ]]
+check_bundle "$src" || exit 1
+[[ $(version "$src") == 1.3.63 ]] || exit 1
 codesign --verify --strict "$src"
 
 backup=$(mktemp -d "/Library/TVKGPU-backup-$old.XXXXXXXX")
@@ -51,8 +51,8 @@ cmp "$kc" "$backup/AuxiliaryKernelExtensions.kc"
 mkdir "$backup/stage"
 new="$backup/stage/TVKGPU.kext"
 ditto "$src" "$new"
-check_bundle "$new"
-[[ $(version "$new") == 1.3.61 ]]
+check_bundle "$new" || exit 1
+[[ $(version "$new") == 1.3.63 ]] || exit 1
 chown -R root:wheel "$new"
 chmod -R go-w "$new"
 codesign --verify --strict "$new"
@@ -89,14 +89,22 @@ trap restore EXIT
 trap 'exit 1' HUP INT TERM
 mv "$dst" "$backup/"
 mv "$new" "$dst"
+# Our other kexts stay in the collection, so a stop after this step does not leave the Mac without them.
+others() { awk '{for(i=1;i<=NF;i++) if(index($i,"org.thea.")==1 && $i!="org.thea.TVKGPU") print $i}' | sort -u; }
+listed=$(kmutil inspect -A "$kc")
+keep=$(others <<<"$listed")
+ids=(-b org.thea.TVKGPU)
+for id in $keep; do ids+=(-b "$id"); done
 kmutil create -n aux -a x86_64 -V release -B "$system/BootKernelExtensions.kc" \
-    -S "$system/SystemKernelExtensions.kc" -A "$backup/new.kc" -r /Library/Extensions -b org.thea.TVKGPU
-kmutil inspect -A "$backup/new.kc" | awk '
+    -S "$system/SystemKernelExtensions.kc" -A "$backup/new.kc" -r /Library/Extensions "${ids[@]}"
+listed=$(kmutil inspect -A "$backup/new.kc")
+[[ $(others <<<"$listed") == "$keep" ]] || exit 1
+awk <<<"$listed" '
     { for (i=1; i<=NF; i++) if ($i=="org.thea.TVKGPU") { count++; version=$(i+1) } }
-    END { exit !(count==1 && version=="1.3.61") }'
+    END { exit !(count==1 && version=="1.3.63") }'
 chown root:wheel "$backup/new.kc"
 chmod 744 "$backup/new.kc"
 mv "$backup/new.kc" "$kc"
 sync
 trap - EXIT HUP INT TERM
-echo "1.3.61 installed on disk. Backup at $backup. Restart manually and verify the loaded version."
+echo "1.3.63 installed on disk. Backup at $backup. Restart manually and verify the loaded version."

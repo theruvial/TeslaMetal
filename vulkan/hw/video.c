@@ -131,6 +131,8 @@ int gpu_video_stop(struct gpu *g)
 {
     if (!g->video_mc) return 0;
     if (g->pending && gpu_video_bound(g)) return -1;
+    const unsigned other = gpu_beside(g);
+    if (other < GPU_OWNERS && g->share.owner[other].chid == 2 && g->share.owner[other].pending) return -1;
     power_down(g, g->video_mc);
     if (rd(g, MC) != g->video_mc) return -1;
     g->video_mc = 0;

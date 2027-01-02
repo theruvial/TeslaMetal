@@ -78,7 +78,10 @@ static BOOL createView(TVTexture *t,BOOL attachment){
     return !vkCreateImageView(gpu,&ci,NULL,&t->view);
 }
 static TVTexture *lend(TVTexture *b);
+static TVTexture *standInView(TVTexture *b,MTLPixelFormat pixel,MTLTextureType kind);
 static TVTexture *subview(TVTexture *b,MTLPixelFormat pixel,MTLTextureType kind,NSRange m,NSRange a,BOOL attachment){
+    // A view of a stand-in is another stand-in: there is nothing of its own to look into.
+    if([b isKindOfClass:[TVTexture class]]&&b->standIn){TVTexture *t=lend(b);t->pixel=pixel;t->kind=kind;return t;}
     if(![b isKindOfClass:[TVTexture class]]||!span(m.location,m.length,b->levels)||
        !span(a.location,a.length,b->slices)||!format(pixel)||texelBytes(pixel)!=b->texel||blockSide(pixel)!=blockSide(b->pixel)||
        (pixel==MTLPixelFormatStencil8)!=(b->pixel==MTLPixelFormatStencil8)||

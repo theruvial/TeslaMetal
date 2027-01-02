@@ -199,6 +199,11 @@ extern "C" __declspec(dllexport) int check() {
     CHECK(b->doIntegerSet(nullptr, &linearKey, 1024) && applied == 255 && b->doIntegerSet(nullptr, &linearKey, 0) && !applied);
     CHECK(b->doIntegerSet(nullptr, &brightKey, 128) && display.kept.linear == 258);
     CHECK(b->doIntegerSet(nullptr, &brightKey, 0) && !applied && display.kept.linear == 258); // switched off: not forgotten
+    // What macOS reads back after a sleep is the person's brightness, never the 1 and 0 of switching off.
+    CHECK(b->doUpdate() && display.kept.value == 128 && display.kept.linear == 258 && !applied);
+    CHECK(b->doIntegerSet(nullptr, &brightKey, 1) && applied == 1 && display.kept.linear == 258);
+    CHECK(b->doUpdate() && display.kept.value == 128);
+    CHECK(b->doIntegerSet(nullptr, &linearKey, 0) && !applied && display.kept.value == 128 && b->doUpdate() && display.kept.value == 128);
     lit2.stop(&nub); CHECK(!lit2.brightness);
     argBright = 0;
 
@@ -236,6 +241,16 @@ extern "C" __declspec(dllexport) int check() {
     // Real sleep, only with tvkscreensleep=1: macOS is allowed to sleep, and a wake reports what the chip lost.
     static NVDA z;
     argSleep = 1;
+    // tvkscreensleep=1 alone is not enough: no GPU driver, or one that cannot restore the screen, keeps the Mac awake.
+    static NVDA alone, unready;
+    static IOService gpu;
+    CHECK(alone.probe(&nub, &score) && alone.start(&nub) && alone.enableController() == 0);
+    for (unsigned i = 0; i < 3; ++i) CHECK(alone.states[i].v[1] & kIOPMPreventSystemSleep);
+    IOService::matched = &gpu;
+    CHECK(unready.probe(&nub, &score) && unready.start(&nub) && unready.enableController() == 0);
+    for (unsigned i = 0; i < 3; ++i) CHECK(unready.states[i].v[1] & kIOPMPreventSystemSleep);
+    static OSObject yes;
+    gpu.setProperty("TVKWakeReady", &yes);
     CHECK(z.probe(&nub, &score) == &z && z.start(&nub) && z.enableController() == 0);
     for (unsigned i = 0; i < 3; ++i) CHECK(!(z.states[i].v[1] & kIOPMPreventSystemSleep));
     registers[0x610b24 / 4] = 0x8003; registers[0x61c004 / 4] = 1;

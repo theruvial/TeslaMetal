@@ -67,6 +67,48 @@ void wake_orders() {
         c.r[0x61c080] = 0xb98; c.r[0x61c084] = restored;
         assert(l.on(c) == 1 && (c.r[0x61c084] & 0xffffff) == tvkDuty(128, 0xb98));
     }
+    { // a_brightness_set_while_the_chip_is_still_cold_is_not_lost
+        Chip c; TVKPanelLight l;
+        c.r[0x61c080] = 0xb98; c.r[0x61c084] = 0x600;
+        assert(l.set(c, 0) && !l.off(c)); // macOS fades to 0 before it switches the display off
+        c.r[0x61c080] = c.r[0x61c084] = 0; // no power yet
+        l.on(c);
+        const unsigned writes = c.writes;
+        assert(!l.set(c, 246) && c.writes == writes);
+        c.r[0x61c080] = 0xb98; c.r[0x61c084] = restored;
+        assert(l.on(c) == 1 && (c.r[0x61c084] & 0xffffff) == tvkDuty(246, 0xb98));
+    }
+    { // a_display_that_wakes_is_never_left_at_the_0_macOS_set_before_the_sleep
+        Chip c; TVKPanelLight l;
+        c.r[0x61c080] = 0xb98; c.r[0x61c084] = 0x5e8;
+        assert(l.set(c, 246) && l.set(c, 0) && !l.off(c)); // the order the test Mac logged before each sleep
+        c.r[0x61c084] = restored;
+        assert(!l.off(c) && !(c.r[0x61c084] & 0xffffff)); // a dark wake in between stays dark
+        assert(l.on(c) == 1 && (c.r[0x61c084] & 0xffffff) == tvkDuty(246, 0xb98));
+        c.r[0x61c084] = restored; // the restore after that
+        assert(l.on(c) == 1 && (c.r[0x61c084] & 0xffffff) == tvkDuty(246, 0xb98));
+        assert(l.set(c, 0) && !(c.r[0x61c084] & 0xffffff)); // 0 while the display is on still means dark
+    }
+    { // the_dimming_before_an_idle_display_sleep_is_not_the_persons_brightness
+        Chip c; TVKPanelLight l;
+        c.r[0x61c080] = 0xb98; c.r[0x61c084] = 0x5e8;
+        assert(l.set(c, 246) && l.set(c, 1) && l.set(c, 0) && !l.off(c)); // macOS dims to 1, then 0
+        c.r[0x61c084] = restored;
+        assert(l.on(c) == 1 && (c.r[0x61c084] & 0xffffff) == tvkDuty(246, 0xb98));
+        assert(l.set(c, 1) && l.off(c) == 1); // switched off while still dimmed
+        assert(l.on(c) == 1 && (c.r[0x61c084] & 0xffffff) == tvkDuty(246, 0xb98));
+    }
+    { // without_a_brightness_from_macOS_the_level_before_the_0_comes_back
+        Chip c; TVKPanelLight l;
+        c.r[0x61c080] = 0xb98; c.r[0x61c084] = 0x5e8;
+        assert(l.set(c, 0) && !l.off(c) && l.on(c) == 1);
+        assert((c.r[0x61c084] & 0xffffff) == tvkDuty(tvkSlider(0x5e8, 0xb98), 0xb98));
+    }
+    { // with_nothing_known_the_light_is_full_rather_than_off
+        Chip c; TVKPanelLight l;
+        c.r[0x61c080] = 0xb98;
+        assert(l.set(c, 0) && !l.off(c) && l.on(c) == 1 && (c.r[0x61c084] & 0xffffff) == 0xb98);
+    }
     { // a_light_the_scripts_switch_on_in_a_dark_wake_is_not_kept_as_the_persons_level
         Chip c; TVKPanelLight l;
         c.r[0x61c080] = 0xb98; c.r[0x61c084] = 0x600;
@@ -127,6 +169,51 @@ class PanelSignal(unittest.TestCase):
         panel = (ROOT / "kext/Panel.inc").read_text(encoding="utf8")
         self.assertIn("panelListen();", panel[panel.index("static void panelWork("):])
         self.assertIn("tvkPanelForget();", (ROOT / "kext/TVKAccel.cpp").read_text(encoding="utf8"))
+
+# panelWork itself, with stand-ins for the kernel. Only the parts that need more of it are cut out.
+ORDERS = r'''
+#include <assert.h>
+#include <map>
+#include <stdint.h>
+#include <stddef.h>
+typedef void *thread_call_param_t; typedef int *thread_call_t; typedef int IOReturn; typedef uint32_t UInt32; typedef size_t vm_size_t;
+struct IOService; struct IONotifier { void remove() {} };
+enum { kIOReturnSuccess = 0 };
+#define iokit_vendor_specific_msg(n) n
+static int wakes; static void thread_call_enter(thread_call_t) { ++wakes; }
+#define IOLog(...) ((void)0)
+struct { bool bar = true; std::map<uint32_t, uint32_t> r;
+    uint32_t rd(uint32_t a) { return r.count(a) ? r[a] : 0; }
+    void wr(uint32_t a, uint32_t v) { r[a] = v; } } screenSwitch;
+PANEL
+static uint32_t lit() { return screenSwitch.r[0x61c084] & 0xffffff; }
+static void run() { panelWork(nullptr, nullptr); }
+int main() {
+    static int call; panelCall = &call;
+    screenSwitch.r[0x61c080] = 0xb98; screenSwitch.r[0x61c084] = 0x5e8;
+    tvkPanelPower(true); run();
+    tvkPanelBrightness(246); run(); assert(lit() == tvkDuty(246, 0xb98));
+    tvkPanelBrightness(0); run(); tvkPanelPower(false); run(); assert(!lit());
+    // a_brightness_and_the_restore_in_one_run_still_switch_the_light_off_in_a_dark_wake
+    screenSwitch.r[0x61c084] = 0x412; // the start-up scripts lit it
+    tvkPanelBrightness(0);
+    chipRestored(nullptr, nullptr, TVK_MESSAGE_CHIP_RESTORED, nullptr, nullptr, 0);
+    run(); assert(!lit());
+    // the_full_wake_after_it_is_lit
+    tvkPanelPower(true); run(); assert(lit() == tvkDuty(246, 0xb98));
+    // a_brightness_alone_switches_nothing
+    screenSwitch.r[0x61c084] = 0x80000000u; tvkPanelBrightness(128); run(); assert(lit() == tvkDuty(128, 0xb98));
+}
+'''
+class PanelOrders(unittest.TestCase):
+    def test_the_light_follows_the_latest_order_when_events_share_a_run(self):
+        panel = (ROOT / "kext/Panel.inc").read_text(encoding="utf8").replace("\r\n", "\n")
+        a, b = panel.index("static void panelListen() {"), panel.index("static void panelWork(")
+        panel = panel[:a] + "static void panelListen() {}\nstatic bool blackPicture() { return false; }\n" + panel[b:]
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "o.cpp"; src.write_text(ORDERS.replace("PANEL", panel))
+            subprocess.run([str(CC), "-O1", "-UNDEBUG", "-I", str(ROOT / "kext"), str(src), "-o", str(Path(tmp) / "o.exe")], check=True, cwd=tmp)
+            subprocess.run([str(Path(tmp) / "o.exe")], check=True)
 
 class Places(unittest.TestCase):
     def test_places_layout_choice_and_timing(self):
