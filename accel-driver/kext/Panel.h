@@ -15,7 +15,7 @@ struct TVKPanelLight {
     // The brightness macOS last set, or -1. Its level is worked out again at each on(): just after a power loss the chip
     // shows the firmware's scale, and a level made from that would leave the panel at a third (review 2027-01-02).
     int32_t chosen = -1;
-    // The last brightness above 0, or -1. macOS sets 0 just before it switches the display off. After a real sleep the test
+    // The last brightness above 1, or -1. macOS sets 0 just before it switches the display off. After a real sleep the test
     // Mac's light stayed at that 0 behind a running desktop (2027-01-02, three of three short sleeps), so a display that is
     // switched on gets this one instead. Someone who chose 0 by hand gets light too, until macOS or they set 0 again.
     int32_t last = -1;
@@ -23,10 +23,10 @@ struct TVKPanelLight {
     template<class Io> bool set(Io &io, uint32_t slider) {
         const uint32_t scale = io.rd(Scale), level = io.rd(Level);
         // Kept even when the chip can't show it yet, so a brightness set while the chip has no power is not lost: on() would
-        // put back the 0 from before the sleep. Found while looking for a dark screen after a wake (2027-01-02); that this
-        // order happened there is not shown.
+        // put back the 0 from before the sleep. Seen on the test Mac (2027-01-02): after a sleep macOS sends the person's
+        // brightness 50 ms before the chip is back, and only once. The desktop then ran behind a dark screen.
         chosen = int32_t(slider);
-        if (slider) last = chosen;
+        if (slider > 1) last = chosen; // 1 is macOS dimming before an idle display sleep, not a choice
         if (scale == ~0u || level == ~0u || !(scale & Value)) return false;
         if (!slider && last < 0 && !dark && (level & Value)) last = int32_t(tvkSlider(level & Value, scale & Value));
         const uint32_t want = (level & ~(Value | New)) | tvkDuty(slider, scale & Value);
@@ -45,7 +45,8 @@ struct TVKPanelLight {
             const uint32_t scale = io.rd(Scale + i * Step), level = io.rd(Level + i * Step);
             if (scale == ~0u || level == ~0u || !(scale & Value) || !(level & Value) || (level & Value) > (scale & Value)) continue;
             if (!again) kept[i] = level;
-            if (!again && !i) chosen = -1, last = int32_t(tvkSlider(level & Value, scale & Value)); // what the chip shows now is the truth
+            if (!again && !i && chosen == 1) chosen = 0; // dimmed by macOS: the person's is still `last`
+            else if (!again && !i) chosen = -1, last = int32_t(tvkSlider(level & Value, scale & Value)); // what the chip shows now is the truth
             io.wr(Level + i * Step, (level & ~Value) | New);
             ++n;
         }

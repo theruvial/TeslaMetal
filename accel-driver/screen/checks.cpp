@@ -199,6 +199,11 @@ extern "C" __declspec(dllexport) int check() {
     CHECK(b->doIntegerSet(nullptr, &linearKey, 1024) && applied == 255 && b->doIntegerSet(nullptr, &linearKey, 0) && !applied);
     CHECK(b->doIntegerSet(nullptr, &brightKey, 128) && display.kept.linear == 258);
     CHECK(b->doIntegerSet(nullptr, &brightKey, 0) && !applied && display.kept.linear == 258); // switched off: not forgotten
+    // What macOS reads back after a sleep is the person's brightness, never the 1 and 0 of switching off.
+    CHECK(b->doUpdate() && display.kept.value == 128 && display.kept.linear == 258 && !applied);
+    CHECK(b->doIntegerSet(nullptr, &brightKey, 1) && applied == 1 && display.kept.linear == 258);
+    CHECK(b->doUpdate() && display.kept.value == 128);
+    CHECK(b->doIntegerSet(nullptr, &linearKey, 0) && !applied && display.kept.value == 128 && b->doUpdate() && display.kept.value == 128);
     lit2.stop(&nub); CHECK(!lit2.brightness);
     argBright = 0;
 

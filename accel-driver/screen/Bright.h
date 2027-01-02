@@ -19,6 +19,7 @@ class TVKBrightness : public IODisplayParameterHandler {
     IODisplay *display = nullptr;
     void (*apply)(uint32_t) = nullptr; // the accelerator's: it has the chip's registers
     uint32_t slider = TVKSliderMax;
+    uint32_t person = TVKSliderMax; // the last one above 1: macOS sends 1 and 0 when it switches the display off
     bool chosen = false; // macOS set one, so a later accelerator gets it
     unsigned told = 0;
 
@@ -37,7 +38,7 @@ class TVKBrightness : public IODisplayParameterHandler {
     }
 
 public:
-    void shows(uint32_t now) { slider = now; }
+    void shows(uint32_t now) { slider = now; if (now > 1) person = now; }
     void write(void (*to)(uint32_t)) {
         __atomic_store_n(&apply, to, __ATOMIC_RELEASE);
         if (to && chosen) to(slider);
@@ -51,11 +52,12 @@ public:
         if (!linear && !(name && name->isEqualTo(kIODisplayBrightnessKey))) return false;
         if (linear) {
             slider = sliderOf(value);
-            follow(kIODisplayBrightnessKey, slider);
+            if (slider > 1) follow(kIODisplayBrightnessKey, slider);
         } else {
             slider = value > TVKSliderMax ? uint32_t(TVKSliderMax) : value;
-            if (slider) follow(kIODisplayLinearBrightnessKey, linearOf(slider)); // 0 is macOS switching the panel off
+            if (slider > 1) follow(kIODisplayLinearBrightnessKey, linearOf(slider)); // 1 and 0 are macOS switching the panel off
         }
+        if (slider > 1) person = slider;
         chosen = true;
         if (told++ < 8) IOLog("TVKScreen: brightness set: %s %u\n", linear ? "linear" : "slider", unsigned(value));
         void (*to)(uint32_t) = __atomic_load_n(&apply, __ATOMIC_ACQUIRE);
@@ -72,9 +74,10 @@ public:
         OSDictionary *all = have ? OSDictionary::withDictionary(have) : OSDictionary::withCapacity(1);
         if (key && light && all) {
             IODisplay::addParameter(all, key, 0, TVKSliderMax);
-            IODisplay::setParameter(all, key, slider);
+            // Not the 0 of a switch-off: macOS sets what it finds here at the next wake (review 2027-01-02).
+            IODisplay::setParameter(all, key, person);
             IODisplay::addParameter(all, light, 0, TVKLinearMax);
-            IODisplay::setParameter(all, light, linearOf(slider));
+            IODisplay::setParameter(all, light, linearOf(person));
             display->setProperty(kIODisplayParametersKey, all);
         }
         if (all) all->release();
